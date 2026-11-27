@@ -15,10 +15,8 @@ import ibis
 import pandas as pd
 import pytest
 
-xorq = pytest.importorskip("xorq", reason="xorq not installed")
-import xorq.api as xo  # noqa: E402
-
 from boring_semantic_layer import to_semantic_table
+from boring_semantic_layer._xorq import get_ibis_module
 
 
 @pytest.fixture(scope="module")
@@ -261,7 +259,7 @@ class TestIndexOnJoin:
         b_sem = to_semantic_table(b_table, name="b").with_dimensions(value=lambda t: t.value)
 
         # Cross join removed - using cartesian product via join_many with always-true condition
-        joined = a_sem.join_many(b_sem, lambda a, b: xo.literal(True))
+        joined = a_sem.join_many(b_sem, lambda a, b: get_ibis_module(a).literal(True))
         result = joined.index("a.name").execute()
 
         assert len(result) > 0

@@ -416,3 +416,77 @@ class TestPlainIbisSerializationGating:
         except Exception as e:
             # Should be a clear error, not an internal xorq assertion
             assert "AssertionError" not in type(e).__name__
+
+
+class TestPlainIbisIndex:
+    """index() works on plain ibis tables without RecursionError (#275)."""
+
+    def test_index_string_and_numeric_on_plain_ibis(self, flights_table, monkeypatch):
+        from boring_semantic_layer import ops
+
+        monkeypatch.setattr(ops, "_ensure_xorq_table", lambda table: table)
+
+        model = (
+            to_semantic_table(flights_table, name="flights")
+            .with_dimensions(
+                carrier=lambda t: t.carrier,
+                distance=lambda t: t.distance,
+            )
+            .with_measures(
+                flight_count=lambda t: t.count(),
+                total_distance=lambda t: t.distance.sum(),
+            )
+        )
+
+        str_idx = model.index("carrier").execute()
+        assert set(str_idx["fieldValue"]) == {"AA", "UA", "DL"}
+        assert str_idx["weight"].sum() == 5
+
+        num_idx = model.index("distance").execute()
+        assert num_idx["fieldValue"].iloc[0] == "337 to 2586"
+        assert num_idx["weight"].iloc[0] == 5
+
+        weighted_num_idx = model.index("distance", by="total_distance").execute()
+        assert weighted_num_idx["fieldValue"].iloc[0] == "337 to 2586"
+        assert weighted_num_idx["weight"].iloc[0] == 2475 + 2475 + 337 + 2586 + 760
+
+        all_idx = model.index().execute()
+        assert {"carrier", "distance"} <= set(all_idx["fieldName"])
+
+    def test_index_join_and_value_column_collision_on_plain_ibis(
+        self, plain_ibis_con, flights_table, carriers_table, monkeypatch
+    ):
+        from boring_semantic_layer import ops
+
+        monkeypatch.setattr(ops, "_ensure_xorq_table", lambda table: table)
+
+        flights = to_semantic_table(flights_table, name="flights").with_dimensions(
+            carrier=lambda t: t.carrier
+        )
+        carriers = to_semantic_table(carriers_table, name="carriers").with_dimensions(
+            code=lambda t: t.code,
+            name=lambda t: t.name,
+        )
+        joined = flights.join_one(carriers, on=lambda f, c: f.carrier == c.code)
+        joined_idx = joined.index(["flights.carrier", "carriers.name"]).execute()
+        assert set(joined_idx["fieldName"]) == {"carrier", "name"}
+
+        # Table with a physical column literally named "value"
+        val_tbl = plain_ibis_con.create_table(
+            "idx_value_col_275",
+            pd.DataFrame({"cat": ["x", "y", "x"], "score": [1, 2, 3], "value": [10, 20, 30]}),
+            overwrite=True,
+        )
+        val_model = (
+            to_semantic_table(val_tbl, name="vals")
+            .with_dimensions(cat=lambda t: t.cat, score=lambda t: t.score)
+            .with_measures(value_sum=lambda t: t.value.sum())
+        )
+        cat_idx = val_model.index("cat", by="value_sum").execute()
+        assert dict(zip(cat_idx["fieldValue"], cat_idx["weight"], strict=True)) == {
+            "x": 40,
+            "y": 20,
+        }
+        score_idx = val_model.index("score", by="value_sum").execute()
+        assert score_idx["fieldValue"].iloc[0] == "1 to 3"
+        assert score_idx["weight"].iloc[0] == 60
