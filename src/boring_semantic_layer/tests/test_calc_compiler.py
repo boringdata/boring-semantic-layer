@@ -223,6 +223,7 @@ def test_multiple_allof_calcs_share_one_totals_per_measure():
     ``OVER (...)`` window per AllOf-referenced measure. Locking the
     "one totals per measure" property guards against an O(n²) regression.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -260,6 +261,7 @@ def test_multiple_allof_calcs_share_one_totals_per_measure():
 
 def test_apply_calc_measures_join_with_mean_totals():
     """Joined model: t.all over a non-sum measure recomputes totals from base."""
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -318,6 +320,7 @@ def test_apply_calc_measures_non_sum_totals(reducer, expected_total, per_group):
     common non-sum reductions: per-group sums-of-medians or sum-of-mins
     would be obviously wrong.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -368,6 +371,7 @@ def test_cast_to_float_survives_int_measure_substitution():
     behavior end-to-end with a count-style integer measure and a
     ``cast('float64')``-using calc.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -419,6 +423,7 @@ def test_joined_model_totals_via_windowed_aggregation():
     ``arbitrary()``. There is no cross-join, so the shared-ancestor
     optimization can't kick in.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -480,6 +485,7 @@ def test_joined_model_totals_does_not_emit_cross_join():
     this in SQL prevents a regression to the shared-ancestor cross-join
     pattern that would silently return zero rows on some backends.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -549,6 +555,7 @@ def test_attach_calc_totals_handles_calc_of_calc():
     helper should add ``__bsl_totals__avg`` computed from
     ``__bsl_totals__total_distance / __bsl_totals__total_count``.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -645,3 +652,39 @@ def test_lift_inline_reductions_routes_window_to_totals():
     assert new_totals_id in rels_for_anon, (
         "expected Field(new_totals_vt, anon) for the windowed reduction"
     )
+
+
+def test_calc_measure_mixing_inline_reduction_and_measure_ref():
+    """Mixing an inline reduction with a measure reference must not raise IntegrityError (#314)."""
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable({"amount": [10, 20, 30], "cat": ["a", "b", "a"]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(cat=lambda t: t.cat)
+        .with_measures(
+            n=lambda t: t.count(),
+            r=lambda t: t.amount.sum() / t.n,
+            r_all_n=lambda t: t.amount.sum() / t.all(t.n),
+            n_over_all_amount=lambda t: t.n / t.all(t.amount.sum()),
+        )
+        .with_measures(
+            share_of_r=lambda t: t.r / t.all(t.r),
+        )
+    )
+
+    df = (
+        model.group_by("cat").aggregate("r", "r_all_n", "n_over_all_amount", "share_of_r").execute()
+    )
+    df = df.sort_values("cat").reset_index(drop=True)
+    # cat='a': amount=40, n=2 -> r=20.0; cat='b': amount=20, n=1 -> r=20.0
+    # overall: amount=60, n=3 -> r=20.0
+    assert df["r"].tolist() == pytest.approx([20.0, 20.0])
+    assert df["r_all_n"].tolist() == pytest.approx([40.0 / 3.0, 20.0 / 3.0])
+    assert df["n_over_all_amount"].tolist() == pytest.approx([2.0 / 60.0, 1.0 / 60.0])
+    assert df["share_of_r"].tolist() == pytest.approx([1.0, 1.0])
+
+    ungrouped = model.aggregate("r").execute()
+    assert ungrouped["r"].iloc[0] == pytest.approx(20.0)

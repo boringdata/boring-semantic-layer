@@ -6,13 +6,13 @@ Extracted verbatim from
 
 from __future__ import annotations
 
-from ..calc_compiler import apply_calc_measures
 from ..measure_scope import MeasureScope
 from ._core import (
     SemanticJoinOp,
     SemanticTableOp,
     _augment_dimensions_with_raw_columns,
     _build_aggregation_plan,
+    _compile_aggregation,
     _DeferrableJoin,
     _get_merged_fields,
     _JoinTreeInfo,
@@ -134,32 +134,24 @@ def to_untagged_with_deferred_joins(
         tbl=core_tbl,
     )
 
-    # Execute aggregation on core table
-    if plan.group_by_cols:
-        gb_exprs = []
-        for col in plan.group_by_cols:
-            if col in core_tbl.columns:
-                gb_exprs.append(core_tbl[col])
-            elif col in merged_dimensions:
-                dim_fn = merged_dimensions[col]
-                gb_exprs.append(dim_fn(core_tbl).name(col))
-
-        agg_exprs = {name: fn(core_tbl) for name, fn in plan.agg_specs.items()}
-        result = core_tbl.group_by(gb_exprs).aggregate(**agg_exprs)
-    else:
-        agg_exprs = {name: fn(core_tbl) for name, fn in plan.agg_specs.items()}
-        result = core_tbl.aggregate(**agg_exprs)
-
-    # Handle calculated measures
-    if plan.calc_specs:
-        known = frozenset(merged_base_measures) | frozenset(merged_calc_measures)
-        result = apply_calc_measures(
-            result,
-            core_tbl,
-            dict(plan.calc_specs),
-            known,
-            agg_specs=dict(plan.agg_specs),
-        )
+    # Execute aggregation and calc compilation via _compile_aggregation so
+    # inline reductions, windowed t.all(...) totals, and calc-of-calc chains
+    # behave identically to the non-deferred path (#314).
+    known = (
+        frozenset(merged_base_measures)
+        | frozenset(merged_calc_measures)
+        | frozenset(plan.agg_specs)
+        | frozenset(plan.calc_specs)
+    )
+    result = _compile_aggregation(
+        core_tbl,
+        list(plan.group_by_cols),
+        dict(plan.agg_specs),
+        dict(plan.calc_specs),
+        known_measures=known,
+        requested_measures=None,
+        is_post_agg=False,
+    )
 
     # --- 3. LEFT JOIN deferred dimension tables ---
     for d in deferrable:

@@ -481,3 +481,65 @@ class TestPrefixedFilterOnDeferredTable:
         # Only NYC cost center (101 = Engineering): user 1 (2 logins), user 3 (1 login)
         assert list(result["users.user_id"]) == [1, 3]
         assert list(result["users.login_count"]) == [2, 1]
+
+
+class TestDeferredJoinTotalsAndInlineReductions:
+    """t.all(...) totals and mixed inline reductions work on the deferred-join path (#314)."""
+
+    def test_deferred_join_inline_all_totals_and_mixed_reduction(self, con):
+        users_tbl = con.create_table(
+            "dj_users_314",
+            pd.DataFrame(
+                {
+                    "user_id": [1, 1, 2, 2, 3],
+                    "cost_center_id": [101, 101, 102, 102, 101],
+                    "amount": [10, 20, 30, 40, 50],
+                }
+            ),
+        )
+        cc_tbl = con.create_table(
+            "dj_cc_314",
+            pd.DataFrame({"cc_id": [101, 102], "cc_name": ["Engineering", "Marketing"]}),
+        )
+
+        def make_joined(with_entity: bool):
+            users = (
+                to_semantic_table(users_tbl, name="users")
+                .with_dimensions(
+                    user_id=Dimension(expr=lambda t: t.user_id, is_entity=True),
+                    cost_center_id=lambda t: t.cost_center_id,
+                )
+                .with_measures(
+                    login_count=lambda t: t.count(),
+                )
+                .with_measures(
+                    login_share=lambda t: t.login_count / t.all(t.login_count),
+                    inline_pct=lambda t: t.amount.sum() / t.all(t.amount.sum()),
+                    avg_amt=lambda t: t.amount.sum() / t.login_count,
+                )
+            )
+            cc = to_semantic_table(cc_tbl, name="cost_centers").with_dimensions(
+                cc_id=Dimension(expr=lambda t: t.cc_id, is_entity=with_entity),
+                cc_name=lambda t: t.cc_name,
+            )
+            return users.join_one(cc, on=lambda u, c: u.cost_center_id == c.cc_id)
+
+        deferred_df = (
+            make_joined(with_entity=True)
+            .group_by("users.user_id", "cost_centers.cc_name")
+            .aggregate("users.login_share", "users.inline_pct", "users.avg_amt")
+            .execute()
+            .sort_values("users.user_id")
+            .reset_index(drop=True)
+        )
+        standard_df = (
+            make_joined(with_entity=False)
+            .group_by("users.user_id", "cost_centers.cc_name")
+            .aggregate("users.login_share", "users.inline_pct", "users.avg_amt")
+            .execute()
+            .sort_values("users.user_id")
+            .reset_index(drop=True)
+        )
+        pd.testing.assert_frame_equal(deferred_df, standard_df)
+        assert deferred_df["users.inline_pct"].sum() == pytest.approx(1.0)
+        assert deferred_df["users.avg_amt"].tolist() == pytest.approx([15.0, 35.0, 50.0])

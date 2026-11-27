@@ -748,6 +748,7 @@ def attach_calc_totals(
     calc_specs: dict[str, Any],
     classifications: dict[str, CalcExprAnalysis],
     totals_prefix: str = TOTALS_PREFIX,
+    lifted_calc_specs: dict[str, tuple[Any, Any, Any] | None] | None = None,
 ):
     """Compute ``__bsl_totals__<calc_name>`` columns for calc-of-calc-AllOf chains.
 
@@ -800,20 +801,40 @@ def attach_calc_totals(
             continue
         cm = calc_specs[calc_name]
         fn = cm.expr if hasattr(cm, "expr") else cm
-        try:
-            scope = _TotalsResolvingScope(real_agg_tbl, totals_prefix)
-            if hasattr(fn, "_resolver") and hasattr(fn, "resolve"):
-                totals_expr = fn.resolve(scope)
-            elif callable(fn):
-                totals_expr = fn(scope)
-            else:
-                totals_expr = fn
-        except Exception as exc:
-            raise TotalsNotAvailableError(
-                f"Could not evaluate totals for calc measure {calc_name!r}; "
-                "a skipped totals column would silently substitute the "
-                "per-group value for the grand total."
-            ) from exc
+        lifted = (lifted_calc_specs or {}).get(calc_name)
+        if lifted is not None:
+            lifted_expr, lifted_vt, lifted_totals_vt = lifted
+            lifted_op = _to_op(lifted_expr)
+            real_op = _to_op(real_agg_tbl)
+            real_cols = set(getattr(real_agg_tbl, "columns", ()))
+            subs: dict = {}
+            for src_vt in (lifted_vt, lifted_totals_vt):
+                if src_vt is None:
+                    continue
+                src_vt_op = _to_op(src_vt)
+                src_schema = getattr(src_vt_op, "schema", None)
+                if src_schema is not None:
+                    for col_name in src_schema.items():
+                        c = col_name[0]
+                        prefixed = f"{totals_prefix}{c}"
+                        if prefixed in real_cols:
+                            subs[Field(src_vt_op, c)] = Field(real_op, prefixed)
+            totals_expr = lifted_op.replace(subs).to_expr()
+        else:
+            try:
+                scope = _TotalsResolvingScope(real_agg_tbl, totals_prefix)
+                if hasattr(fn, "_resolver") and hasattr(fn, "resolve"):
+                    totals_expr = fn.resolve(scope)
+                elif callable(fn):
+                    totals_expr = fn(scope)
+                else:
+                    totals_expr = fn
+            except Exception as exc:
+                raise TotalsNotAvailableError(
+                    f"Could not evaluate totals for calc measure {calc_name!r}; "
+                    "a skipped totals column would silently substitute the "
+                    "per-group value for the grand total."
+                ) from exc
         col = f"{totals_prefix}{calc_name}"
         real_agg_tbl = real_agg_tbl.mutate(**{col: totals_expr})
 
@@ -1189,7 +1210,11 @@ def lift_inline_reductions(
     else:
         intermediate = op
 
-    field_subs = {r: Field(new_vt_op, reduction_to_name[id(r)]) for r in base_reductions}
+    field_subs: dict = {
+        vt_op: new_vt_op,
+        totals_vt_op: new_totals_vt_op,
+        **{r: Field(new_vt_op, reduction_to_name[id(r)]) for r in base_reductions},
+    }
     new_op = intermediate.replace(field_subs)
 
     lifted_aggs = {anon: r.to_expr() for anon, r in name_to_reduction.items()}
