@@ -1738,7 +1738,7 @@ def _compile_aggregation(
                 )
                 analysis = analyze_calc_expr(
                     new_expr,
-                    known_measures=known_measures,
+                    known_measures=known_measures | frozenset(lifted),
                     base_table_op=base_op,
                     totals_vt_op=_to_op(new_totals_vt),
                 )
@@ -1887,7 +1887,13 @@ def _compile_aggregation(
     # each needed calc lambda against the totals columns to derive the
     # calc's totals value (constant across rows).
     if calc_specs and totals_arbitrary_specs:
-        real_agg_tbl = attach_calc_totals(real_agg_tbl, calc_specs, classifications, TOTALS_PREFIX)
+        real_agg_tbl = attach_calc_totals(
+            real_agg_tbl,
+            calc_specs,
+            classifications,
+            TOTALS_PREFIX,
+            lifted_calc_specs=lifted_calc_specs,
+        )
 
     # --- Apply calc measures -----------------------------------------
     if calc_specs:
@@ -2523,10 +2529,26 @@ def _find_deferrable_joins(
         if not entity_dims:
             return
 
-        # Check: no measures from right table are used in aggregation
-        for agg_name in agg_names:
+        # Check: no measures (or calc measure deps) from right table are used in aggregation
+        merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
+        for agg_name, agg_fn in agg_names.items():
             if agg_name.startswith(f"{right_name}."):
                 return  # Right table has measures in agg → can't defer
+            cm = merged_calc_measures.get(agg_name)
+            if isinstance(cm, CalcMeasure) and any(
+                dep.startswith(f"{right_name}.") for dep in cm.depends_on
+            ):
+                return
+            unwrapped = _unwrap(agg_fn)
+            if _detect_bare_name_lambda(unwrapped) is None and callable(unwrapped):
+                # Inline agg/calc expression: check if it references right_name
+                try:
+                    right_tbl_check = _to_untagged(right)
+                    ext = _extract_columns_from_callable(unwrapped, right_tbl_check)
+                    if ext.is_success() and ext.columns:
+                        return
+                except Exception:
+                    pass
 
         # Get join keys for the right table
         right_join_keys = join_tree_info.table_join_keys.get(right_name, set())
