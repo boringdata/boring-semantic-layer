@@ -360,6 +360,7 @@ def evaluate_calc_lambda(
     known_measures: frozenset[str],
     virtual_agg_schema: dict[str, Any] | None = None,
     priority_measures: frozenset[str] | None = None,
+    base_table_transform: Any | None = None,
 ):
     """Run a calc-measure lambda and return the ibis expression it builds.
 
@@ -374,6 +375,8 @@ def evaluate_calc_lambda(
     Returns ``(expr, vt, totals_vt)``. Callers that only need the
     virtual aggregated table can ignore the third element.
     """
+    if base_table_transform is not None:
+        base_tbl = base_table_transform(base_tbl)
     if virtual_agg_schema is None:
         virtual_agg_schema = {name: "float64" for name in known_measures}
     if not virtual_agg_schema:
@@ -577,6 +580,8 @@ def apply_calc_measures(
 
     for name in ordered:
         fn = calc_exprs[name]
+        spec_obj = calc_specs[name]
+        base_transform = getattr(spec_obj, "base_table_transform", None)
         cur_known = known_measures | frozenset(real_agg_tbl.columns)
         virtual_schema = {
             col: real_agg_tbl[col].type() for col in real_agg_tbl.columns if col in cur_known
@@ -587,6 +592,7 @@ def apply_calc_measures(
             cur_known,
             virtual_schema,
             priority_measures=priority[name],
+            base_table_transform=base_transform,
         )
         analysis = analyze_calc_expr(
             expr,
@@ -862,10 +868,15 @@ def classify_calc_lambdas(
         # through as a non-callable, the analyzer fails, and the calc is
         # misclassified as not referencing ``t.all(...)`` (breaking totals).
         fn = getattr(spec, "expr", spec)
+        base_transform = getattr(spec, "base_table_transform", None)
         try:
             virtual_schema = {n: "float64" for n in known_measures}
             expr, _vt, totals_vt = evaluate_calc_lambda(
-                fn, base_tbl, known_measures, virtual_schema
+                fn,
+                base_tbl,
+                known_measures,
+                virtual_schema,
+                base_table_transform=base_transform,
             )
             out[name] = analyze_calc_expr(
                 expr,

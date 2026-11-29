@@ -444,23 +444,39 @@ def _validate_join_leaf(model, metadata, side: str) -> None:
     except Exception:
         return
     name = metadata.get("name") or side
-    for kind, fields in (("dimension", op.get_dimensions()), ("measure", op.get_measures())):
+    raw_cols = frozenset(getattr(tbl, "columns", ()))
+    dims = op.get_dimensions()
+    meas = op.get_measures()
+    blocked = frozenset(meas) | frozenset(op.get_calculated_measures())
+    for kind, fields in (("dimension", dims), ("measure", meas)):
         for fname, fn in fields.items():
             try:
                 fn(tbl)
             except (AttributeError, KeyError) as exc:
-                raise ValueError(
-                    f"Round-trip could not recover the {side} join table "
-                    f"{name!r}: its {kind} {fname!r} does not resolve against "
-                    f"the recovered table ({type(exc).__name__}: {exc}). "
-                    "If the underlying error names a missing METHOD, the "
-                    "field's expression uses an API this ibis runtime does "
-                    "not have (e.g. Column.filter — use .sum(where=...) "
-                    "forms instead). If it names a missing COLUMN, the "
-                    "expression was lowered through the pre-aggregation "
-                    "path and cannot be reconstructed — serialize the model "
-                    "(or the un-aggregated join) instead."
-                ) from exc
+                scope = bsl_ops._RootLexicalScope(
+                    tbl,
+                    raw_cols,
+                    dims,
+                    resolving=(fname,) if kind == "dimension" else (),
+                    blocked_dims=frozenset() if kind == "dimension" else blocked,
+                )
+                try:
+                    fn(scope)
+                except (AttributeError, KeyError, ValueError):
+                    raise ValueError(
+                        f"Round-trip could not recover the {side} join table "
+                        f"{name!r}: its {kind} {fname!r} does not resolve against "
+                        f"the recovered table ({type(exc).__name__}: {exc}). "
+                        "If the underlying error names a missing METHOD, the "
+                        "field's expression uses an API this ibis runtime does "
+                        "not have (e.g. Column.filter — use .sum(where=...) "
+                        "forms instead). If it names a missing COLUMN, the "
+                        "expression was lowered through the pre-aggregation "
+                        "path and cannot be reconstructed — serialize the model "
+                        "(or the un-aggregated join) instead."
+                    ) from exc
+                except Exception:
+                    continue
             except Exception:
                 continue
 

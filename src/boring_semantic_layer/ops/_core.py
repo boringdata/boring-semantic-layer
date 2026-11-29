@@ -85,6 +85,7 @@ from ._values import (
     _ensure_wrapped,
     _is_deferred,
     _reject_bool_resolution,
+    _RootLexicalScope,
 )
 
 logger = logging.getLogger(__name__)
@@ -502,11 +503,14 @@ def _reject_unresolvable_group_keys(
 
 def _extract_missing_column_name(exc: Exception) -> str | None:
     """Extract a missing column/attribute name from common resolution errors."""
+    if isinstance(exc, KeyError) and exc.args and isinstance(exc.args[0], str):
+        return exc.args[0]
     message = str(exc)
     patterns = (
         r"has no attribute ['\"]([^'\"]+)['\"]",
         r"non-existent column ['\"]([^'\"]+)['\"]",
         r"Column ['\"]([^'\"]+)['\"] is not found",
+        r"No column ['\"]([^'\"]+)['\"] found",
         r"KeyError: ['\"]([^'\"]+)['\"]",
         r"['\"]([^'\"]+)['\"] is not a known measure or column",
     )
@@ -656,7 +660,13 @@ def _mutate_measure_dimension_deps(
 
     def probe(spec: Any) -> None:
         if isinstance(spec, CalcMeasure):
-            evaluate_calc_lambda(spec.expr, tbl, known, priority_measures=spec.prefer_known)
+            evaluate_calc_lambda(
+                spec.expr,
+                tbl,
+                known,
+                priority_measures=spec.prefer_known,
+                base_table_transform=spec.base_table_transform,
+            )
         else:
             spec(tbl)
 
@@ -1113,7 +1123,13 @@ class SemanticTableOp(Relation):
             for name, calc in calc_measures.items():
                 fn = calc.expr if isinstance(calc, CalcMeasure) else calc
                 try:
-                    expr, _vt, _tvt = evaluate_calc_lambda(fn, enriched, known_set, measure_schema)
+                    expr, _vt, _tvt = evaluate_calc_lambda(
+                        fn,
+                        enriched,
+                        known_set,
+                        measure_schema,
+                        base_table_transform=getattr(calc, "base_table_transform", None),
+                    )
                     base_values[name] = expr.op()
                 except Exception as e:
                     logger.debug("calc-measure type inference failed for %r: %s", name, e)
@@ -1392,7 +1408,7 @@ class SemanticProjectOp(_SourcePassThroughOp, Relation):
             return tbl.select([getattr(tbl, f) for f in self.fields])
 
         merged_dimensions = _get_merged_fields(all_roots, "dimensions", source=self.source)
-        merged_measures = _get_merged_fields(all_roots, "measures")
+        merged_measures = _get_merged_fields(all_roots, "measures", source=self.source)
 
         dims, meas, raw_fields = _classify_fields(self.fields, merged_dimensions, merged_measures)
 
@@ -1728,6 +1744,7 @@ def _compile_aggregation(
                     known_with_keys,
                     virtual_schema,
                     priority_measures=cm.prefer_known,
+                    base_table_transform=cm.base_table_transform,
                 )
                 new_expr, new_vt, new_totals_vt, lifted = lift_inline_reductions(
                     expr,
@@ -1946,6 +1963,7 @@ def _compile_aggregation(
                     cur_known,
                     virtual_schema,
                     priority_measures=calc_specs[name].prefer_known,
+                    base_table_transform=calc_specs[name].base_table_transform,
                 )
                 rewritten_expr, rewritten_vt, rewritten_totals_vt, lifted = lift_inline_reductions(
                     expr0,
@@ -2987,12 +3005,27 @@ def _infer_join_wrapper_measure_owner(
     for table_name, table_op in join_tree_info.table_ops.items():
         try:
             raw_tbl = _to_untagged(table_op)
-            extraction = _extract_columns_from_callable(probe, raw_tbl)
+            table_dims = _get_field_dict(table_op, "dimensions")
+            table_blocked = frozenset(_get_field_dict(table_op, "measures")) | frozenset(
+                _get_field_dict(table_op, "calc_measures")
+            )
+            scoped_tbl = _RootLexicalScope(
+                raw_tbl,
+                frozenset(raw_tbl.columns),
+                table_dims,
+                blocked_dims=table_blocked,
+                prefix=table_name,
+                allow_prefixed=True,
+            )
+            extraction = _extract_columns_from_callable(probe, scoped_tbl)
         except Exception:
             continue
         if not extraction.is_success():
             continue
-        if not extraction.columns:
+        cols = extraction.columns or projection_utils.extract_columns_from_callable_safe(
+            probe, scoped_tbl
+        )
+        if not cols:
             continue
         owners.append(table_name)
 
@@ -3375,10 +3408,30 @@ class SemanticAggregateOp(Relation):
                 for name, cardinality in join_tree_info.table_cardinalities.items()
                 if cardinality == "root"
             }
+            merged_base_for_routing = _get_merged_fields(all_roots, "measures", source=join_op)
+            merged_calc_for_routing = _get_merged_fields(all_roots, "calc_measures", source=join_op)
             requested_from_non_root = any(
                 "." in name and name.split(".", 1)[0] not in root_names for name in self.aggs
             )
-            merged_base_for_routing = _get_merged_fields(all_roots, "measures")
+            if not requested_from_non_root:
+                for name, fn_wrapped in self.aggs.items():
+                    if "." in name:
+                        continue
+                    ref = _detect_bare_name_lambda(_unwrap(fn_wrapped)) or name
+                    resolved = _resolve_short_name(
+                        ref, merged_base_for_routing, merged_calc_for_routing
+                    )
+                    if resolved and "." in resolved:
+                        if resolved.split(".", 1)[0] not in root_names:
+                            requested_from_non_root = True
+                            break
+                        cm = merged_calc_for_routing.get(resolved)
+                        if isinstance(cm, CalcMeasure) and any(
+                            "." in dep and dep.split(".", 1)[0] not in root_names
+                            for dep in cm.depends_on
+                        ):
+                            requested_from_non_root = True
+                            break
             requested_wrapper_base = any(
                 "." not in name and name in merged_base_for_routing for name in self.aggs
             )
@@ -3418,17 +3471,58 @@ class SemanticAggregateOp(Relation):
             # When all names are unprefixed (single-table or post-agg), the
             # dict is empty and `or None` disables pruning — correct since
             # there's nothing to prune in that case.
-            for name in (*self.keys, *self.aggs.keys()):
+            merged_dims_for_prune = _get_merged_fields(all_roots, "dimensions", source=join_op)
+            merged_base_for_prune = _get_merged_fields(all_roots, "measures", source=join_op)
+            merged_calc_for_prune = _get_merged_fields(all_roots, "calc_measures", source=join_op)
+            can_prune = True
+            for name in self.keys:
                 if "." in name:
                     tbl_prefix = name.split(".", 1)[0]
                     needed_tables.setdefault(tbl_prefix, set()).add(name)
+                else:
+                    resolved = _resolve_short_name(name, merged_dims_for_prune, {})
+                    if resolved and "." in resolved:
+                        tbl_prefix = resolved.split(".", 1)[0]
+                        needed_tables.setdefault(tbl_prefix, set()).add(resolved)
+                    else:
+                        can_prune = False
+                        break
+            if can_prune:
+                for name in self.aggs:
+                    if "." in name:
+                        tbl_prefix = name.split(".", 1)[0]
+                        needed_tables.setdefault(tbl_prefix, set()).add(name)
+                        cm = merged_calc_for_prune.get(name)
+                    else:
+                        ref = _detect_bare_name_lambda(_unwrap(self.aggs[name])) or name
+                        resolved = _resolve_short_name(
+                            ref, merged_base_for_prune, merged_calc_for_prune
+                        )
+                        if resolved and "." in resolved:
+                            tbl_prefix = resolved.split(".", 1)[0]
+                            needed_tables.setdefault(tbl_prefix, set()).add(resolved)
+                            cm = merged_calc_for_prune.get(resolved)
+                        else:
+                            can_prune = False
+                            break
+                    if isinstance(cm, CalcMeasure):
+                        for dep in cm.depends_on:
+                            if "." in dep:
+                                needed_tables.setdefault(dep.split(".", 1)[0], set()).add(dep)
+                            else:
+                                can_prune = False
+                                break
+                        if not can_prune:
+                            break
+            if not can_prune:
+                needed_tables.clear()
             tbl = join_op.to_untagged(parent_requirements=needed_tables or None)
         else:
             tbl = _to_untagged(self.source)
 
         merged_dimensions = _get_merged_fields(all_roots, "dimensions", source=join_op)
-        merged_base_measures = _get_merged_fields(all_roots, "measures")
-        merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
+        merged_base_measures = _get_merged_fields(all_roots, "measures", source=join_op)
+        merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
 
         if needed_tables:
             # Keep validation behavior for queried tables even when join pruning
@@ -3490,8 +3584,7 @@ class SemanticAggregateOp(Relation):
             merged_calc_measures=merged_calc_measures,
             tbl=tbl,
         )
-        if not is_post_agg and join_op is None and not _is_join_table(tbl):
-            # Joined models keep their existing resolution; see #310.
+        if not is_post_agg:
             tbl = _mutate_measure_dimension_deps(
                 tbl,
                 plan.agg_specs,
@@ -3774,7 +3867,8 @@ class SemanticJoinOp(Relation):
             + list(self.get_calculated_measures().keys())
             + list(meas.keys())
         )
-        scope = MeasureScope(_tbl=joined_tbl, _known=all_known)
+        classify_tbl = _with_derived_dimensions(joined_tbl, self.get_dimensions(), all_known)
+        scope = MeasureScope(_tbl=classify_tbl, _known=all_known)
 
         new_base, new_calc = (
             dict(self.get_measures()),
@@ -3942,17 +4036,33 @@ class SemanticJoinOp(Relation):
                         measures_by_table[table_name][measure_name] = measure_obj
 
         # Extract columns needed by measures (using immutable operations)
+        roots_by_name = {r.name: r for r in all_roots if getattr(r, "name", None)}
         for table_name, table_ibis in leaf_tables:
             if table_name in measures_by_table:
+                leaf_root = roots_by_name.get(table_name)
+                leaf_dims = _get_field_dict(leaf_root, "dimensions") if leaf_root else {}
+                leaf_blocked = (
+                    frozenset(_get_field_dict(leaf_root, "measures"))
+                    | frozenset(_get_field_dict(leaf_root, "calc_measures"))
+                    if leaf_root
+                    else frozenset()
+                )
+                scoped_leaf = _RootLexicalScope(
+                    table_ibis,
+                    frozenset(table_ibis.columns),
+                    leaf_dims,
+                    blocked_dims=leaf_blocked,
+                    prefix=table_name,
+                    allow_prefixed=True,
+                )
                 for measure_obj in measures_by_table[table_name].values():
-                    # All measure_obj values are Measure instances with expr attribute
-                    measure_fn = measure_obj.expr
-                    if callable(measure_fn):
-                        cols = projection_utils.extract_columns_from_callable_safe(
-                            measure_fn, table_ibis
-                        )
-                        if cols:
-                            requirements = requirements.add_columns(table_name, cols)
+                    # All measure_obj values are Measure instances (__call__ handles
+                    # both callables and Deferred expressions).
+                    cols = projection_utils.extract_columns_from_callable_safe(
+                        measure_obj, scoped_leaf
+                    )
+                    if cols:
+                        requirements = requirements.add_columns(table_name, cols)
 
         # Extract and add join key columns
         if self.on is not None:
@@ -5285,7 +5395,158 @@ def _wrap_dimension_for_renamed_column(
     )
 
 
-def _qualify_calc_measure_for_root(calc: CalcMeasure, root: SemanticTableOp) -> CalcMeasure:
+def _build_root_column_renames(
+    all_roots: Sequence[SemanticTable],
+    source: Relation | None = None,
+) -> dict[str, dict[str, str]]:
+    """Build ``{root_name: {raw_col: joined_col}}`` for every root in a join."""
+    join_lineage: dict[str, dict[str, str]] = {}
+
+    def _lineage_join(node):
+        if isinstance(node, SemanticJoinOp):
+            return node
+        if isinstance(node, SemanticTableOp):
+            wrapped = getattr(node, "_source_join", None)
+            if wrapped is not None:
+                return wrapped
+        parent = getattr(node, "source", None)
+        return _lineage_join(parent) if isinstance(parent, Relation) else None
+
+    lineage_join = _lineage_join(source)
+    if lineage_join is not None:
+        try:
+            join_lineage, _columns = _build_join_column_lineage(lineage_join)
+        except Exception:
+            logger.debug("join column-lineage analysis failed", exc_info=True)
+
+    from returns.result import Failure
+
+    from ..graph_utils import build_column_index_from_roots
+
+    column_index_result = build_column_index_from_roots(all_roots)
+    column_index = (
+        {} if isinstance(column_index_result, Failure) else column_index_result.value_or({})
+    )
+    join_depth_map = _build_join_depth_map(source) if source is not None else {}
+
+    renames_by_root: dict[str, dict[str, str]] = {}
+    for idx, root in enumerate(all_roots):
+        root_name = getattr(root, "name", None)
+        if not root_name:
+            continue
+        raw_cols = tuple(getattr(getattr(root, "table", None), "columns", ()))
+        if root_name in join_lineage:
+            renames_by_root[root_name] = dict(join_lineage[root_name])
+            continue
+        effective_depth = join_depth_map.get(root_name, idx)
+        root_renames: dict[str, str] = {}
+        for col in raw_cols:
+            candidate: dict[str, str] = {}
+            _check_and_add_rename(
+                rename_map=candidate,
+                base_column=col,
+                prefixed_name=col,
+                table_idx=idx,
+                column_index=column_index,
+                join_keys=set(),
+                join_depth=effective_depth,
+            )
+            if col in candidate:
+                root_renames[col] = candidate[col]
+        renames_by_root[root_name] = root_renames
+    return renames_by_root
+
+
+def _wrap_dimension_for_root(
+    dimension: Dimension,
+    dim_name: str,
+    raw_columns: frozenset[str],
+    root_dims: Mapping[str, Any],
+    column_renames: Mapping[str, str],
+) -> Dimension:
+    """Bind a leaf ``Dimension`` to its owning root's lexical scope."""
+
+    def scoped_accessor(table: ir.Table) -> ir.Value:
+        scope = _RootLexicalScope(
+            table,
+            raw_columns,
+            root_dims,
+            column_renames,
+            resolving=(dim_name,),
+        )
+        return dimension(scope, _dims=dict(root_dims))
+
+    return Dimension(
+        expr=scoped_accessor,
+        description=dimension.description,
+        is_entity=dimension.is_entity,
+        is_time_dimension=dimension.is_time_dimension,
+        is_event_timestamp=dimension.is_event_timestamp,
+        smallest_time_grain=dimension.smallest_time_grain,
+        derived_dimensions=dimension.derived_dimensions,
+        metadata=dimension.metadata,
+    )
+
+
+def _wrap_measure_for_root(
+    measure: Measure,
+    raw_columns: frozenset[str],
+    root_dims: Mapping[str, Any],
+    column_renames: Mapping[str, str],
+    blocked_dims: frozenset[str],
+) -> Measure:
+    """Bind a leaf ``Measure`` to its owning root's lexical scope."""
+
+    def scoped_expr(table: ir.Table) -> ir.Value:
+        scope = _RootLexicalScope(
+            table,
+            raw_columns,
+            root_dims,
+            column_renames,
+            blocked_dims=blocked_dims,
+        )
+        return measure(scope)
+
+    raw_orig = measure.original_expr
+    if _is_deferred(raw_orig):
+
+        def scoped_orig(table: ir.Table, _orig=raw_orig) -> ir.Value:
+            scope = _RootLexicalScope(
+                table,
+                raw_columns,
+                root_dims,
+                column_renames,
+                blocked_dims=blocked_dims,
+            )
+            return _orig.resolve(scope)
+    elif callable(raw_orig):
+
+        def scoped_orig(table: ir.Table, _orig=raw_orig) -> ir.Value:
+            scope = _RootLexicalScope(
+                table,
+                raw_columns,
+                root_dims,
+                column_renames,
+                blocked_dims=blocked_dims,
+            )
+            return _orig(scope)
+    else:
+        scoped_orig = raw_orig
+
+    return Measure(
+        expr=scoped_expr,
+        description=measure.description,
+        requires_unnest=measure.requires_unnest,
+        original_expr=scoped_orig,
+        metadata=measure.metadata,
+    )
+
+
+def _qualify_calc_measure_for_root(
+    calc: CalcMeasure,
+    root: SemanticTableOp,
+    column_renames: Mapping[str, str] | None = None,
+) -> CalcMeasure:
     """Bind a stored calculated measure's dependencies to its owning root.
 
     Calculated measures are authored before composition and therefore capture
@@ -5298,7 +5559,7 @@ def _qualify_calc_measure_for_root(calc: CalcMeasure, root: SemanticTableOp) -> 
     if not root.name:
         return calc
 
-    local_names = set(root.get_measures()) | set(root.get_calculated_measures())
+    local_names = frozenset(root.get_measures()) | frozenset(root.get_calculated_measures())
 
     def qualify(name: str) -> str:
         if "." in name or name not in local_names:
@@ -5308,12 +5569,32 @@ def _qualify_calc_measure_for_root(calc: CalcMeasure, root: SemanticTableOp) -> 
     qualified_dependencies = frozenset(qualify(name) for name in calc.depends_on)
     qualified_preferred = frozenset(qualify(name) for name in calc.prefer_known)
     qualified_preferred |= qualified_dependencies
+    raw_columns = frozenset(getattr(getattr(root, "table", None), "columns", ()))
+    root_dims = _get_field_dict(root, "dimensions")
+    renames = dict(column_renames or {})
+
+    def _scope_transform(
+        table: Any,
+        _raw=raw_columns,
+        _dims=root_dims,
+        _renames=renames,
+        _blocked=local_names,
+    ) -> Any:
+        return _RootLexicalScope(
+            table,
+            _raw,
+            _dims,
+            _renames,
+            blocked_dims=_blocked,
+        )
+
     return CalcMeasure(
         expr=calc.expr,
         description=calc.description,
         requires_unnest=calc.requires_unnest,
         depends_on=qualified_dependencies,
         prefer_known=qualified_preferred,
+        base_table_transform=_scope_transform,
         metadata=calc.metadata,
     )
 
@@ -5339,11 +5620,6 @@ def _merge_fields_with_prefixing(
 
     merged_fields = {}
 
-    # Sample the first root with declared fields — not all_roots[0]
-    # unconditionally. When the fact table declares no dimensions, an
-    # empty first sample would leave ``is_dimensions`` False, skip the
-    # rename map, and let a colliding right-table dimension silently
-    # read the LEFT table's column after the join.
     is_dimensions = False
     for root in all_roots:
         sample_fields = field_accessor(root)
@@ -5352,24 +5628,53 @@ def _merge_fields_with_prefixing(
             is_dimensions = isinstance(first_val, Dimension)
             break
 
-    column_rename_map = {}
-    if is_dimensions:
-        column_rename_map = _build_column_rename_map(all_roots, field_accessor, source)
+    root_renames = _build_root_column_renames(all_roots, source)
+    column_rename_map = (
+        _build_column_rename_map(all_roots, field_accessor, source) if is_dimensions else {}
+    )
 
     for root in all_roots:
         root_name = root.name
         fields_dict = field_accessor(root)
+        is_leaf_root = bool(root_name) and getattr(root, "_source_join", None) is None
+        if is_leaf_root:
+            raw_cols = frozenset(getattr(getattr(root, "table", None), "columns", ()))
+            root_dims = _get_field_dict(root, "dimensions")
+            root_meas_names = frozenset(_get_field_dict(root, "measures")) | frozenset(
+                _get_field_dict(root, "calc_measures")
+            )
+            col_renames = root_renames.get(root_name, {})
 
         for field_name, field_value in fields_dict.items():
             if root_name:
                 prefixed_name = f"{root_name}.{field_name}"
 
-                if is_dimensions and prefixed_name in column_rename_map:
+                if is_leaf_root and isinstance(field_value, Dimension):
+                    field_value = _wrap_dimension_for_root(
+                        field_value,
+                        field_name,
+                        raw_cols,
+                        root_dims,
+                        col_renames,
+                    )
+                elif is_dimensions and prefixed_name in column_rename_map:
                     field_value = _wrap_dimension_for_renamed_column(
                         field_value, column_rename_map[prefixed_name]
                     )
+                elif is_leaf_root and isinstance(field_value, Measure):
+                    field_value = _wrap_measure_for_root(
+                        field_value,
+                        raw_cols,
+                        root_dims,
+                        col_renames,
+                        blocked_dims=root_meas_names,
+                    )
                 elif isinstance(field_value, CalcMeasure):
-                    field_value = _qualify_calc_measure_for_root(field_value, root)
+                    field_value = _qualify_calc_measure_for_root(
+                        field_value,
+                        root,
+                        column_renames=col_renames if is_leaf_root else None,
+                    )
 
                 merged_fields[prefixed_name] = field_value
             else:
