@@ -4540,19 +4540,31 @@ def _get_field_type_str(field_type: Any) -> str:
     )
 
 
+def _allocate_index_value_alias(base_tbl: Any) -> str:
+    """Return a collision-free column alias for index() fragment values."""
+    occupied = frozenset(getattr(base_tbl, "columns", ()))
+    preferred = "__bsl_index_value"
+    candidate = preferred
+    suffix = 2
+    while candidate in occupied:
+        candidate = f"{preferred}_{suffix}"
+        suffix += 1
+    return candidate
+
+
 def _get_weight_expr(
     base_tbl: Any,
     by_measure: str | None,
     all_roots: list,
     is_string: bool,
 ) -> Any:
-    from .._xorq import api as xo
-
     if not by_measure:
-        return xo._.count()
+        return base_tbl.count()
 
     merged_measures = _get_merged_fields(all_roots, "measures")
-    return merged_measures[by_measure](base_tbl) if by_measure in merged_measures else xo._.count()
+    return (
+        merged_measures[by_measure](base_tbl) if by_measure in merged_measures else base_tbl.count()
+    )
 
 
 def _build_string_index_fragment(
@@ -4563,18 +4575,17 @@ def _build_string_index_fragment(
     type_str: str,
     weight_expr: Any,
 ) -> Any:
-    from .._xorq import api as xo
+    from .._xorq import get_ibis_module
 
-    return (
-        base_tbl.group_by(field_expr.name("value"))
-        .aggregate(weight=weight_expr)
-        .select(
-            fieldName=xo.literal(field_name.split(".")[-1]),
-            fieldPath=xo.literal(field_path),
-            fieldType=xo.literal(type_str),
-            fieldValue=xo._["value"].cast("string"),
-            weight=xo._["weight"],
-        )
+    val_col = _allocate_index_value_alias(base_tbl)
+    aggregated = base_tbl.group_by(field_expr.name(val_col)).aggregate(weight=weight_expr)
+    ibis_mod = get_ibis_module(aggregated)
+    return aggregated.select(
+        fieldName=ibis_mod.literal(field_name.split(".")[-1]),
+        fieldPath=ibis_mod.literal(field_path),
+        fieldType=ibis_mod.literal(type_str),
+        fieldValue=aggregated[val_col].cast("string"),
+        weight=aggregated["weight"],
     )
 
 
@@ -4584,25 +4595,28 @@ def _build_numeric_index_fragment(
     field_name: str,
     field_path: str,
     type_str: str,
-    weight_expr: Any,
+    by_measure: str | None,
+    all_roots: list,
 ) -> Any:
-    from .._xorq import api as xo
+    from .._xorq import get_ibis_module
 
-    return (
-        base_tbl.select(field_expr.name("value"))
-        .filter(xo._["value"].notnull())
-        .aggregate(
-            min_val=xo._["value"].min(),
-            max_val=xo._["value"].max(),
-            weight=weight_expr,
-        )
-        .select(
-            fieldName=xo.literal(field_name.split(".")[-1]),
-            fieldPath=xo.literal(field_path),
-            fieldType=xo.literal(type_str),
-            fieldValue=(xo._["min_val"].cast("string") + " to " + xo._["max_val"].cast("string")),
-            weight=xo._["weight"],
-        )
+    val_col = _allocate_index_value_alias(base_tbl)
+    values = base_tbl.mutate(**{val_col: field_expr}).filter(lambda t, _c=val_col: t[_c].notnull())
+    weight_expr = _get_weight_expr(values, by_measure, all_roots, is_string=False)
+    aggregated = values.aggregate(
+        min_val=values[val_col].min(),
+        max_val=values[val_col].max(),
+        weight=weight_expr,
+    )
+    ibis_mod = get_ibis_module(aggregated)
+    return aggregated.select(
+        fieldName=ibis_mod.literal(field_name.split(".")[-1]),
+        fieldPath=ibis_mod.literal(field_path),
+        fieldType=ibis_mod.literal(type_str),
+        fieldValue=(
+            aggregated["min_val"].cast("string") + " to " + aggregated["max_val"].cast("string")
+        ),
+        weight=aggregated["weight"],
     )
 
 
@@ -4641,9 +4655,6 @@ def _get_fields_to_index(
     merged_dimensions: dict,
     base_tbl: ir.Table,
 ) -> tuple[str, ...]:
-    if selector is None:
-        selector = s.all()
-
     raw_fields = _resolve_selector(selector, base_tbl, known_fields=merged_dimensions.keys())
 
     if not raw_fields:
@@ -4699,15 +4710,15 @@ class SemanticIndexOp(Relation):
 
     @property
     def values(self) -> FrozenOrderedDict[str, Any]:
-        from .._xorq import api as xo
+        from .._xorq import ibis as _xibis
 
         return FrozenOrderedDict(
             {
-                "fieldName": xo.literal("").op(),
-                "fieldPath": xo.literal("").op(),
-                "fieldType": xo.literal("").op(),
-                "fieldValue": xo.literal("").op(),
-                "weight": xo.literal(0).op(),
+                "fieldName": _xibis.literal("").op(),
+                "fieldPath": _xibis.literal("").op(),
+                "fieldType": _xibis.literal("").op(),
+                "fieldValue": _xibis.literal("").op(),
+                "weight": _xibis.literal(0).op(),
             },
         )
 
@@ -4747,15 +4758,22 @@ class SemanticIndexOp(Relation):
         )
 
         if not fields_to_index:
-            from .._xorq import api as xo
+            from .._xorq import get_ibis_module
 
-            return xo.memtable(
+            return get_ibis_module(base_tbl).memtable(
                 {
                     "fieldName": [],
                     "fieldPath": [],
                     "fieldType": [],
                     "fieldValue": [],
                     "weight": [],
+                },
+                schema={
+                    "fieldName": "string",
+                    "fieldPath": "string",
+                    "fieldType": "string",
+                    "fieldValue": "string",
+                    "weight": "int64",
                 },
             )
 
@@ -4767,31 +4785,29 @@ class SemanticIndexOp(Relation):
             )
             field_type = field_expr.type()
             type_str = _get_field_type_str(field_type)
-            weight_expr = _get_weight_expr(
+            if field_type.is_string() or not field_type.is_numeric():
+                weight_expr = _get_weight_expr(
+                    base_tbl,
+                    self.by,
+                    all_roots,
+                    field_type.is_string(),
+                )
+                return _build_string_index_fragment(
+                    base_tbl,
+                    field_expr,
+                    field_name,
+                    field_name,
+                    type_str,
+                    weight_expr,
+                )
+            return _build_numeric_index_fragment(
                 base_tbl,
+                field_expr,
+                field_name,
+                field_name,
+                type_str,
                 self.by,
                 all_roots,
-                field_type.is_string(),
-            )
-
-            return (
-                _build_string_index_fragment(
-                    base_tbl,
-                    field_expr,
-                    field_name,
-                    field_name,
-                    type_str,
-                    weight_expr,
-                )
-                if field_type.is_string() or not field_type.is_numeric()
-                else _build_numeric_index_fragment(
-                    base_tbl,
-                    field_expr,
-                    field_name,
-                    field_name,
-                    type_str,
-                    weight_expr,
-                )
             )
 
         fragments = [build_fragment(f) for f in fields_to_index]
