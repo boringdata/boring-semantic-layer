@@ -45,10 +45,12 @@ from ._core import (
     _leg_source_tables,
     _make_agg_callable,
     _mutate_dimensions_with_dependencies,
+    _mutate_measure_dimension_deps,
     _partition_agg_specs_by_source,
     _reject_unresolvable_group_keys,
     _rename_preagg_grain_to_joined_aliases,
     _resolve_expr,
+    _resolve_short_name,
     _source_join_key_pairs,
     _table_filter_resolver,
     _to_untagged,
@@ -140,8 +142,8 @@ def _build_scope(
     )
     if exact_filter_fields:
         _validate_qualified_filter_fields(exact_filter_fields, merged_dimensions, all_roots)
-    merged_base_measures = _get_merged_fields(all_roots, "measures")
-    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
+    merged_base_measures = _get_merged_fields(all_roots, "measures", source=join_op)
+    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
     group_by_cols = list(op.keys)
     join_column_lineage, _joined_column_names = _build_join_column_lineage(join_op)
     wrapper_local_dimensions = {
@@ -403,6 +405,13 @@ def _partition_by_source(scope: _PreaggScope, plan) -> dict:
     # (notably t.count()) remain explicit joined-row-grain measures.
     wrapper_specs = partitioned.get(None, {})
     for measure_name, measure_fn in tuple(wrapper_specs.items()):
+        resolved_short = _resolve_short_name(measure_name, merged_base_measures, {})
+        if resolved_short and "." in resolved_short:
+            short_owner = resolved_short.split(".", 1)[0]
+            if short_owner in scope.join_tree_info.table_ops:
+                partitioned.setdefault(short_owner, {})[measure_name] = measure_fn
+                del wrapper_specs[measure_name]
+                continue
         measure_obj = merged_base_measures.get(measure_name)
         if not isinstance(measure_obj, Measure):
             continue
@@ -461,6 +470,13 @@ def _preaggregate_sources(
         if table_name is None:
             # Unprefixed – aggregate on the full join if available
             if tbl is not None:
+                tbl = _mutate_measure_dimension_deps(
+                    tbl,
+                    measures,
+                    merged_dimensions,
+                    calc_specs=plan.calc_specs,
+                    known_measures=(*merged_base_measures, *scope.merged_calc_measures),
+                )
                 agg_exprs = {n: f(tbl) for n, f in measures.items()}
                 _totals_sources[None] = (tbl, dict(agg_exprs))
                 if group_by_cols:
@@ -620,8 +636,41 @@ def _preaggregate_sources(
                         raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
 
         table_measures = _get_field_dict(table_op, "measures")
+        table_calcs = _get_field_dict(table_op, "calc_measures")
         table_dims = _get_field_dict(table_op, "dimensions")
         raw_columns = set(raw_tbl.columns)
+        local_raw_cols = frozenset(raw_columns)
+        local_blocked = frozenset(table_measures) | frozenset(table_calcs)
+
+        def _wrap_for_leaf(
+            meas_obj: Measure,
+            _raw_cols=local_raw_cols,
+            _dims=table_dims,
+            _blocked=local_blocked,
+            _tname=table_name,
+        ):
+            from ._values import _RootLexicalScope
+
+            def _scoped_measure(
+                t,
+                _m=meas_obj,
+                _rc=_raw_cols,
+                _d=_dims,
+                _b=_blocked,
+                _tn=_tname,
+            ):
+                return _m(
+                    _RootLexicalScope(
+                        t,
+                        _rc,
+                        _d,
+                        blocked_dims=_b,
+                        prefix=_tn,
+                        allow_prefixed=True,
+                    )
+                )
+
+            return _scoped_measure
 
         # Build agg expressions on the raw table
         measure_binding_op = _to_op(raw_tbl)
@@ -632,16 +681,19 @@ def _preaggregate_sources(
         for mname, _mfn in measures.items():
             short = mname.split(".", 1)[1] if "." in mname else mname
             source_measure = (
-                table_measures.get(short) if "." in mname else merged_base_measures.get(mname)
+                table_measures.get(short)
+                if "." in mname
+                else (table_measures.get(mname) or merged_base_measures.get(mname))
             )
             if isinstance(source_measure, Measure):
-                expr = source_measure(raw_tbl)
+                scoped_source_measure = _wrap_for_leaf(source_measure)
+                expr = scoped_source_measure(raw_tbl)
                 if isinstance(expr, NestedAccessMarker):
                     # Nested arrays are a separate aggregation grain, not
                     # ibis reductions that can be inspected via `.op()`.
                     # Keep the original source-bound measure for exact
                     # target-grain compilation after group-key routing.
-                    _nested_measures_t[mname] = source_measure
+                    _nested_measures_t[mname] = scoped_source_measure
                     _tot_exprs[mname] = expr
                     if expr.operation in {"count", "nunique"}:
                         _empty_count_measures.add(mname)
@@ -669,7 +721,7 @@ def _preaggregate_sources(
                         table_name,
                         short,
                         raw_tbl,
-                        source_measure,
+                        scoped_source_measure,
                         {},
                     )
                 else:
@@ -678,7 +730,7 @@ def _preaggregate_sources(
                         # Non-decomposable (median, stddev, compound
                         # ratio): computed at the exact target grain
                         # after the grain decision below
-                        _exact_measures_t[mname] = source_measure
+                        _exact_measures_t[mname] = scoped_source_measure
                     else:
                         if reagg is not None:
                             _reagg_ops[mname] = reagg

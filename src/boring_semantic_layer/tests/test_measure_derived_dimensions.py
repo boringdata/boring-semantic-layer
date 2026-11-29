@@ -135,7 +135,7 @@ def test_measure_named_dim_not_materialized_through_dependency_at_query_time():
         model.aggregate("twice", "extra_total").execute()
 
 
-def test_joined_model_flattened_by_as_table_keeps_join_behaviour():
+def test_joined_model_flattened_by_as_table_reads_owning_derived_dim():
     sales = to_semantic_table(
         ibis.memtable({"id": [1, 2], "amount": [15, 40]}), name="sales"
     ).with_dimensions(revenue=lambda t: t.amount * 2, big=lambda t: t.revenue * 10)
@@ -145,7 +145,336 @@ def test_joined_model_flattened_by_as_table_keeps_join_behaviour():
     ).with_dimensions(label=lambda t: t.label)
     flat = sales.join_one(categories, on="id").as_table()
     model = flat.with_measures(wrapper=lambda t: t["sales.big"].sum())
-    # Out of scope for #310: joins keep main's resolution, which must not
-    # silently read categories' raw "revenue" column (1000/2000).
-    with pytest.raises(Exception, match="sales.big"):
-        model.group_by("categories.label").aggregate("wrapper").execute()
+    # Must resolve sales.big via sales's derived revenue (300/800), never
+    # categories' raw "revenue" column (1000/2000).
+    result = _records(model.group_by("categories.label").aggregate("wrapper"), "categories.label")
+    assert result == [
+        {"categories.label": "A", "wrapper": 300},
+        {"categories.label": "B", "wrapper": 800},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Issue #315: Measures over derived dimensions on joined models
+# ---------------------------------------------------------------------------
+
+
+def test_joined_join_one_measure_over_derived_dim():
+    sales = (
+        to_semantic_table(ibis.memtable({"id": [1, 2, 1], "amount": [15, 40, 5]}), name="sales")
+        .with_dimensions(
+            revenue=lambda t: t.amount * 2,
+            big=lambda t: t.revenue * 10,
+        )
+        .with_measures(
+            total_revenue=lambda t: t.revenue.sum(),
+            total_big=lambda t: t.big.sum(),
+        )
+    )
+    categories = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "label": ["A", "B"]}), name="categories")
+        .with_dimensions(
+            label=lambda t: t.label,
+            upper_label=lambda t: t.label.upper(),
+        )
+        .with_measures(label_len_sum=lambda t: t.upper_label.length().sum())
+    )
+    joined = sales.join_one(categories, on="id")
+
+    # Root measure over derived & chained derived dims, grouped by right dim
+    res_root = _records(
+        joined.group_by("categories.label").aggregate("sales.total_revenue", "sales.total_big"),
+        "categories.label",
+    )
+    assert res_root == [
+        {"categories.label": "A", "sales.total_revenue": 40, "sales.total_big": 400},
+        {"categories.label": "B", "sales.total_revenue": 80, "sales.total_big": 800},
+    ]
+
+    # Ungrouped
+    ungrouped = joined.aggregate("sales.total_big").execute()
+    assert ungrouped["sales.total_big"].tolist() == [1200]
+
+    # Right-side measure over derived dim, grouped by root
+    res_right = _records(
+        joined.group_by("sales.id").aggregate("categories.label_len_sum"),
+        "sales.id",
+    )
+    assert res_right == [
+        {"sales.id": 1, "categories.label_len_sum": 1},
+        {"sales.id": 2, "categories.label_len_sum": 1},
+    ]
+
+
+def test_joined_join_many_preagg_over_derived_dim():
+    orders = (
+        to_semantic_table(
+            ibis.memtable({"order_id": [1, 2], "customer_id": [10, 20], "amount": [100, 200]}),
+            name="orders",
+        )
+        .with_dimensions(
+            net=lambda t: t.amount * 0.9,
+            net_scaled=lambda t: t.net * 2,
+        )
+        .with_measures(
+            total_net=lambda t: t.net_scaled.sum(),
+            avg_net=lambda t: t.net.mean(),
+            distinct_net=lambda t: t.net.nunique(),
+        )
+    )
+    items = (
+        to_semantic_table(
+            ibis.memtable({"order_id": [1, 1, 2], "qty": [2, 3, 5]}),
+            name="items",
+        )
+        .with_dimensions(doubled_qty=lambda t: t.qty * 2)
+        .with_measures(total_doubled_qty=lambda t: t.doubled_qty.sum())
+    )
+    joined = orders.join_many(items, on="order_id")
+
+    res = _records(
+        joined.group_by("orders.customer_id").aggregate(
+            "orders.total_net", "orders.avg_net", "orders.distinct_net", "items.total_doubled_qty"
+        ),
+        "orders.customer_id",
+    )
+    assert res[0]["orders.total_net"] == pytest.approx(180.0)
+    assert res[0]["orders.avg_net"] == pytest.approx(90.0)
+    assert res[0]["orders.distinct_net"] == 1
+    assert res[0]["items.total_doubled_qty"] == 10
+    assert res[1]["orders.total_net"] == pytest.approx(360.0)
+    assert res[1]["items.total_doubled_qty"] == 10
+
+
+def test_joined_deferred_join_over_derived_dim():
+    from boring_semantic_layer import Dimension
+
+    sales = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 2, 1], "cat_id": [10, 20, 10], "amount": [15, 40, 5]}),
+            name="sales",
+        )
+        .with_dimensions(
+            id=Dimension(expr=lambda t: t.id, is_entity=True),
+            revenue=lambda t: t.amount * 2,
+            big=lambda t: t.revenue * 10,
+        )
+        .with_measures(total_big=lambda t: t.big.sum())
+    )
+    categories = to_semantic_table(
+        ibis.memtable({"cat_id": [10, 20], "label": ["A", "B"]}),
+        name="categories",
+    ).with_dimensions(
+        cat_id=Dimension(expr=lambda t: t.cat_id, is_entity=True),
+        label=lambda t: t.label,
+    )
+    joined = sales.join_one(categories, on="cat_id")
+    res = _records(
+        joined.group_by("sales.id", "categories.label").aggregate("sales.total_big"),
+        "sales.id",
+    )
+    assert res == [
+        {"sales.id": 1, "categories.label": "A", "sales.total_big": 400},
+        {"sales.id": 2, "categories.label": "B", "sales.total_big": 800},
+    ]
+
+
+def test_joined_ownership_and_foreign_raw_column_isolation():
+    sales = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "amount": [15, 40]}), name="sales")
+        .with_dimensions(revenue=lambda t: t.amount * 2, big=lambda t: t.revenue * 10)
+        .with_measures(
+            n=lambda t: t.count(),
+            total_big=lambda t: t.big.sum(),
+        )
+    )
+    categories = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 2], "label": ["A", "B"], "revenue": [100, 200]}),
+            name="categories",
+        )
+        .with_dimensions(
+            label=lambda t: t.label,
+            revenue=lambda t: t.revenue * 3,
+            big=lambda t: t.revenue * 5,
+        )
+        .with_measures(cat_total_big=lambda t: t.big.sum())
+    )
+    joined = sales.join_one(categories, on="id")
+
+    # 1. Both models declare revenue & big; each measure reads its own model's chain.
+    res = _records(
+        joined.group_by("categories.label").aggregate(
+            "sales.total_big", "categories.cat_total_big"
+        ),
+        "categories.label",
+    )
+    assert res == [
+        {"categories.label": "A", "sales.total_big": 300, "categories.cat_total_big": 1500},
+        {"categories.label": "B", "sales.total_big": 800, "categories.cat_total_big": 3000},
+    ]
+
+    # 2. Short-name measure lookup also respects owning model's derived dims.
+    res_short = _records(
+        joined.group_by("categories.label").aggregate("total_big", "cat_total_big"),
+        "categories.label",
+    )
+    assert res_short == [
+        {"categories.label": "A", "total_big": 300, "cat_total_big": 1500},
+        {"categories.label": "B", "total_big": 800, "cat_total_big": 3000},
+    ]
+
+    # 3. Grouping by sales.big while categories is NOT pruned still computes sales.big = 300/800.
+    res_gb = _records(
+        joined.group_by("categories.label", "sales.big").aggregate("sales.n"),
+        "categories.label",
+    )
+    assert res_gb == [
+        {"categories.label": "A", "sales.big": 300, "sales.n": 1},
+        {"categories.label": "B", "sales.big": 800, "sales.n": 1},
+    ]
+
+
+def test_joined_measure_cannot_silently_read_foreign_raw_column():
+    sales = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "amount": [15, 40]}), name="sales"
+    ).with_measures(bad=lambda t: t.revenue.sum())
+    categories = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "label": ["A", "B"], "revenue": [100, 200]}),
+        name="categories",
+    ).with_dimensions(label=lambda t: t.label)
+    joined = sales.join_one(categories, on="id")
+    with pytest.raises((AttributeError, KeyError)):
+        joined.group_by("categories.label").aggregate("sales.bad").execute()
+
+
+def test_joined_upstream_filter_does_not_shadow_derived_dim():
+    sales = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "amount": [15, 40]}), name="sales")
+        .with_dimensions(revenue=lambda t: t.amount * 2, big=lambda t: t.revenue * 10)
+        .with_measures(total_big=lambda t: t.big.sum())
+    )
+    categories = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "label": ["A", "B"], "revenue": [100, 200]}),
+        name="categories",
+    ).with_dimensions(label=lambda t: t.label, revenue=lambda t: t.revenue)
+    joined = sales.join_one(categories, on="id")
+    res = (
+        joined.filter(lambda t: t["categories.revenue"] > 50)
+        .group_by("categories.label")
+        .aggregate("sales.total_big")
+        .execute()
+        .sort_values("categories.label")
+        .to_dict("records")
+    )
+    assert res == [
+        {"categories.label": "A", "sales.total_big": 300},
+        {"categories.label": "B", "sales.total_big": 800},
+    ]
+
+
+def test_joined_wrapper_measures_on_join_one_and_join_many():
+    sales = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "amount": [15, 40]}), name="sales"
+    ).with_dimensions(revenue=lambda t: t.amount * 2, big=lambda t: t.revenue * 10)
+    categories = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "label": ["A", "B"], "revenue": [100, 200]}),
+        name="categories",
+    ).with_dimensions(label=lambda t: t.label)
+
+    j_one = sales.join_one(categories, on="id").with_measures(
+        wrapper=lambda t: t["sales.big"].sum()
+    )
+    res_one = _records(j_one.group_by("categories.label").aggregate("wrapper"), "categories.label")
+    assert res_one == [
+        {"categories.label": "A", "wrapper": 300},
+        {"categories.label": "B", "wrapper": 800},
+    ]
+
+    j_many = sales.join_many(categories, on="id").with_measures(
+        wrapper=lambda t: t["sales.big"].sum()
+    )
+    res_many = _records(
+        j_many.group_by("categories.label").aggregate("wrapper"), "categories.label"
+    )
+    assert res_many == [
+        {"categories.label": "A", "wrapper": 300},
+        {"categories.label": "B", "wrapper": 800},
+    ]
+
+    # Fan-out join_many (multiple categories rows per sales.id) must still infer
+    # ownership on `sales` and avoid double-counting.
+    categories_fanout = to_semantic_table(
+        ibis.memtable({"id": [1, 1, 2], "label": ["A", "A", "B"]}),
+        name="categories",
+    ).with_dimensions(label=lambda t: t.label)
+    res_fanout_bracket = _records(
+        sales.join_many(categories_fanout, on="id")
+        .with_measures(wrapper=lambda t: t["sales.big"].sum())
+        .group_by("categories.label")
+        .aggregate("wrapper"),
+        "categories.label",
+    )
+    assert res_fanout_bracket == [
+        {"categories.label": "A", "wrapper": 300},
+        {"categories.label": "B", "wrapper": 800},
+    ]
+
+
+def test_joined_measure_named_like_dim_does_not_hide_measure():
+    sales = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "q": [2, 3]}), name="sales")
+        .with_dimensions(revenue=lambda t: t.q * 10, extra=lambda t: t.revenue + 1)
+        .with_measures(revenue=lambda t: t.q.sum(), twice=lambda t: t.revenue * 2)
+    )
+    cats = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "label": ["A", "B"]}), name="cats"
+    ).with_dimensions(label=lambda t: t.label)
+    joined = sales.join_one(cats, on="id")
+    res = _records(joined.group_by("cats.label").aggregate("sales.twice"), "cats.label")
+    assert res == [
+        {"cats.label": "A", "sales.twice": 4},
+        {"cats.label": "B", "sales.twice": 6},
+    ]
+
+
+def test_joined_right_side_physical_column_collision():
+    sales = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "amount": [10, 20]}), name="sales"
+    ).with_dimensions(id=lambda t: t.id)
+    categories = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "amount": [100, 200]}), name="categories")
+        .with_dimensions(rev=lambda t: t.amount * 2, big_rev=lambda t: t.rev * 10)
+        .with_measures(total_big_rev=lambda t: t.big_rev.sum())
+    )
+    joined = sales.join_one(categories, on="id")
+    res = _records(joined.group_by("sales.id").aggregate("categories.total_big_rev"), "sales.id")
+    assert res == [
+        {"sales.id": 1, "categories.total_big_rev": 2000},
+        {"sales.id": 2, "categories.total_big_rev": 4000},
+    ]
+
+
+def test_joined_derived_dim_measure_serialization_roundtrip():
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    sales = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "amount": [15, 40]}), name="sales")
+        .with_dimensions(revenue=lambda t: t.amount * 2, big=lambda t: t.revenue * 10)
+        .with_measures(total_big=lambda t: t.big.sum())
+    )
+    categories = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "label": ["A", "B"], "revenue": [100, 200]}),
+        name="categories",
+    ).with_dimensions(label=lambda t: t.label)
+    q = (
+        sales.join_one(categories, on="id")
+        .group_by("categories.label")
+        .aggregate("sales.total_big")
+    )
+    rebuilt = from_tagged(to_tagged(q))
+    res = rebuilt.execute().sort_values("categories.label").to_dict("records")
+    assert res == [
+        {"categories.label": "A", "sales.total_big": 300},
+        {"categories.label": "B", "sales.total_big": 800},
+    ]
