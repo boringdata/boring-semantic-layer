@@ -1801,10 +1801,10 @@ def _compile_aggregation(
     # When any calc references ``t.all(measure_ref)``, compute that
     # measure's formula as a window function over the entire base
     # *before* group_by, then carry it through the per-group aggregation
-    # via ``arbitrary()``. This expresses "ungrouped aggregate alongside
+    # via ``min()`` / ``any()``. This expresses "ungrouped aggregate alongside
     # grouped one" as a single-pass query — no cross-join, no
-    # shared-ancestor collapse, compiles to SQL on every backend
-    # supporting window functions. Skipped on the nested-array path:
+    # shared-ancestor collapse, compiles to standard SQL on every backend
+    # supporting window functions (including Postgres). Skipped on the nested-array path:
     # totals across multiple grains aren't well-defined; we surface a
     # clear error in the apply loop.
     #
