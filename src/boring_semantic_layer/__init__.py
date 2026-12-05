@@ -36,6 +36,10 @@ from .profile import (
     ProfileError,
     get_connection,
 )
+from .views import (
+    BoundSemanticView,
+    SemanticView,
+)
 from .yaml import (
     from_config,
     from_yaml,
@@ -55,6 +59,8 @@ __all__ = [
     "time_dimension",
     "SemanticModel",
     "SemanticTable",
+    "SemanticView",
+    "BoundSemanticView",
     "Dimension",
     "Measure",
     "from_config",
