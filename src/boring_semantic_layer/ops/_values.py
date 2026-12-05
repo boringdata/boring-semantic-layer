@@ -356,12 +356,13 @@ class Dimension:
                     proxy_result = (
                         self.expr.resolve(proxy) if _is_deferred(self.expr) else self.expr(proxy)
                     )
-                except AttributeError as proxy_err:
+                except (AttributeError, KeyError) as proxy_err:
                     # Preserve explicit prefix-proxy errors (e.g. missing
                     # "model.field") to avoid silent fallback to unprefixed
                     # columns, but keep normal missing-column errors on the
                     # original table so they get the helpful formatter below.
-                    if str(proxy_err).startswith("No dimension '"):
+                    msg = proxy_err.args[0] if proxy_err.args else str(proxy_err)
+                    if isinstance(msg, str) and msg.startswith("No dimension '"):
                         raise
                 except Exception:
                     pass

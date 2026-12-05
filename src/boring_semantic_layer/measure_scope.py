@@ -67,7 +67,7 @@ class _ColumnPrefixProxy:
         full_name = f"{self._prefix}.{name}"
         if hasattr(self._tbl, "columns") and full_name in self._tbl.columns:
             return self._tbl[full_name]
-        raise KeyError(f"No column '{full_name}' found on the table.")
+        raise KeyError(full_name)
 
 
 def _resolve_column_short_name(tbl, name):
@@ -151,6 +151,10 @@ class MeasureScope:
             raise
 
     def __getitem__(self, name: str):
+        if hasattr(self.tbl, "columns") and name in self.tbl.columns:
+            return self.tbl[name]
+        if _has_prefixed_columns(self.tbl, name):
+            return _ColumnPrefixProxy(self.tbl, name)
         return _resolve_column_item(self.tbl, name)
 
     def all(self, ref):
@@ -215,6 +219,10 @@ class ColumnScope:
         return getattr(self.tbl, name)
 
     def __getitem__(self, name: str):
+        if hasattr(self.tbl, "columns") and name in self.tbl.columns:
+            return self.tbl[name]
+        if _has_prefixed_columns(self.tbl, name) or name in self.extra_prefixes:
+            return _ColumnPrefixProxy(self.tbl, name)
         return self.tbl[name]
 
     def all(self, ref):

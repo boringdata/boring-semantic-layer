@@ -318,6 +318,8 @@ class IbisCalcScope:
         resolved = self._resolve_measure_name(name)
         if resolved is not None:
             return self._virtual_agg_tbl[resolved]
+        if self._has_prefix(name):
+            return _CalcPrefixProxy(self, name)
         return self._base_tbl[name]
 
     def _rebind_to_totals(self, x: Any):

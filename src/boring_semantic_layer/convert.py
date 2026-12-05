@@ -119,6 +119,13 @@ class _Resolver:
         except AttributeError:
             if name in self._dims:
                 return self._dims[name](self._t).name(name)
+            prefix_pattern = f"{name}."
+            if (
+                any(k.startswith(prefix_pattern) for k in self._dims)
+                or _has_prefixed_columns(self._t, name)
+                or name in self._root_renames
+            ):
+                return _PrefixProxy(resolver=self, prefix=name)
             raise
 
 

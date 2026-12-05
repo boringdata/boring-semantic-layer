@@ -13,7 +13,9 @@ from ._core import (
     SemanticTableOp,
     _augment_dimensions_with_raw_columns,
     _build_aggregation_plan,
+    _build_root_column_renames,
     _DeferrableJoin,
+    _find_all_root_models,
     _get_merged_fields,
     _JoinTreeInfo,
     _mutate_dimensions_with_dependencies,
@@ -106,10 +108,20 @@ def to_untagged_with_deferred_joins(
     if filters:
         from ..convert import _Resolver
 
+        if isinstance(core_join, SemanticTableOp) and core_join.name:
+            core_root_renames = {core_join.name: {c: c for c in core_tbl.columns}}
+        else:
+            core_roots = _find_all_root_models(core_join)
+            core_root_renames = _build_root_column_renames(core_roots, core_join)
+
         for i, pred in enumerate(filters):
             pred_fn = _unwrap(pred)
             try:
-                resolver = _Resolver(core_tbl, merged_dimensions)
+                resolver = _Resolver(
+                    core_tbl,
+                    merged_dimensions,
+                    root_renames=core_root_renames,
+                )
                 pred_expr = _resolve_expr(pred_fn, resolver)
             except Exception as exc:
                 raise ValueError(

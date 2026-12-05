@@ -530,8 +530,12 @@ def test_joined_dot_prefix_calc_mixing_inline_reduction_over_derived_dim_and_mea
         ),
         "stories.story_type",
     )
-    assert len(res_many) == 2
-    assert all("top_level_share" in r and "top_level_share_deferred" in r for r in res_many)
+    assert res_many[0]["stories.story_type"] == "ask"
+    assert res_many[0]["top_level_share"] == pytest.approx(1.0)
+    assert res_many[0]["top_level_share_deferred"] == pytest.approx(1.0)
+    assert res_many[1]["stories.story_type"] == "show"
+    assert res_many[1]["top_level_share"] == pytest.approx(2.0)
+    assert res_many[1]["top_level_share_deferred"] == pytest.approx(2.0)
 
 
 def test_joined_filtered_with_measures_and_with_dimensions_dot_access():
@@ -579,3 +583,91 @@ def test_joined_filtered_with_measures_and_with_dimensions_dot_access():
         {"high_score_deferred": False, "high_score_lambda": False, "top_comments": 1},
         {"high_score_deferred": True, "high_score_lambda": True, "top_comments": 1},
     ]
+
+
+def test_joined_deferred_join_filter_on_undeclared_raw_column():
+    from ibis import _
+
+    from boring_semantic_layer import Dimension
+
+    sales = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 2, 3], "cat_id": [10, 20, 10], "raw_score": [10, 80, 90]}),
+            name="sales",
+        )
+        .with_dimensions(id=Dimension(expr=_.id, is_entity=True))
+        .with_measures(cnt=_.count())
+    )
+    categories = to_semantic_table(
+        ibis.memtable({"cat_id": [10, 20], "label": ["A", "B"]}),
+        name="categories",
+    ).with_dimensions(
+        cat_id=Dimension(expr=_.cat_id, is_entity=True),
+        label=_.label,
+    )
+    joined = sales.join_one(categories, on="cat_id")
+
+    res_def = _records(
+        joined.filter(_.sales.raw_score > 50).group_by("categories.label").aggregate("sales.cnt"),
+        "categories.label",
+    )
+    assert res_def == [
+        {"categories.label": "A", "sales.cnt": 1},
+        {"categories.label": "B", "sales.cnt": 1},
+    ]
+
+    res_lam = _records(
+        joined.filter(lambda t: t.sales.raw_score > 50)
+        .group_by("categories.label")
+        .aggregate("sales.cnt"),
+        "categories.label",
+    )
+    assert res_lam == [
+        {"categories.label": "A", "sales.cnt": 1},
+        {"categories.label": "B", "sales.cnt": 1},
+    ]
+
+
+def test_joined_dot_prefix_calc_with_all_and_bracket_derived_dim():
+    from ibis import _
+
+    stories = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 2], "story_type": ["ask", "show"]}),
+            name="stories",
+        )
+        .with_dimensions(id=_.id, story_type=_.story_type)
+        .with_measures(story_count=_.count())
+    )
+    comments = (
+        to_semantic_table(
+            ibis.memtable({"id": [10, 11, 12], "story_id": [1, 1, 2], "parent_id": [0, 10, 0]}),
+            name="comments",
+        )
+        .with_dimensions(
+            story_id=_.story_id,
+            is_top_level=(_.parent_id == 0).cast("int64"),
+        )
+        .with_measures(cnt=_.count())
+    )
+    joined = stories.join_one(comments, lambda s, c: s.id == c.story_id).with_measures(
+        share_of_all=lambda t: (
+            t.comments.is_top_level.sum().cast("float64") / t.all(t.comments.cnt)
+        ),
+        bracket_top_sum=_.comments["is_top_level"].sum(),
+        bracket_top_sum_lambda=lambda t: t["comments"]["is_top_level"].sum(),
+    )
+    res = _records(
+        joined.group_by("stories.story_type").aggregate(
+            "share_of_all", "bracket_top_sum", "bracket_top_sum_lambda"
+        ),
+        "stories.story_type",
+    )
+    assert res[0]["stories.story_type"] == "ask"
+    assert res[0]["share_of_all"] == pytest.approx(1 / 3)
+    assert res[0]["bracket_top_sum"] == 1
+    assert res[0]["bracket_top_sum_lambda"] == 1
+    assert res[1]["stories.story_type"] == "show"
+    assert res[1]["share_of_all"] == pytest.approx(1 / 3)
+    assert res[1]["bracket_top_sum"] == 1
+    assert res[1]["bracket_top_sum_lambda"] == 1

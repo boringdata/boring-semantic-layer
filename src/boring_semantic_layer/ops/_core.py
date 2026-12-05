@@ -2339,7 +2339,8 @@ def _table_filter_resolver(
             prefix, raw_name = field_name.split(".", 1)
             if prefix == table_name and raw_name in raw_columns and field_name not in dims:
                 dims[field_name] = Dimension(expr=lambda t, _name=raw_name: t[_name])
-    return _Resolver(raw_tbl, dims)
+    root_renames = {table_name: {c: c for c in raw_tbl.columns}} if table_name else {}
+    return _Resolver(raw_tbl, dims, root_renames=root_renames)
 
 
 _FIELD_TYPES = tuple({ibis_ops.Field, xorq_ops.Field})
