@@ -433,19 +433,27 @@ class SemanticTable(ir.Table):
         )
 
         op = self.op()
-        if isinstance(op, SemanticGroupByOp):
-            keys = ", ".join(repr(k) for k in op.keys)
-            raise QueryError(
-                f".mutate() is not supported on .group_by({keys}) before .aggregate() — "
-                "complete the query with .aggregate(...) first, or call .mutate() on the "
-                "model before .group_by()."
-            )
+        node = op
+        while node is not None:
+            if isinstance(
+                node,
+                SemanticAggregateOp | SemanticIndexOp | SemanticTableOp | SemanticJoinOp,
+            ):
+                break
+            if isinstance(node, SemanticGroupByOp):
+                keys = ", ".join(repr(k) for k in node.keys)
+                raise QueryError(
+                    f".mutate() is not supported on .group_by({keys}) before .aggregate() — "
+                    "complete the query with .aggregate(...) first, or call .mutate() on the "
+                    "model before .group_by()."
+                )
+            node = getattr(node, "source", None)
 
-        if _is_query_result(op) and not isinstance(op, SemanticTableOp):
+        if _is_query_result(op):
             tbl = self.to_ibis()
             for name, fn in post.items():
                 resolved = _resolve_expr(fn, tbl)
-                tbl = tbl.mutate(resolved.name(name))
+                tbl = tbl.mutate(**{name: resolved})
             return tbl
 
         def contains_join(node) -> bool:
@@ -496,15 +504,11 @@ class SemanticTable(ir.Table):
         On a definition-side expression, raises ``NotImplementedError``.
         """
         if _is_query_result(self.op()):
-            from .ops import _resolve_expr
+            from .ops import _resolve_select_item
 
             tbl = self.to_ibis()
-            resolved_args = [
-                _resolve_expr(arg, tbl) if _is_deferred(arg) else arg for arg in args
-            ]
-            resolved_kwargs = {
-                k: _resolve_expr(v, tbl) if _is_deferred(v) else v for k, v in kwargs.items()
-            }
+            resolved_args = [_resolve_select_item(arg, tbl) for arg in args]
+            resolved_kwargs = {k: _resolve_select_item(v, tbl) for k, v in kwargs.items()}
             return tbl.select(*resolved_args, **resolved_kwargs)
 
         raise NotImplementedError(

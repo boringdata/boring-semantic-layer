@@ -95,6 +95,17 @@ class TestPostAggSelect:
         assert list(df.columns) == ["cust", "doubled"]
         assert df["doubled"].tolist() == [80, 120]
 
+    def test_select_with_plain_ibis_expr_and_selectors(self, orders):
+        agg = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        res = agg.select("cust", tag=ibis.literal("ok"))
+        assert isinstance(res, xo.Table)
+        assert not isinstance(res, SemanticTable)
+        assert res.execute()["tag"].tolist() == ["ok", "ok"]
+
+        sel_cols = agg.select(xo.selectors.numeric())
+        assert isinstance(sel_cols, xo.Table)
+        assert list(sel_cols.columns) == ["revenue"]
+
 
 class TestPostAggMutate:
     def test_mutate_on_aggregate_stays_semantic(self, orders):
@@ -115,6 +126,19 @@ class TestPostAggMutate:
         assert isinstance(res_deferred, xo.Table)
         assert not isinstance(res_deferred, SemanticTable)
         assert res_deferred.execute()["dbl"].tolist() == [80, 120]
+
+    def test_mutate_with_scalar_literals(self, orders):
+        wrapped = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        res = wrapped.mutate(one=1, flag=True)
+        assert isinstance(res, xo.Table)
+        assert not isinstance(res, SemanticTable)
+        df = res.execute()
+        assert df["one"].tolist() == [1, 1]
+        assert df["flag"].tolist() == [True, True]
+
+        idx_res = orders.index("cust").mutate(one=1)
+        assert isinstance(idx_res, xo.Table)
+        assert idx_res.execute()["one"].unique().tolist() == [1]
 
 
 class TestSemanticIndexOpQueryResult:
@@ -153,6 +177,11 @@ class TestAsTableAndComparePeriods:
         assert not isinstance(sel, SemanticTable)
         assert sel.execute().shape == (2, 2)
 
+        mut = tbl_model.mutate(dbl=_.revenue * 2)
+        assert isinstance(mut, xo.Table)
+        assert not isinstance(mut, SemanticTable)
+        assert sorted(mut.execute()["dbl"].tolist()) == [80, 120]
+
     def test_as_table_from_filter_is_still_definition(self, orders):
         filtered_model = orders.filter(lambda t: t.amt > 10).as_table()
         with pytest.raises(QueryError, match="definition, not a query"):
@@ -173,6 +202,11 @@ class TestAsTableAndComparePeriods:
         df = sel.execute()
         assert set(df.columns) == {"cust", "revenue_current", "revenue_previous"}
 
+        mut = cp.mutate(one=1)
+        assert isinstance(mut, xo.Table)
+        assert not isinstance(mut, SemanticTable)
+        assert mut.execute()["one"].tolist() == [1, 1]
+
 
 class TestDefinitionSideRefusals:
     def test_select_refused_on_definitions(self, orders, customers):
@@ -188,8 +222,13 @@ class TestDefinitionSideRefusals:
                 expr.select("cust")
 
     def test_mutate_refused_on_group_by(self, orders):
-        with pytest.raises(QueryError, match="before .aggregate"):
-            orders.group_by("cust").mutate(x=lambda t: t.amt * 2)
+        for expr in (
+            orders.group_by("cust"),
+            orders.group_by("cust").order_by("cust"),
+            orders.group_by("cust").limit(2),
+        ):
+            with pytest.raises(QueryError, match="before .aggregate"):
+                expr.mutate(x=lambda t: t.amt * 2)
 
     def test_execute_refused_on_definitions(self, orders, customers):
         for expr in (
