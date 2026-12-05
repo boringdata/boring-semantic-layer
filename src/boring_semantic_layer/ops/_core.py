@@ -4442,8 +4442,13 @@ class SemanticJoinOp(Relation):
     def compile(self, **kwargs):
         return _rebind_to_canonical_backend(self.to_untagged()).compile(**kwargs)
 
-    def sql(self, **kwargs):
-        return ibis.to_sql(_rebind_to_canonical_backend(self.to_untagged()), **kwargs)
+    def sql(self, dialect=None, **kwargs):
+        from .._xorq import get_ibis_module
+
+        untagged = _rebind_to_canonical_backend(self.to_untagged())
+        if dialect is not None:
+            kwargs["dialect"] = dialect
+        return get_ibis_module(untagged).to_sql(untagged, **kwargs)
 
     def __getitem__(self, key):
         dims_dict = self.get_dimensions()
@@ -4806,18 +4811,31 @@ class SemanticIndexOp(Relation):
     def limit(self, n: int, offset: int = 0) -> SemanticLimit:
         return _expr_module().SemanticLimit(source=self, n=n, offset=offset)
 
-    def execute(self):
-        return _rebind_to_canonical_backend(self.to_untagged()).execute()
+    def bind(self, con) -> SemanticIndexOp:
+        from ._compat import _bind_semantic_op
+
+        return _bind_semantic_op(self, con)
+
+    def execute(self, *, backend=None, **kwargs):
+        target = self.bind(backend) if backend is not None else self
+        return _rebind_to_canonical_backend(target.to_untagged()).execute(**kwargs)
 
     def as_expr(self):
         """Return self as expression."""
         return self
 
-    def compile(self, **kwargs):
-        return self.to_untagged().compile(**kwargs)
+    def compile(self, *, backend=None, **kwargs):
+        target = self.bind(backend) if backend is not None else self
+        return _rebind_to_canonical_backend(target.to_untagged()).compile(**kwargs)
 
-    def sql(self, **kwargs):
-        return ibis.to_sql(self.to_untagged(), **kwargs)
+    def sql(self, dialect=None, *, backend=None, **kwargs):
+        from .._xorq import get_ibis_module
+
+        target = self.bind(backend) if backend is not None else self
+        untagged = _rebind_to_canonical_backend(target.to_untagged())
+        if dialect is not None:
+            kwargs["dialect"] = dialect
+        return get_ibis_module(untagged).to_sql(untagged, **kwargs)
 
     def __getitem__(self, key):
         return self.to_untagged()[key]

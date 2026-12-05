@@ -7,6 +7,7 @@ DatabaseTable backends so composed expressions share one connection.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -162,3 +163,199 @@ def _rebind_to_canonical_backend(expr):
         return expr
 
     return _rebind_to_backend(expr, canonical)
+
+
+def _is_plain_or_xorq_table(obj) -> bool:
+    import ibis as _plain_ibis
+
+    from .._xorq import Table as XorqTable
+
+    return isinstance(obj, (_plain_ibis.expr.types.Table, XorqTable))
+
+
+def _leaf_table_op_types() -> tuple[type, ...]:
+    import ibis as _plain_ibis
+
+    from .._xorq import relations as xorq_rel
+
+    plain_rel = _plain_ibis.expr.operations.relations
+    types = [plain_rel.UnboundTable, plain_rel.DatabaseTable]
+    for cls in (xorq_rel.UnboundTable, xorq_rel.DatabaseTable):
+        if cls not in types:
+            types.append(cls)
+    return tuple(types)
+
+
+def _resolve_table_node(node, target, seen_names: set[str]):
+    seen_names.add(node.name)
+
+    if callable(getattr(target, "table", None)):
+        ns = getattr(node, "namespace", None)
+        catalog = getattr(ns, "catalog", None)
+        database = getattr(ns, "database", None)
+        if catalog is not None and database is not None:
+            tbl = target.table(node.name, database=(catalog, database))
+        elif catalog is not None:
+            tbl = target.table(node.name, database=(catalog, None))
+        elif database is not None:
+            tbl = target.table(node.name, database=database)
+        else:
+            tbl = target.table(node.name)
+        return _ensure_xorq_table(tbl)
+
+    if isinstance(target, Mapping):
+        if node.name not in target:
+            available = ", ".join(sorted(repr(k) for k in target)) or "none"
+            raise KeyError(
+                f"Table {node.name!r} not found in binding mapping (available: {available})"
+            )
+        return _ensure_xorq_table(target[node.name])
+
+    if _is_plain_or_xorq_table(target):
+        if len(seen_names) > 1:
+            names = ", ".join(sorted(repr(n) for n in seen_names))
+            raise ValueError(
+                f"Cannot bind multi-table expression ({names}) to a single Table; "
+                "pass a backend or a Mapping[str, Table] instead."
+            )
+        return _ensure_xorq_table(target)
+
+    raise TypeError(
+        f"Cannot bind to {type(target).__name__!r}; "
+        "expected a backend with .table(), a Mapping[str, Table], or a Table."
+    )
+
+
+def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
+    """Rebind UnboundTable and DatabaseTable nodes in *table* to *target*.
+
+    *target* may be a backend with ``.table()``, a ``Mapping[str, Table]``,
+    or a single ``Table`` (when *table* references at most one distinct table
+    name). ``InMemoryTable`` / ``MemTable`` nodes are left untouched.
+    """
+    seen_names = _seen_names if _seen_names is not None else set()
+    leaf_types = _leaf_table_op_types()
+    root_op = table.op()
+
+    if isinstance(root_op, leaf_types):
+        return _resolve_table_node(root_op, target, seen_names)
+
+    is_xorq_expr = "xorq.vendor.ibis" in type(table).__module__
+
+    def replacer(node, _kwargs):
+        if isinstance(node, leaf_types):
+            bound_tbl = _resolve_table_node(node, target, seen_names)
+            bound_op = bound_tbl.op()
+            bound_is_xorq = "xorq.vendor.ibis" in type(bound_op).__module__
+            if is_xorq_expr and not bound_is_xorq:
+                raise TypeError(
+                    f"Cannot rebind compound xorq table expression to plain-ibis-only "
+                    f"table {node.name!r} (unsupported by xorq)."
+                )
+            return bound_op
+        if _kwargs:
+            kwargs = dict(zip(node.__argnames__, node.__args__, strict=False))
+            kwargs.update(_kwargs)
+            return node.__recreate__(kwargs)
+        return node
+
+    return root_op.replace(replacer).to_expr()
+
+
+def _bind_semantic_op(op, target, _seen_names: set[str] | None = None):
+    """Recursively rebind all underlying table nodes in a Semantic*Op tree."""
+    seen_names = _seen_names if _seen_names is not None else set()
+    op_cls = type(op)
+    op_name = op_cls.__name__
+
+    if op_name == "SemanticTableOp":
+        dims = op.get_dimensions()
+        meas = op.get_measures()
+        calc_meas = op.get_calculated_measures()
+        if op._source_join is not None:
+            bound_join = _bind_semantic_op(op._source_join, target, seen_names)
+            return op_cls(
+                table=bound_join.to_untagged(),
+                dimensions=dims,
+                measures=meas,
+                calc_measures=calc_meas,
+                name=op.name,
+                description=op.description,
+                _source_join=bound_join,
+                _materialized_result=op._materialized_result,
+            )
+        bound_table = _bind_table_expr(op.table, target, seen_names)
+        return op_cls(
+            table=bound_table,
+            dimensions=dims,
+            measures=meas,
+            calc_measures=calc_meas,
+            name=op.name,
+            description=op.description,
+            _source_join=None,
+            _materialized_result=op._materialized_result,
+        )
+
+    if op_name == "SemanticJoinOp":
+        return op_cls(
+            left=_bind_semantic_op(op.left, target, seen_names),
+            right=_bind_semantic_op(op.right, target, seen_names),
+            how=op.how,
+            on=op.on,
+            cardinality=op.cardinality,
+        )
+
+    if op_name == "SemanticFilterOp":
+        return op_cls(
+            source=_bind_semantic_op(op.source, target, seen_names),
+            predicate=op.predicate,
+        )
+
+    if op_name == "SemanticProjectOp":
+        return op_cls(
+            source=_bind_semantic_op(op.source, target, seen_names),
+            fields=op.fields,
+        )
+
+    if op_name == "SemanticGroupByOp":
+        return op_cls(
+            source=_bind_semantic_op(op.source, target, seen_names),
+            keys=op.keys,
+        )
+
+    if op_name == "SemanticAggregateOp":
+        return op_cls(
+            source=_bind_semantic_op(op.source, target, seen_names),
+            keys=op.keys,
+            aggs=op.aggs,
+            nested_columns=op.nested_columns,
+        )
+
+    if op_name == "SemanticOrderByOp":
+        return op_cls(
+            source=_bind_semantic_op(op.source, target, seen_names),
+            keys=op.keys,
+        )
+
+    if op_name == "SemanticLimitOp":
+        return op_cls(
+            source=_bind_semantic_op(op.source, target, seen_names),
+            n=op.n,
+            offset=op.offset,
+        )
+
+    if op_name == "SemanticUnnestOp":
+        return op_cls(
+            source=_bind_semantic_op(op.source, target, seen_names),
+            column=op.column,
+        )
+
+    if op_name == "SemanticIndexOp":
+        return op_cls(
+            source=_bind_semantic_op(op.source, target, seen_names),
+            selector=op.selector,
+            by=op.by,
+            sample=op.sample,
+        )
+
+    raise TypeError(f"Cannot bind semantic operation of type {op_name!r}")

@@ -66,7 +66,16 @@ def customers(con):
 
 @pytest.mark.parametrize(
     "sink",
-    ["execute", "to_pandas", "to_pyarrow", "to_polars", "to_pandas_batches", "sql", "compile"],
+    [
+        "execute",
+        "to_pandas",
+        "to_pyarrow",
+        "to_polars",
+        "to_pandas_batches",
+        "sql",
+        "to_sql",
+        "compile",
+    ],
 )
 def test_bare_model_refuses_output_sinks(model, sink):
     with pytest.raises(QueryError, match="definition, not a query"):
@@ -237,3 +246,17 @@ def test_pre_aggregation_mutate_registers_a_dimension(model):
 def test_pre_aggregation_mutate_result_is_still_a_definition(model):
     with pytest.raises(QueryError, match="definition, not a query"):
         model.mutate(big=lambda t: t.amt > 15).execute()
+
+
+def test_unbound_model_refuses_execute_with_backend_and_sql_with_dialect(con):
+    unbound = (
+        to_semantic_table(ibis.table({"cust": "string", "amt": "float64"}, name="orders"))
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    with pytest.raises(QueryError, match="definition, not a query"):
+        unbound.execute(backend=con)
+    with pytest.raises(QueryError, match="definition, not a query"):
+        unbound.sql(dialect="duckdb")
+    with pytest.raises(QueryError, match="definition, not a query"):
+        unbound.to_sql(dialect="duckdb")
