@@ -1,0 +1,475 @@
+"""Tests for first-class unbound models: sql(dialect=...), bind(), and execute(backend=...)."""
+
+import ibis
+import pandas as pd
+import pytest
+
+from boring_semantic_layer import to_semantic_table
+from boring_semantic_layer.errors import QueryError
+
+
+@pytest.fixture
+def unbound_orders():
+    tbl = ibis.table(
+        {"o_id": "int64", "cust": "string", "amt": "float64", "tags": "array<string>"},
+        name="orders",
+    )
+    return (
+        to_semantic_table(tbl, name="orders")
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum(), n=lambda t: t.count())
+    )
+
+
+@pytest.fixture
+def unbound_customers():
+    tbl = ibis.table({"cust": "string", "region": "string"}, name="customers")
+    return to_semantic_table(tbl, name="customers").with_dimensions(
+        cust=lambda t: t.cust,
+        region=lambda t: t.region,
+    )
+
+
+def _make_duckdb_with_orders(rows):
+    con = ibis.duckdb.connect(":memory:")
+    con.create_table("orders", pd.DataFrame(rows))
+    return con
+
+
+def _make_duckdb_with_orders_and_customers():
+    con = ibis.duckdb.connect(":memory:")
+    con.create_table(
+        "orders",
+        pd.DataFrame(
+            {
+                "o_id": [1, 2, 3],
+                "cust": ["a", "b", "a"],
+                "amt": [10.0, 20.0, 30.0],
+                "tags": [["x"], ["y"], ["z"]],
+            }
+        ),
+    )
+    con.create_table(
+        "customers",
+        pd.DataFrame({"cust": ["a", "b"], "region": ["west", "east"]}),
+    )
+    return con
+
+
+# ---------------------------------------------------------------------------
+# Offline SQL compilation across dialects
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres", "snowflake", "bigquery"])
+def test_unbound_sql_and_to_sql_across_dialects(unbound_orders, dialect):
+    q = (
+        unbound_orders.filter(lambda t: t.amt > 5)
+        .group_by("cust")
+        .aggregate("revenue")
+        .order_by("cust")
+        .limit(10)
+    )
+    sql_str = str(q.sql(dialect=dialect))
+    to_sql_str = str(q.to_sql(dialect=dialect))
+    assert sql_str == to_sql_str
+    assert "orders" in sql_str
+    assert "SUM" in sql_str.upper()
+    if dialect == "bigquery":
+        assert "`orders`" in sql_str
+    else:
+        assert '"orders"' in sql_str
+
+
+def test_unbound_joined_sql_across_dialects(unbound_orders, unbound_customers):
+    q = (
+        unbound_orders.join_one(unbound_customers, on="cust")
+        .group_by("customers.region")
+        .aggregate("orders.revenue")
+    )
+    sql_str = str(q.sql(dialect="postgres"))
+    assert '"orders"' in sql_str
+    assert '"customers"' in sql_str
+
+
+# ---------------------------------------------------------------------------
+# .bind(con) across plain ibis, xorq, joins, _source_join, mappings, tables
+# ---------------------------------------------------------------------------
+
+
+def test_bind_definition_and_query_plain_ibis(unbound_orders):
+    con = _make_duckdb_with_orders(
+        {"o_id": [1, 2], "cust": ["a", "b"], "amt": [10.0, 25.0], "tags": [["x"], ["y"]]}
+    )
+    # Definition-side bind succeeds without raising QueryError
+    bound_model = unbound_orders.bind(con)
+    df = bound_model.group_by("cust").aggregate("revenue").order_by("cust").execute()
+    assert df["cust"].tolist() == ["a", "b"]
+    assert df["revenue"].tolist() == [10.0, 25.0]
+
+    # Query-side bind also works
+    q = unbound_orders.filter(lambda t: t.amt > 15).group_by("cust").aggregate("revenue")
+    df_q = q.bind(con).execute()
+    assert df_q["cust"].tolist() == ["b"]
+    assert df_q["revenue"].tolist() == [25.0]
+
+
+def test_bind_xorq_table_and_backend():
+    xo = pytest.importorskip("xorq.api")
+    unbound_tbl = xo.table({"cust": "string", "amt": "float64"}, name="orders")
+    model = (
+        to_semantic_table(unbound_tbl, name="orders")
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    con = xo.duckdb.connect()
+    con.con.execute("CREATE TABLE orders (cust VARCHAR, amt DOUBLE)")
+    con.con.execute("INSERT INTO orders VALUES ('a', 12.0), ('a', 8.0)")
+
+    df = model.bind(con).group_by("cust").aggregate("revenue").execute()
+    assert df["cust"].tolist() == ["a"]
+    assert df["revenue"].tolist() == [20.0]
+
+
+def test_bind_multi_table_join_and_source_join(unbound_orders, unbound_customers):
+    con = _make_duckdb_with_orders_and_customers()
+    joined = unbound_orders.join_one(unbound_customers, on="cust")
+
+    df = joined.bind(con).group_by("customers.region").aggregate("orders.revenue").execute()
+    assert dict(zip(df["customers.region"], df["orders.revenue"], strict=True)) == {
+        "west": 40.0,
+        "east": 20.0,
+    }
+
+    # _source_join (via with_measures / with_dimensions on a join)
+    wrapped = joined.with_measures(double_rev=lambda t: t.amt.sum() * 2)
+    assert wrapped.op()._source_join is not None
+    df_wrapped = (
+        wrapped.bind(con).group_by("customers.region").aggregate("double_rev").execute()
+    )
+    assert dict(zip(df_wrapped["customers.region"], df_wrapped["double_rev"], strict=True)) == {
+        "west": 80.0,
+        "east": 40.0,
+    }
+
+
+def test_bind_mapping_and_missing_key(unbound_orders, unbound_customers):
+    con = _make_duckdb_with_orders_and_customers()
+    joined = unbound_orders.join_one(unbound_customers, on="cust")
+
+    bound = joined.bind({"orders": con.table("orders"), "customers": con.table("customers")})
+    df = bound.group_by("customers.region").aggregate("orders.revenue").execute()
+    assert len(df) == 2
+
+    with pytest.raises(KeyError, match="customers"):
+        joined.bind({"orders": con.table("orders")})
+
+
+def test_bind_single_table_and_reject_multi_table(unbound_orders, unbound_customers):
+    con = _make_duckdb_with_orders_and_customers()
+    df = (
+        unbound_orders.bind(con.table("orders"))
+        .group_by("cust")
+        .aggregate("revenue")
+        .order_by("cust")
+        .execute()
+    )
+    assert df["revenue"].tolist() == [40.0, 20.0]
+
+    joined = unbound_orders.join_one(unbound_customers, on="cust")
+    with pytest.raises(ValueError, match="single Table"):
+        joined.bind(con.table("orders"))
+
+
+def test_rebind_con1_to_con2():
+    con1 = _make_duckdb_with_orders(
+        {"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]}
+    )
+    con2 = _make_duckdb_with_orders(
+        {"o_id": [1, 2], "cust": ["a", "a"], "amt": [100.0, 50.0], "tags": [["x"], ["y"]]}
+    )
+    model_on_con1 = (
+        to_semantic_table(con1.table("orders"), name="orders")
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    assert model_on_con1.group_by("cust").aggregate("revenue").execute()["revenue"].tolist() == [10.0]
+
+    model_on_con2 = model_on_con1.bind(con2)
+    assert model_on_con2.group_by("cust").aggregate("revenue").execute()["revenue"].tolist() == [150.0]
+
+
+def test_bind_forwards_namespace_only_when_set():
+    calls = []
+
+    class RecordingBackend:
+        def __init__(self, real_con):
+            self._con = real_con
+
+        def table(self, name, **kwargs):
+            calls.append((name, kwargs))
+            return self._con.table(name, **kwargs)
+
+    con = ibis.duckdb.connect(":memory:")
+    con.raw_sql("CREATE SCHEMA analytics; CREATE TABLE analytics.orders (cust VARCHAR, amt DOUBLE)")
+    con.raw_sql("INSERT INTO analytics.orders VALUES ('a', 42.0)")
+    con.raw_sql("CREATE TABLE plain_orders (cust VARCHAR, amt DOUBLE)")
+    con.raw_sql("INSERT INTO plain_orders VALUES ('b', 7.0)")
+
+    rec = RecordingBackend(con)
+
+    # Without catalog/database -> no database kwarg passed
+    m_plain = (
+        to_semantic_table(ibis.table({"cust": "string", "amt": "float64"}, name="plain_orders"))
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    df1 = m_plain.bind(rec).group_by("cust").aggregate("revenue").execute()
+    assert calls[-1] == ("plain_orders", {})
+    assert df1["revenue"].tolist() == [7.0]
+
+    # With database -> database kwarg forwarded
+    m_ns = (
+        to_semantic_table(
+            ibis.table({"cust": "string", "amt": "float64"}, name="orders", database="analytics")
+        )
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    df2 = m_ns.bind(rec).group_by("cust").aggregate("revenue").execute()
+    assert calls[-1] == ("orders", {"database": "analytics"})
+    assert df2["revenue"].tolist() == [42.0]
+
+
+def test_bind_leaves_memtable_untouched():
+    mem = ibis.memtable({"cust": ["a", "b"], "amt": [5.0, 15.0]})
+    model = (
+        to_semantic_table(mem, name="mem_orders")
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    con = ibis.duckdb.connect(":memory:")
+    # Even though `con` has no `mem_orders` table, MemTable is untouched
+    df = model.bind(con).group_by("cust").aggregate("revenue").order_by("cust").execute()
+    assert df["revenue"].tolist() == [5.0, 15.0]
+
+
+def test_bind_compound_table_expression():
+    tbl = ibis.table({"cust": "string", "amt": "float64"}, name="orders").filter(
+        lambda t: t.amt > 15
+    )
+    model = (
+        to_semantic_table(tbl, name="orders")
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    con = _make_duckdb_with_orders(
+        {"o_id": [1, 2], "cust": ["a", "a"], "amt": [10.0, 30.0], "tags": [["x"], ["y"]]}
+    )
+    df = model.bind(con).group_by("cust").aggregate("revenue").execute()
+    assert df["revenue"].tolist() == [30.0]
+
+
+def test_bind_all_remaining_semantic_ops(unbound_orders):
+    con = _make_duckdb_with_orders(
+        {"o_id": [1, 2], "cust": ["a", "b"], "amt": [10.0, 20.0], "tags": [["x", "y"], ["z"]]}
+    )
+    # SemanticProjectOp
+    from boring_semantic_layer.expr import SemanticProject
+
+    proj = SemanticProject(unbound_orders.op(), ("cust", "revenue"))
+    bound_proj = proj.bind(con)
+    assert isinstance(bound_proj, SemanticProject)
+    assert len(bound_proj.to_untagged().execute()) == 2
+
+    # SemanticGroupByOp (bind definition, then aggregate)
+    gb = unbound_orders.group_by("cust")
+    assert gb.bind(con).aggregate("revenue").execute()["revenue"].sum() == 30.0
+
+    # SemanticOrderByOp & SemanticLimitOp
+    ordered_limited = (
+        unbound_orders.group_by("cust").aggregate("revenue").order_by("cust").limit(1)
+    )
+    assert ordered_limited.bind(con).execute()["cust"].tolist() == ["a"]
+
+    # SemanticUnnestOp
+    unnested = unbound_orders.unnest("tags").group_by("tags").aggregate("n")
+    assert len(unnested.bind(con).execute()) == 3
+
+
+# ---------------------------------------------------------------------------
+# Execution sinks with backend=con
+# ---------------------------------------------------------------------------
+
+
+def test_sinks_accept_backend_kwarg(unbound_orders, tmp_path):
+    con = _make_duckdb_with_orders(
+        {"o_id": [1, 2], "cust": ["a", "b"], "amt": [10.0, 20.0], "tags": [["x"], ["y"]]}
+    )
+    q = unbound_orders.group_by("cust").aggregate("revenue").order_by("cust")
+
+    assert q.execute(backend=con)["revenue"].tolist() == [10.0, 20.0]
+    assert q.to_pandas(backend=con)["revenue"].tolist() == [10.0, 20.0]
+    assert q.to_pyarrow(backend=con).num_rows == 2
+    assert q.compile(backend=con) is not None
+
+    csv_path = tmp_path / "out.csv"
+    q.to_csv(csv_path, backend=con)
+    assert csv_path.exists()
+
+    pq_path = tmp_path / "out.parquet"
+    q.to_parquet(pq_path, backend=con)
+    assert pq_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Plain-ibis fallback backend (unsupported by xorq)
+# ---------------------------------------------------------------------------
+
+
+def test_bind_plain_ibis_fallback_backend(unbound_orders, monkeypatch):
+    """When xorq conversion fails for a backend, direct UnboundTable bind still works."""
+    con = _make_duckdb_with_orders(
+        {"o_id": [1], "cust": ["a"], "amt": [99.0], "tags": [["x"]]}
+    )
+
+    class PlainOnlyBackend:
+        def table(self, name):
+            return con.table(name)
+
+    from boring_semantic_layer._xorq import from_ibis as real_from_ibis
+
+    def fail_on_plain_backend(tbl):
+        if "duckdb" in type(getattr(tbl.op(), "source", None)).__name__.lower():
+            raise TypeError("simulated unsupported backend")
+        return real_from_ibis(tbl)
+
+    monkeypatch.setattr("boring_semantic_layer._xorq.from_ibis", fail_on_plain_backend)
+
+    q = unbound_orders.group_by("cust").aggregate("revenue")
+    df = q.bind(PlainOnlyBackend()).execute()
+    assert df["revenue"].tolist() == [99.0]
+
+
+# ---------------------------------------------------------------------------
+# SemanticIndexOp bind / execute(backend=...) / sql(dialect=...)
+# ---------------------------------------------------------------------------
+
+
+def test_index_bind_execute_and_sql(unbound_orders):
+    con = _make_duckdb_with_orders(
+        {"o_id": [1, 2], "cust": ["a", "b"], "amt": [10.0, 20.0], "tags": [["x"], ["y"]]}
+    )
+    idx = unbound_orders.index("cust")
+
+    sql_str = str(idx.sql(dialect="duckdb"))
+    assert "orders" in sql_str
+
+    df_bound = idx.bind(con).execute()
+    assert set(df_bound["fieldValue"].tolist()) == {"a", "b"}
+
+    df_direct = idx.execute(backend=con)
+    assert set(df_direct["fieldValue"].tolist()) == {"a", "b"}
+
+    assert idx.compile(backend=con) is not None
+
+
+# ---------------------------------------------------------------------------
+# PR #306 guard enforcement on unbound models
+# ---------------------------------------------------------------------------
+
+
+def test_guard_still_blocks_unbound_definitions(unbound_orders):
+    con = _make_duckdb_with_orders(
+        {"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]}
+    )
+    with pytest.raises(QueryError, match="definition, not a query"):
+        unbound_orders.execute(backend=con)
+    with pytest.raises(QueryError, match="definition, not a query"):
+        unbound_orders.filter(lambda t: t.amt > 5).sql(dialect="duckdb")
+    with pytest.raises(QueryError, match=r"\.aggregate"):
+        unbound_orders.group_by("cust").execute(backend=con)
+
+
+def test_bind_mapping_rejects_non_table_value(unbound_orders):
+    with pytest.raises(TypeError, match="must be an ibis or xorq Table"):
+        unbound_orders.bind({"orders": "not_a_table"})
+
+
+def test_bind_compound_expr_flavor_mismatch(monkeypatch):
+    from boring_semantic_layer.ops._compat import _bind_table_expr
+
+    con = _make_duckdb_with_orders(
+        {"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]}
+    )
+    # 1. xorq compound expr -> plain-ibis-only backend raises TypeError
+    xo = pytest.importorskip("xorq.api")
+    xorq_compound = xo.table({"cust": "string", "amt": "float64"}, name="orders").filter(
+        lambda t: t.amt > 5
+    )
+    def fail_on_duckdb(tbl):
+        raise TypeError("simulated unsupported backend")
+
+    monkeypatch.setattr("boring_semantic_layer._xorq.from_ibis", fail_on_duckdb)
+    with pytest.raises(TypeError, match="Cannot rebind compound xorq"):
+        _bind_table_expr(xorq_compound, con)
+
+    # 2. plain-ibis compound expr -> xorq table raises TypeError
+    plain_compound = ibis.table({"cust": "string", "amt": "float64"}, name="orders").filter(
+        lambda t: t.amt > 5
+    )
+    xo_tbl = xo.table({"cust": "string", "amt": "float64"}, name="orders")
+    with pytest.raises(TypeError, match="Cannot rebind compound plain-ibis"):
+        _bind_table_expr(plain_compound, xo_tbl)
+
+
+def test_rebind_databasetable_does_not_leak_old_catalog(tmp_path):
+    db1_path = tmp_path / "source_db.duckdb"
+    con1 = ibis.duckdb.connect(str(db1_path))
+    con1.create_table("orders", pd.DataFrame({"cust": ["a"], "amt": [10.0]}))
+
+    con2 = ibis.duckdb.connect(":memory:")
+    con2.create_table("orders", pd.DataFrame({"cust": ["a"], "amt": [20.0]}))
+
+    calls = []
+
+    class RecordingBackend:
+        def table(self, name, **kwargs):
+            calls.append((name, kwargs))
+            return con2.table(name, **kwargs)
+
+    model = (
+        to_semantic_table(con1.table("orders"), name="orders")
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    df = model.bind(RecordingBackend()).group_by("cust").aggregate("revenue").execute()
+    # Must NOT forward con1's catalog ("source_db") to con2
+    assert calls == [("orders", {})]
+    assert df["revenue"].tolist() == [20.0]
+
+
+def test_index_to_sql_and_plain_ibis_fallback_sql(unbound_orders, monkeypatch):
+    idx = unbound_orders.index("cust")
+    assert str(idx.to_sql(dialect="duckdb")) == str(idx.sql(dialect="duckdb"))
+
+    con = _make_duckdb_with_orders(
+        {"o_id": [1], "cust": ["a"], "amt": [42.0], "tags": [["x"]]}
+    )
+
+    class PlainOnlyBackend:
+        def table(self, name):
+            return con.table(name)
+
+    from boring_semantic_layer._xorq import from_ibis as real_from_ibis
+
+    def fail_on_duckdb(tbl):
+        if "duckdb" in type(getattr(tbl.op(), "source", None)).__name__.lower():
+            raise TypeError("simulated unsupported backend")
+        return real_from_ibis(tbl)
+
+    monkeypatch.setattr("boring_semantic_layer._xorq.from_ibis", fail_on_duckdb)
+
+    bound = unbound_orders.bind(PlainOnlyBackend())
+    sql_str = str(bound.group_by("cust").aggregate("revenue").sql(dialect="postgres"))
+    assert '"orders"' in sql_str

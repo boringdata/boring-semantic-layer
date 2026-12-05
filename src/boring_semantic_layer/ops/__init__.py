@@ -9,6 +9,8 @@ so the split never breaks an importer.
 
 from . import _core
 from ._compat import (
+    _bind_semantic_op,
+    _bind_table_expr,
     _ensure_xorq_table,
     _rebind_to_backend,
     _rebind_to_canonical_backend,
@@ -69,6 +71,8 @@ __all__ = [
     "SemanticTableOp",
     "SemanticUnnestOp",
     "_CallableWrapper",
+    "_bind_semantic_op",
+    "_bind_table_expr",
     "_classify_measure",
     "_collect_struct",
     "_detect_bare_name_lambda",
