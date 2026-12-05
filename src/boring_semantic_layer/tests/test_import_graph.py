@@ -227,6 +227,7 @@ _LAYERS: dict[str, int] = {
     # 4: user-facing expressions and repr
     "expr": 4,
     "format": 4,
+    "views": 4,
     # 5: sugar and orchestration over expressions
     "api": 5,
     "query": 5,
