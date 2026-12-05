@@ -32,6 +32,7 @@ was registered as a measure.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Iterable
 from typing import Any
@@ -60,6 +61,12 @@ prefix represents the same-named measure computed over the totals
 aggregation; calc-measure compilation rewrites
 ``Field(totals_vt, name)`` references to point at these prefixed
 columns."""
+
+MEAN_SUM_PREFIX = "__bsl_mean_sum_"
+"""Hidden column prefix for decomposed Mean numerator (SUM) specs."""
+
+MEAN_CNT_PREFIX = "__bsl_mean_cnt_"
+"""Hidden column prefix for decomposed Mean denominator (COUNT) specs."""
 
 
 _EMPTY_VT_SCHEMA: dict[str, str] = {"__bsl_unused__": "int64"}
@@ -133,13 +140,23 @@ def _to_op(x):
 
 
 def _drop_totals_columns(tbl, totals_prefix: str = TOTALS_PREFIX):
-    """Project ``tbl`` to columns that do not carry the totals prefix.
+    """Project ``tbl`` to columns that do not carry synthetic totals prefixes.
 
-    Used after a calc-measure ``mutate`` on a cross-joined
-    ``real_with_totals`` table so the user-visible result no longer
-    exposes the synthetic totals columns.
+    Used after a calc-measure ``mutate`` so the user-visible result no
+    longer exposes synthetic ``__bsl_totals__`` or decomposed
+    ``__bsl_mean_sum_`` / ``__bsl_mean_cnt_`` columns.
     """
-    return tbl.select([c for c in tbl.columns if not c.startswith(totals_prefix)])
+    return tbl.select(
+        [
+            c
+            for c in tbl.columns
+            if not (
+                c.startswith(totals_prefix)
+                or c.startswith(MEAN_SUM_PREFIX)
+                or c.startswith(MEAN_CNT_PREFIX)
+            )
+        ]
+    )
 
 
 class IbisCalcScope:
@@ -326,8 +343,12 @@ class IbisCalcScope:
         if hasattr(x, "op") and callable(x.op):
             try:
                 op = x.op()
-                if isinstance(op, Field) and id(op.rel) == id(_to_op(self._virtual_agg_tbl)):
+                vt_op = _to_op(self._virtual_agg_tbl)
+                totals_op = _to_op(self._totals_virtual_agg_tbl)
+                if isinstance(op, Field) and id(op.rel) == id(vt_op):
                     return self._totals_virtual_agg_tbl[op.name]
+                if isinstance(op, Field) and id(op.rel) == id(totals_op):
+                    return x
 
                 # An expression *built from* measure references is the same
                 # request, one level up: evaluate it against the totals table
@@ -338,6 +359,15 @@ class IbisCalcScope:
                 over_totals = self._rebind_to_totals(x)
                 if over_totals is not None:
                     return over_totals
+
+                # If x already references only _totals_virtual_agg_tbl (no
+                # virtual_agg_tbl fields), e.g. nested t.all(t.all(m) + 1),
+                # return x directly so t.all(...) is idempotent.
+                if any(
+                    isinstance(n, Field) and id(n.rel) == id(totals_op)
+                    for n in _walk(op)
+                ):
+                    return x
 
                 Reduction = getattr(ibis_ops, "Reduction", None)
                 if Reduction is not None:
@@ -637,6 +667,142 @@ def apply_calc_measures(
     return real_agg_tbl
 
 
+def _carry_constant_total_col(col_expr):
+    """Aggregate a constant-per-row windowed-totals column across GROUP BY.
+
+    Uses ``min()`` (or ``any()`` for booleans, since Postgres lacks
+    ``MIN(boolean)``) instead of ``arbitrary()``, which Ibis compiles to
+    ``FIRST(...)`` on Postgres where that function does not exist (#281).
+    Raises :class:`TotalsNotAvailableError` for non-orderable,
+    non-boolean types so ``arbitrary()`` / ``ANY_VALUE()`` is never emitted.
+    """
+    dt = None
+    with contextlib.suppress(Exception):
+        dt = col_expr.type()
+    if dt is not None:
+        if dt.is_boolean():
+            return col_expr.any()
+        is_orderable = (
+            dt.is_numeric()
+            or dt.is_string()
+            or dt.is_temporal()
+            or dt.is_binary()
+            or dt.is_uuid()
+            or dt.is_interval()
+        )
+        if not is_orderable:
+            raise TotalsNotAvailableError(
+                f"Cannot carry windowed total across GROUP BY for non-orderable "
+                f"non-boolean column {col_expr.get_name()!r} (type {dt!r})."
+            )
+    try:
+        return col_expr.min()
+    except Exception as exc:
+        raise TotalsNotAvailableError(
+            f"Cannot carry windowed total across GROUP BY for column "
+            f"{col_expr.get_name()!r}: {exc}"
+        ) from exc
+
+
+def _make_mean_sum_spec(fn):
+    """Return an agg-spec producing ``SUM(arg, where=...)`` for a Mean spec."""
+
+    def _spec(tbl):
+        op = _to_op(fn(tbl))
+        return ibis_ops.Sum(op.arg, where=op.where).to_expr()
+
+    return _spec
+
+
+def _make_mean_cnt_spec(fn):
+    """Return an agg-spec producing ``COUNT(arg, where=...)`` for a Mean spec."""
+
+    def _spec(tbl):
+        op = _to_op(fn(tbl))
+        return ibis_ops.Count(op.arg, where=op.where).to_expr()
+
+    return _spec
+
+
+def prepare_totals_specs(
+    base_tbl,
+    regular_specs: dict[str, Any],
+    totals_for_base: Iterable[str],
+    has_group_by: bool,
+) -> tuple[dict[str, str | None], dict[str, tuple[str, str]], list[str]]:
+    """Partition ``totals_for_base`` into Tier 1 (post-agg) and Tier 2 (pre-agg).
+
+    Tier 1 covers decomposable base measures in ``_WINDOW_REAGG_METHODS``
+    (``Sum``, ``Count``, ``CountStar``, ``Min``, ``Max``, ``Any``, ``All``)
+    plus ``Mean`` (decomposed into hidden ``__bsl_mean_sum_<m>`` and
+    ``__bsl_mean_cnt_<m>`` specs in ``regular_specs`` when grouped).
+    Tier 2 covers remaining non-decomposable measures (``Median``,
+    ``Quantile``, ``CountDistinct``, ``StandardDev``, ``Variance``, etc.)
+    which use pre-group-by ``attach_windowed_totals``.
+    """
+    tier1_reagg: dict[str, str | None] = {}
+    tier1_mean: dict[str, tuple[str, str]] = {}
+    tier2_names: list[str] = []
+    mean_cls = getattr(ibis_ops, "Mean", None)
+
+    for name in sorted(totals_for_base):
+        if name not in regular_specs:
+            continue
+        try:
+            agg_expr = regular_specs[name](base_tbl)
+            op = _to_op(agg_expr)
+        except Exception:
+            tier2_names.append(name)
+            continue
+
+        reagg_method = _WINDOW_REAGG_METHODS.get(type(op))
+        if reagg_method is not None:
+            tier1_reagg[name] = reagg_method if has_group_by else None
+        elif mean_cls is not None and type(op) is mean_cls:
+            if has_group_by:
+                sum_col = f"{MEAN_SUM_PREFIX}{name}"
+                cnt_col = f"{MEAN_CNT_PREFIX}{name}"
+                regular_specs[sum_col] = _make_mean_sum_spec(regular_specs[name])
+                regular_specs[cnt_col] = _make_mean_cnt_spec(regular_specs[name])
+                tier1_mean[name] = (sum_col, cnt_col)
+            else:
+                tier1_reagg[name] = None
+        else:
+            tier2_names.append(name)
+
+    return tier1_reagg, tier1_mean, tier2_names
+
+
+def attach_post_agg_totals(
+    real_agg_tbl,
+    tier1_reagg: dict[str, str | None],
+    tier1_mean: dict[str, tuple[str, str]],
+    has_group_by: bool,
+    totals_prefix: str = TOTALS_PREFIX,
+):
+    """Attach ``__bsl_totals__<m>`` columns via post-agg ``OVER ()`` mutate."""
+    mutates: dict[str, Any] = {}
+    for name, reagg_method in tier1_reagg.items():
+        col = f"{totals_prefix}{name}"
+        if has_group_by and reagg_method is not None:
+            mutates[col] = getattr(real_agg_tbl[name], reagg_method)().over(ibis_mod.window())
+        else:
+            mutates[col] = real_agg_tbl[name]
+
+    for name, (sum_col, cnt_col) in tier1_mean.items():
+        col = f"{totals_prefix}{name}"
+        if has_group_by:
+            sum_over = real_agg_tbl[sum_col].sum().over(ibis_mod.window())
+            cnt_over = real_agg_tbl[cnt_col].sum().over(ibis_mod.window()).nullif(0)
+            mutates[col] = sum_over / cnt_over
+        else:
+            mutates[col] = real_agg_tbl[name]
+
+    if mutates:
+        real_agg_tbl = real_agg_tbl.mutate(**mutates)
+    return real_agg_tbl
+
+
 def attach_windowed_totals(
     base_tbl,
     agg_specs: dict[str, Any],
@@ -648,30 +814,31 @@ def attach_windowed_totals(
     For each name in ``total_names`` that has an entry in ``agg_specs``,
     evaluate the agg-spec callable on ``base_tbl`` to get the measure's
     aggregation expression (e.g. ``base.count()`` or
-    ``base.distance.mean()``), wrap it in ``.over(window())`` to produce
+    ``base.distance.median()``), wrap it in ``.over(window())`` to produce
     a window function over the entire base, and add the result as a
     new column ``f"{totals_prefix}{name}"``. Returns the mutated base
-    table plus a dict of arbitrary-aggregator specs that callers should
-    add to their per-group aggregation so the totals propagate as
+    table plus a dict of constant-carrying aggregator specs that callers
+    should add to their per-group aggregation so the totals propagate as
     ordinary columns on the result.
 
     This expresses "ungrouped aggregate alongside a grouped one" as a
     single-pass query: the totals are computed once via window function,
     broadcast to every base row, and surface as a per-group column via
-    ``arbitrary()`` in the aggregation. No cross-join, no shared-ancestor
-    collapse, compiles to SQL on every backend that supports window
-    functions.
+    ``min()`` (or ``any()`` for booleans) in the aggregation. No
+    cross-join, no shared-ancestor collapse, compiles to standard SQL on
+    every backend that supports window functions (including Postgres,
+    where ``arbitrary()`` would emit unsupported ``FIRST(...)``).
 
     Returns
     -------
-    (new_base_tbl, totals_arbitrary_specs):
+    (new_base_tbl, totals_carry_specs):
         - ``new_base_tbl`` carries the original columns plus
           ``__bsl_totals__<name>`` for each requested measure.
-        - ``totals_arbitrary_specs[col]`` is an agg-spec callable that
-          wraps ``t[col].arbitrary()``.
+        - ``totals_carry_specs[col]`` is an agg-spec callable that
+          carries ``t[col]`` across ``GROUP BY`` via ``min()`` / ``any()``.
     """
     new_base = base_tbl
-    arbitrary_specs: dict[str, Any] = {}
+    totals_carry_specs: dict[str, Any] = {}
     for name in total_names:
         if name not in agg_specs:
             continue
@@ -693,8 +860,8 @@ def attach_windowed_totals(
             ) from exc
         col = f"{totals_prefix}{name}"
         new_base = new_base.mutate(**{col: windowed})
-        arbitrary_specs[col] = lambda t, _c=col: t[_c].arbitrary()
-    return new_base, arbitrary_specs
+        totals_carry_specs[col] = lambda t, _c=col: _carry_constant_total_col(t[_c])
+    return new_base, totals_carry_specs
 
 
 class _TotalsResolvingScope:

@@ -508,7 +508,7 @@ def test_attach_windowed_totals_helper():
     """``attach_windowed_totals`` adds ``__bsl_totals__<name>`` columns.
 
     Direct unit test: each base measure gets a window-aggregated
-    column on the base table, plus an arbitrary() spec for the
+    column on the base table, plus a carry spec (min/any) for the
     per-group aggregation.
     """
     from boring_semantic_layer.calc_compiler import (
@@ -524,7 +524,7 @@ def test_attach_windowed_totals_helper():
         "v_sum": lambda t: t.v.sum(),
         "v_mean": lambda t: t.v.mean(),
     }
-    new_base, totals_arbitrary_specs = attach_windowed_totals(base, agg_specs, ["v_sum", "v_mean"])
+    new_base, totals_carry_specs = attach_windowed_totals(base, agg_specs, ["v_sum", "v_mean"])
     # Two new columns added to the base.
     assert f"{TOTALS_PREFIX}v_sum" in new_base.columns
     assert f"{TOTALS_PREFIX}v_mean" in new_base.columns
@@ -532,8 +532,8 @@ def test_attach_windowed_totals_helper():
     materialized = new_base.execute()
     assert (materialized[f"{TOTALS_PREFIX}v_sum"] == 100).all()
     assert (materialized[f"{TOTALS_PREFIX}v_mean"] == 25.0).all()
-    # The arbitrary specs return the totals when applied to the base.
-    assert set(totals_arbitrary_specs) == {
+    # The carry specs return the totals when applied to the base.
+    assert set(totals_carry_specs) == {
         f"{TOTALS_PREFIX}v_sum",
         f"{TOTALS_PREFIX}v_mean",
     }
@@ -645,3 +645,83 @@ def test_lift_inline_reductions_routes_window_to_totals():
     assert new_totals_id in rels_for_anon, (
         "expected Field(new_totals_vt, anon) for the windowed reduction"
     )
+
+
+def test_prepare_totals_specs_partitions_tier1_and_tier2():
+    """Tier 1 decomposable ops + Mean stay out of Tier 2; non-decomposable ops go to Tier 2."""
+    from boring_semantic_layer.calc_compiler import (
+        MEAN_CNT_PREFIX,
+        MEAN_SUM_PREFIX,
+        prepare_totals_specs,
+    )
+
+    base = xibis.table({"g": "string", "v": "int64", "flag": "boolean"}, "tier_part")
+    regular_specs = {
+        "v_sum": lambda t: t.v.sum(),
+        "v_cnt": lambda t: t.count(),
+        "v_mean": lambda t: t.v.mean(),
+        "v_any": lambda t: t.flag.any(),
+        "v_median": lambda t: t.v.median(),
+        "v_nunique": lambda t: t.g.nunique(),
+    }
+    tier1_reagg, tier1_mean, tier2_names = prepare_totals_specs(
+        base,
+        regular_specs,
+        ["v_sum", "v_cnt", "v_mean", "v_any", "v_median", "v_nunique"],
+        has_group_by=True,
+    )
+    assert tier1_reagg == {"v_sum": "sum", "v_cnt": "sum", "v_any": "any"}
+    assert tier1_mean == {"v_mean": (f"{MEAN_SUM_PREFIX}v_mean", f"{MEAN_CNT_PREFIX}v_mean")}
+    assert f"{MEAN_SUM_PREFIX}v_mean" in regular_specs
+    assert f"{MEAN_CNT_PREFIX}v_mean" in regular_specs
+    assert set(tier2_names) == {"v_median", "v_nunique"}
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    ["array<int64>", "struct<a: int64>", "map<string, int64>", "json"],
+)
+def test_carry_constant_total_col_raises_for_non_orderable_types(dtype):
+    """Non-orderable, non-boolean types raise TotalsNotAvailableError instead of arbitrary()."""
+    from boring_semantic_layer.calc_compiler import (
+        TotalsNotAvailableError,
+        _carry_constant_total_col,
+    )
+
+    t = xibis.table({"c": dtype}, "non_orderable")
+    with pytest.raises(TotalsNotAvailableError, match="non-orderable"):
+        _carry_constant_total_col(t.c)
+
+
+def test_ibis_calc_scope_nested_all_is_idempotent():
+    """IbisCalcScope.all(t.all(x)) returns the totals-table reference unchanged."""
+    from boring_semantic_layer.calc_compiler import evaluate_calc_lambda
+
+    base = xibis.table({"g": "string", "v": "int64"}, "scope_nested")
+    expr_single, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.m),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    expr_nested, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.all(t.m)),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    assert expr_single.op() == expr_nested.op()
+
+    expr_compound_single, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.m) + 1,
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    expr_compound_nested, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.all(t.m) + 1),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    assert expr_compound_single.op() == expr_compound_nested.op()

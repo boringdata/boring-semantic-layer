@@ -37,3 +37,224 @@ def test_percent_of_total_grand_total():
     for k, v in expected.items():
         assert pytest.approx(v) == got[k]
     assert pytest.approx(sum(got.values())) == 1.0
+
+
+def test_all_totals_postgres_avoids_first_aggregate():
+    """Postgres dialect compiles Tier 1 .all(...) totals to OVER () and Tier 2 to MIN(), never FIRST() (#281)."""
+    from boring_semantic_layer import from_config
+    from boring_semantic_layer._xorq import ibis as xibis
+
+    tbl = ibis.table(
+        {"phase": "string", "target_cells": "int64", "user_id": "string"},
+        name="target_phase_cells",
+    )
+    models = from_config(
+        {
+            "target_phase_cells": {
+                "table": "target_phase_cells",
+                "dimensions": {"phase": "_.phase"},
+                "measures": {
+                    "target_cells": "_.target_cells.sum()",
+                    "unique_users": "_.user_id.nunique()",
+                },
+                "calculated_measures": {
+                    "pct_of_all_target_cells": "_.target_cells / _.all(_.target_cells) * 100",
+                    "pct_of_all_users": "_.unique_users / _.all(_.unique_users) * 100",
+                },
+            }
+        },
+        tables={"target_phase_cells": tbl},
+    )
+    # Tier 1 (Sum): post-agg SUM(...) OVER (), no MIN() and no FIRST()
+    q_tier1 = models["target_phase_cells"].query(
+        dimensions=("phase",), measures=("pct_of_all_target_cells",)
+    )
+    sql_tier1 = xibis.to_sql(q_tier1.to_untagged(), dialect="postgres")
+    assert "FIRST(" not in sql_tier1.upper()
+    assert "MIN(" not in sql_tier1.upper()
+    assert "OVER" in sql_tier1.upper()
+
+    # Tier 2 (CountDistinct): pre-agg OVER () carried via MIN(), never FIRST()
+    q_tier2 = models["target_phase_cells"].query(
+        dimensions=("phase",), measures=("pct_of_all_users",)
+    )
+    sql_tier2 = xibis.to_sql(q_tier2.to_untagged(), dialect="postgres")
+    assert "FIRST(" not in sql_tier2.upper()
+    assert "MIN(" in sql_tier2.upper()
+
+
+def test_all_totals_boolean_measure_postgres_uses_bool_or():
+    """Boolean measures referenced via t.all(...) compile to BOOL_OR, never FIRST() or MIN()."""
+    from boring_semantic_layer._xorq import ibis as xibis
+
+    tbl = ibis.table({"phase": "string", "flag": "boolean"}, name="phase_flags")
+    model = (
+        to_semantic_table(tbl, name="phase_flags")
+        .with_dimensions(phase=lambda t: t.phase)
+        .with_measures(any_flag=lambda t: t.flag.any())
+        .with_measures(same_as_global=lambda t: t.any_flag == t.all(t.any_flag))
+    )
+    sql = xibis.to_sql(
+        model.group_by("phase").aggregate("same_as_global").to_untagged(), dialect="postgres"
+    )
+    assert "FIRST(" not in sql.upper()
+    assert "BOOL_OR(" in sql.upper()
+
+
+def test_all_totals_decomposable_agg_ops():
+    """Tier 1 post-agg OVER () supports Sum, Count, CountStar, Min, Max, Any, All, and Mean."""
+    con = ibis.duckdb.connect(":memory:")
+    df = pd.DataFrame(
+        {
+            "grp": ["A", "A", "B"],
+            "val": [10, 20, 30],  # A mean=15, B mean=30; global weighted mean=20 (not 22.5)
+            "flag_any": [False, True, False],
+            "flag_all": [True, True, False],
+        }
+    )
+    tbl = con.create_table("decomposable_tbl", df)
+
+    model = (
+        to_semantic_table(tbl, "decomposable_tbl")
+        .with_dimensions(grp=lambda t: t.grp)
+        .with_measures(
+            val_sum=lambda t: t.val.sum(),
+            row_cnt=lambda t: t.count(),
+            val_cnt=lambda t: t.val.count(),
+            val_min=lambda t: t.val.min(),
+            val_max=lambda t: t.val.max(),
+            any_f=lambda t: t.flag_any.any(),
+            all_f=lambda t: t.flag_all.all(),
+            val_mean=lambda t: t.val.mean(),
+        )
+        .with_measures(
+            all_sum=lambda t: t.all(t.val_sum),
+            all_row_cnt=lambda t: t.all(t.row_cnt),
+            all_val_cnt=lambda t: t.all(t.val_cnt),
+            all_min=lambda t: t.all(t.val_min),
+            all_max=lambda t: t.all(t.val_max),
+            all_any=lambda t: t.all(t.any_f),
+            all_all=lambda t: t.all(t.all_f),
+            all_mean=lambda t: t.all(t.val_mean),
+            mean_ratio=lambda t: t.val_mean / t.all(t.val_mean),
+        )
+    )
+
+    out = (
+        model.group_by("grp")
+        .aggregate(
+            "all_sum",
+            "all_row_cnt",
+            "all_val_cnt",
+            "all_min",
+            "all_max",
+            "all_any",
+            "all_all",
+            "all_mean",
+            "mean_ratio",
+        )
+        .order_by("grp")
+        .execute()
+    )
+    # Hidden __bsl_mean_* columns must be pruned from output.
+    assert not any(c.startswith("__bsl_mean_") for c in out.columns)
+    assert not any(c.startswith("__bsl_totals__") for c in out.columns)
+
+    assert (out["all_sum"] == 60).all()
+    assert (out["all_row_cnt"] == 3).all()
+    assert (out["all_val_cnt"] == 3).all()
+    assert (out["all_min"] == 10).all()
+    assert (out["all_max"] == 30).all()
+    assert (out["all_any"]).all()
+    assert not (out["all_all"]).any()
+    assert pytest.approx(out["all_mean"].tolist()) == [20.0, 20.0]
+    assert pytest.approx(out["mean_ratio"].tolist()) == [15.0 / 20.0, 30.0 / 20.0]
+
+
+def test_all_totals_nested_idempotent():
+    """Nested t.all(t.all(t.m)) is idempotent and returns the same global total."""
+    con = ibis.duckdb.connect(":memory:")
+    df = pd.DataFrame({"grp": ["A", "A", "B"], "val": [10, 20, 30]})
+    tbl = con.create_table("nested_all", df)
+
+    model = (
+        to_semantic_table(tbl, "nested_all")
+        .with_dimensions(grp=lambda t: t.grp)
+        .with_measures(total_val=lambda t: t.val.sum())
+        .with_measures(
+            nested_total=lambda t: t.all(t.all(t.total_val)),
+            nested_expr=lambda t: t.all(t.all(t.total_val) * 2),
+        )
+    )
+    out = model.group_by("grp").aggregate("nested_total", "nested_expr").execute()
+    assert (out["nested_total"] == 60).all()
+    assert (out["nested_expr"] == 120).all()
+
+
+def test_all_totals_ungrouped():
+    """Ungrouped t.all(t.m) works for both Sum/Count and Mean without OVER()."""
+    con = ibis.duckdb.connect(":memory:")
+    df = pd.DataFrame({"val": [10, 20, 30]})
+    tbl = con.create_table("ungrouped_all", df)
+
+    model = (
+        to_semantic_table(tbl, "ungrouped_all")
+        .with_measures(
+            total_val=lambda t: t.val.sum(),
+            avg_val=lambda t: t.val.mean(),
+        )
+        .with_measures(
+            sum_ratio=lambda t: t.total_val / t.all(t.total_val),
+            mean_ratio=lambda t: t.avg_val / t.all(t.avg_val),
+        )
+    )
+    out = model.aggregate("sum_ratio", "mean_ratio").execute()
+    assert pytest.approx(out["sum_ratio"].iloc[0]) == 1.0
+    assert pytest.approx(out["mean_ratio"].iloc[0]) == 1.0
+
+
+def test_all_totals_null_groups_and_filtered_reductions():
+    """NULL group keys and filtered reductions (where=...) are included accurately in totals."""
+    con = ibis.duckdb.connect(":memory:")
+    df = pd.DataFrame(
+        {
+            "grp": ["A", "A", None, "B"],
+            "val": [10, 20, 30, 40],
+            "keep": [True, False, True, True],
+        }
+    )
+    tbl = con.create_table("null_filtered", df)
+
+    model = (
+        to_semantic_table(tbl, "null_filtered")
+        .with_dimensions(grp=lambda t: t.grp)
+        .with_measures(
+            kept_sum=lambda t: t.val.sum(where=t.keep),
+            kept_mean=lambda t: t.val.mean(where=t.keep),
+        )
+        .with_measures(
+            kept_sum_share=lambda t: t.kept_sum / t.all(t.kept_sum),
+            kept_mean_total=lambda t: t.all(t.kept_mean),
+        )
+    )
+    out = model.group_by("grp").aggregate("kept_sum", "kept_sum_share", "kept_mean_total").execute()
+    # Kept rows: 10 (A), 30 (None), 40 (B) -> sum=80, mean=80/3
+    assert pytest.approx(out["kept_sum_share"].sum()) == 1.0
+    assert pytest.approx(out["kept_mean_total"].iloc[0]) == 80.0 / 3.0
+
+
+def test_all_totals_integer_division_dialects():
+    """Integer division (e.g. count / all(count)) preserves float division across DuckDB/DataFusion/Postgres."""
+    from boring_semantic_layer._xorq import ibis as xibis
+
+    tbl = ibis.table({"grp": "string"}, name="int_div")
+    model = (
+        to_semantic_table(tbl, "int_div")
+        .with_dimensions(grp=lambda t: t.grp)
+        .with_measures(cnt=lambda t: t.count())
+        .with_measures(share=lambda t: t.cnt / t.all(t.cnt))
+    )
+    expr = model.group_by("grp").aggregate("share").to_untagged()
+    for dialect in ("postgres", "datafusion"):
+        sql = xibis.to_sql(expr, dialect=dialect)
+        assert "DOUBLE PRECISION" in sql.upper(), f"Expected float cast in {dialect}: {sql}"

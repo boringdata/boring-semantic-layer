@@ -52,9 +52,11 @@ from ..calc_compiler import (
     _drop_totals_columns,
     _to_op,
     attach_calc_totals,
+    attach_post_agg_totals,
     attach_windowed_totals,
     evaluate_calc_lambda,
     lift_inline_reductions,
+    prepare_totals_specs,
     topological_order_from_deps,
 )
 from ..calc_compiler import (
@@ -1797,24 +1799,24 @@ def _compile_aggregation(
         else:
             regular_specs[name] = fn
 
-    # --- Attach windowed totals to base ------------------------------
-    # When any calc references ``t.all(measure_ref)``, compute that
-    # measure's formula as a window function over the entire base
-    # *before* group_by, then carry it through the per-group aggregation
-    # via ``arbitrary()``. This expresses "ungrouped aggregate alongside
-    # grouped one" as a single-pass query — no cross-join, no
-    # shared-ancestor collapse, compiles to SQL on every backend
-    # supporting window functions. Skipped on the nested-array path:
-    # totals across multiple grains aren't well-defined; we surface a
-    # clear error in the apply loop.
+    # --- Attach totals (Tier 1 post-agg OVER(), Tier 2 pre-agg) ------
+    # Tier 1: decomposable base measures (Sum, Count, CountStar, Min,
+    # Max, Any, All, plus Mean decomposed into hidden sum/count) are
+    # re-aggregated post-GROUP BY via ``OVER ()`` (or read directly when
+    # ungrouped).
+    # Tier 2: non-decomposable measures (Median, Quantile, CountDistinct,
+    # StandardDev, Variance, etc.) compute the window function over the
+    # base before GROUP BY and carry it through via ``min()`` / ``any()``.
     #
     # Calc-of-calc-AllOf (an AllOf-using calc that references a calc,
     # not a base measure — e.g. ``t.all(t.avg_distance)`` where
     # ``avg_distance`` is itself a calc) is handled in two passes:
-    # first transitively expand to the base measures; attach window
-    # totals for those; then post-aggregation derive the calc's totals
+    # first transitively expand to the base measures; attach totals
+    # for those; then post-aggregation derive the calc's totals
     # value via :func:`attach_calc_totals`.
-    totals_arbitrary_specs: dict[str, Callable] = {}
+    totals_carry_specs: dict[str, Callable] = {}
+    tier1_reagg: dict[str, str | None] = {}
+    tier1_mean: dict[str, tuple[str, str]] = {}
     if needs_totals and regular_specs and not nested_marker_specs:
         totals_for_base: set[str] = set()
         # Transitive expansion: for AllOf-using calcs, follow calc deps
@@ -1843,14 +1845,18 @@ def _compile_aggregation(
                     work.append(d)
 
         if totals_for_base:
-            base_tbl, totals_arbitrary_specs = attach_windowed_totals(
-                base_tbl, regular_specs, totals_for_base, TOTALS_PREFIX
+            tier1_reagg, tier1_mean, tier2_totals = prepare_totals_specs(
+                base_tbl, regular_specs, totals_for_base, has_group_by=bool(by_cols)
             )
+            if tier2_totals:
+                base_tbl, totals_carry_specs = attach_windowed_totals(
+                    base_tbl, regular_specs, tier2_totals, TOTALS_PREFIX
+                )
 
     if not nested_marker_specs:
-        if by_cols or regular_specs or totals_arbitrary_specs:
+        if by_cols or regular_specs or totals_carry_specs:
             agg_exprs = {n: f(base_tbl) for n, f in regular_specs.items()}
-            for tn, tf in totals_arbitrary_specs.items():
+            for tn, tf in totals_carry_specs.items():
                 agg_exprs[tn] = tf(base_tbl)
             if by_cols:
                 real_agg_tbl = base_tbl.group_by([base_tbl[c] for c in by_cols]).aggregate(
@@ -1880,13 +1886,24 @@ def _compile_aggregation(
     for name, fn in post_agg_deriv_specs.items():
         real_agg_tbl = real_agg_tbl.mutate(**{name: fn(real_agg_tbl)})
 
+    # --- Attach Tier 1 post-agg OVER () totals -----------------------
+    if tier1_reagg or tier1_mean:
+        real_agg_tbl = attach_post_agg_totals(
+            real_agg_tbl,
+            tier1_reagg,
+            tier1_mean,
+            has_group_by=bool(by_cols),
+            totals_prefix=TOTALS_PREFIX,
+        )
+
     # --- Derive calc-of-calc totals ----------------------------------
     # If any AllOf-using calc references another calc (transitively),
-    # the windowed-totals pass attached only the base totals. Now that
+    # the base totals pass attached only the base totals. Now that
     # ``real_agg_tbl`` has those base totals as columns, we evaluate
     # each needed calc lambda against the totals columns to derive the
     # calc's totals value (constant across rows).
-    if calc_specs and totals_arbitrary_specs:
+    has_totals = bool(totals_carry_specs or tier1_reagg or tier1_mean)
+    if calc_specs and has_totals:
         real_agg_tbl = attach_calc_totals(real_agg_tbl, calc_specs, classifications, TOTALS_PREFIX)
 
     # --- Apply calc measures -----------------------------------------
@@ -1895,7 +1912,7 @@ def _compile_aggregation(
         # columns when totals were attached above. Calc compilation
         # rewrites ``Field(totals_vt, name) → Field(real_agg, "__bsl_totals__<name>")``
         # directly; no separate cross-joined table is needed.
-        real_with_totals = real_agg_tbl if totals_arbitrary_specs else None
+        real_with_totals = real_agg_tbl if has_totals else None
         cur_known = known_with_keys | frozenset(calc_specs.keys())
 
         ordered = _topological_calc_order(calc_specs, base_tbl, known_measures)
