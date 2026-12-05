@@ -142,6 +142,52 @@ def _drop_totals_columns(tbl, totals_prefix: str = TOTALS_PREFIX):
     return tbl.select([c for c in tbl.columns if not c.startswith(totals_prefix)])
 
 
+class _CalcPrefixProxy:
+    """Proxy for dot-prefixed lookups on joined models inside ``IbisCalcScope``.
+
+    Supports ``t.stories.score`` / ``t.comments.cnt`` by resolving
+    ``f"{prefix}.{attr}"`` with the same precedence as :class:`IbisCalcScope`
+    (priority measures -> base columns -> known measures -> nested prefix).
+    """
+
+    __slots__ = ("_scope", "_prefix")
+
+    def __init__(self, scope: IbisCalcScope, prefix: str):
+        object.__setattr__(self, "_scope", scope)
+        object.__setattr__(self, "_prefix", prefix)
+
+    def _resolve(self, attr: str):
+        full_name = f"{self._prefix}.{attr}"
+        scope = self._scope
+        if full_name in scope._priority_measures and full_name in scope._known_measures:
+            return scope._virtual_agg_tbl[full_name]
+        if scope._has_column(full_name):
+            return scope._base_tbl[full_name]
+        if full_name in scope._known_measures:
+            return scope._virtual_agg_tbl[full_name]
+        if scope._has_prefix(full_name):
+            return _CalcPrefixProxy(scope, full_name)
+        return None
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        resolved = self._resolve(name)
+        if resolved is not None:
+            return resolved
+        full_name = f"{self._prefix}.{name}"
+        raise AttributeError(
+            f"No column '{full_name}' found on base table or known measures."
+        )
+
+    def __getitem__(self, name: str):
+        resolved = self._resolve(name)
+        if resolved is not None:
+            return resolved
+        full_name = f"{self._prefix}.{name}"
+        raise KeyError(full_name)
+
+
 class IbisCalcScope:
     """Dual-table scope passed to calc-measure lambdas.
 
@@ -167,6 +213,7 @@ class IbisCalcScope:
         "_totals_virtual_agg_tbl",
         "_known_measures",
         "_priority_measures",
+        "_extra_prefixes",
     )
 
     def __init__(
@@ -176,6 +223,7 @@ class IbisCalcScope:
         known_measures,
         totals_virtual_agg_tbl=None,
         priority_measures=(),
+        extra_prefixes=(),
     ):
         object.__setattr__(self, "_base_tbl", base_tbl)
         object.__setattr__(self, "_virtual_agg_tbl", virtual_agg_tbl)
@@ -192,6 +240,7 @@ class IbisCalcScope:
         object.__setattr__(self, "_totals_virtual_agg_tbl", totals_virtual_agg_tbl)
         object.__setattr__(self, "_known_measures", frozenset(known_measures))
         object.__setattr__(self, "_priority_measures", frozenset(priority_measures))
+        object.__setattr__(self, "_extra_prefixes", frozenset(extra_prefixes))
 
     @property
     def tbl(self):
@@ -201,6 +250,18 @@ class IbisCalcScope:
 
     def _has_column(self, name: str) -> bool:
         return hasattr(self._base_tbl, "columns") and name in self._base_tbl.columns
+
+    def _has_prefix(self, name: str) -> bool:
+        if name in self._extra_prefixes:
+            return True
+        prefix = f"{name}."
+        if hasattr(self._base_tbl, "columns") and any(
+            c.startswith(prefix) for c in self._base_tbl.columns
+        ):
+            return True
+        if any(m.startswith(prefix) for m in self._known_measures):
+            return True
+        return any(p.startswith(prefix) for p in self._extra_prefixes)
 
     def _typo_suggestion(self, name: str) -> str | None:
         kinded = []
@@ -235,6 +296,8 @@ class IbisCalcScope:
         resolved = self._resolve_measure_name(name)
         if resolved is not None:
             return self._virtual_agg_tbl[resolved]
+        if self._has_prefix(name):
+            return _CalcPrefixProxy(self, name)
         # Fall through to ibis Table methods (e.g. `count`).
         try:
             return getattr(self._base_tbl, name)
@@ -255,6 +318,8 @@ class IbisCalcScope:
         resolved = self._resolve_measure_name(name)
         if resolved is not None:
             return self._virtual_agg_tbl[resolved]
+        if self._has_prefix(name):
+            return _CalcPrefixProxy(self, name)
         return self._base_tbl[name]
 
     def _rebind_to_totals(self, x: Any):
@@ -360,6 +425,8 @@ def evaluate_calc_lambda(
     known_measures: frozenset[str],
     virtual_agg_schema: dict[str, Any] | None = None,
     priority_measures: frozenset[str] | None = None,
+    base_table_transform: Any | None = None,
+    extra_prefixes: Iterable[str] | None = None,
 ):
     """Run a calc-measure lambda and return the ibis expression it builds.
 
@@ -374,6 +441,8 @@ def evaluate_calc_lambda(
     Returns ``(expr, vt, totals_vt)``. Callers that only need the
     virtual aggregated table can ignore the third element.
     """
+    if base_table_transform is not None:
+        base_tbl = base_table_transform(base_tbl)
     if virtual_agg_schema is None:
         virtual_agg_schema = {name: "float64" for name in known_measures}
     if not virtual_agg_schema:
@@ -387,6 +456,7 @@ def evaluate_calc_lambda(
         known_measures,
         totals_virtual_agg_tbl=totals_vt,
         priority_measures=priority_measures or frozenset(),
+        extra_prefixes=extra_prefixes or (),
     )
 
     if hasattr(fn, "_resolver") and hasattr(fn, "resolve"):
@@ -577,6 +647,8 @@ def apply_calc_measures(
 
     for name in ordered:
         fn = calc_exprs[name]
+        spec_obj = calc_specs[name]
+        base_transform = getattr(spec_obj, "base_table_transform", None)
         cur_known = known_measures | frozenset(real_agg_tbl.columns)
         virtual_schema = {
             col: real_agg_tbl[col].type() for col in real_agg_tbl.columns if col in cur_known
@@ -587,6 +659,7 @@ def apply_calc_measures(
             cur_known,
             virtual_schema,
             priority_measures=priority[name],
+            base_table_transform=base_transform,
         )
         analysis = analyze_calc_expr(
             expr,
@@ -862,10 +935,15 @@ def classify_calc_lambdas(
         # through as a non-callable, the analyzer fails, and the calc is
         # misclassified as not referencing ``t.all(...)`` (breaking totals).
         fn = getattr(spec, "expr", spec)
+        base_transform = getattr(spec, "base_table_transform", None)
         try:
             virtual_schema = {n: "float64" for n in known_measures}
             expr, _vt, totals_vt = evaluate_calc_lambda(
-                fn, base_tbl, known_measures, virtual_schema
+                fn,
+                base_tbl,
+                known_measures,
+                virtual_schema,
+                base_table_transform=base_transform,
             )
             out[name] = analyze_calc_expr(
                 expr,
@@ -1189,7 +1267,9 @@ def lift_inline_reductions(
     else:
         intermediate = op
 
-    field_subs = {r: Field(new_vt_op, reduction_to_name[id(r)]) for r in base_reductions}
+    field_subs: dict = {r: Field(new_vt_op, reduction_to_name[id(r)]) for r in base_reductions}
+    field_subs[vt_op] = new_vt_op
+    field_subs[totals_vt_op] = new_totals_vt_op
     new_op = intermediate.replace(field_subs)
 
     lifted_aggs = {anon: r.to_expr() for anon, r in name_to_reduction.items()}

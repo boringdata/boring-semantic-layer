@@ -1259,5 +1259,59 @@ class TestShortNameResolution:
         assert all(result["avg_revenue"] > 0)
 
 
+class TestCollidingRawColumnPrefixFilter:
+    """Regression tests for dot-prefixed filters on colliding raw columns."""
+
+    def test_filter_colliding_raw_column_reads_right_side_table(self):
+        """_.stories.score > 50 must filter stories.score, not comments.score."""
+        from ibis import _
+
+        comments = to_semantic_table(
+            ibis.memtable({"id": [1, 2], "story_id": [10, 20], "score": [1, 100]}),
+            name="comments",
+        ).with_measures(cnt=_.count())
+        stories = to_semantic_table(
+            ibis.memtable({"id": [10, 20], "score": [80, 10], "title": ["keep", "drop"]}),
+            name="stories",
+        ).with_dimensions(title=_.title)
+
+        joined = comments.join_one(stories, lambda c, s: c.story_id == s.id)
+
+        # Deferred filter
+        res_deferred = (
+            joined.filter(_.stories.score > 50)
+            .group_by("stories.title")
+            .aggregate("comments.cnt")
+            .execute()
+        )
+        assert res_deferred["stories.title"].tolist() == ["keep"]
+
+        # Lambda filter (not extracted by _exact_filter_fields)
+        res_lambda = (
+            joined.filter(lambda t: t.stories.score > 50)
+            .group_by("stories.title")
+            .aggregate("comments.cnt")
+            .execute()
+        )
+        assert res_lambda["stories.title"].tolist() == ["keep"]
+
+    def test_filter_missing_prefixed_column_raises_attribute_error(self):
+        """t.stories.nonexistent must raise AttributeError instead of falling back."""
+        comments = to_semantic_table(
+            ibis.memtable({"id": [1], "story_id": [10], "only_in_comments": [42]}),
+            name="comments",
+        ).with_measures(cnt=lambda t: t.count())
+        stories = to_semantic_table(
+            ibis.memtable({"id": [10], "title": ["a"]}),
+            name="stories",
+        ).with_dimensions(title=lambda t: t.title)
+
+        joined = comments.join_one(stories, lambda c, s: c.story_id == s.id)
+        with pytest.raises(AttributeError, match="stories\\.only_in_comments"):
+            joined.filter(lambda t: t.stories.only_in_comments > 0).group_by(
+                "stories.title"
+            ).aggregate("comments.cnt").execute()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -109,7 +109,7 @@ def _format_column_error(e: AttributeError, table: ir.Table) -> str:
 
 
 class _DimPrefixProxy:
-    """Resolves ``proxy.column`` to ``dims["prefix.column"](table)``."""
+    """Resolves ``proxy.column`` to materialized column or ``dims["prefix.column"](table)``."""
 
     __slots__ = ("_tbl", "_dims", "_prefix")
 
@@ -118,15 +118,33 @@ class _DimPrefixProxy:
         object.__setattr__(self, "_dims", dims)
         object.__setattr__(self, "_prefix", prefix)
 
-    def __getattr__(self, name: str):
+    def _resolve(self, name: str):
         full_name = f"{self._prefix}.{name}"
+        if hasattr(self._tbl, "columns") and full_name in self._tbl.columns:
+            return self._tbl[full_name]
         if full_name in self._dims:
             return self._dims[full_name](self._tbl)
+        return None
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        resolved = self._resolve(name)
+        if resolved is not None:
+            return resolved
+        full_name = f"{self._prefix}.{name}"
         raise AttributeError(
             f"No dimension '{full_name}' found. "
             f"Available dimensions with prefix '{self._prefix}.': "
             f"{[k for k in self._dims if k.startswith(self._prefix + '.')]}"
         )
+
+    def __getitem__(self, name: str):
+        resolved = self._resolve(name)
+        if resolved is not None:
+            return resolved
+        full_name = f"{self._prefix}.{name}"
+        raise KeyError(f"No dimension '{full_name}' found.")
 
 
 class _DimensionTableProxy:
@@ -145,7 +163,10 @@ class _DimensionTableProxy:
 
     def __getattr__(self, name: str):
         prefix = f"{name}."
-        if any(k.startswith(prefix) for k in self._dims):
+        if any(k.startswith(prefix) for k in self._dims) or (
+            hasattr(self._tbl, "columns")
+            and any(c.startswith(prefix) for c in self._tbl.columns)
+        ):
             return _DimPrefixProxy(self._tbl, self._dims, name)
         return getattr(self._tbl, name)
 
@@ -157,6 +178,159 @@ class _DimensionTableProxy:
     @property
     def columns(self):
         return self._tbl.columns
+
+
+class _RootLexicalScope:
+    """Lexical scope binding a leaf model's dimensions and measures to its own columns.
+
+    On a joined table, bare references inside a leaf model's ``Dimension``,
+    ``Measure``, or ``CalcMeasure`` must resolve strictly against that leaf's
+    own raw columns (mapped through join collision aliases like ``_right``)
+    and its own declared dimensions — never against another joined model's
+    raw columns or dimensions (#315).
+    """
+
+    __slots__ = (
+        "_allow_prefixed",
+        "_blocked_dims",
+        "_column_renames",
+        "_prefix",
+        "_raw_columns",
+        "_resolving",
+        "_root_dims",
+        "_table",
+    )
+
+    def __init__(
+        self,
+        table: Any,
+        raw_columns: frozenset[str],
+        root_dims: Mapping[str, Any],
+        column_renames: Mapping[str, str] | None = None,
+        resolving: tuple[str, ...] = (),
+        blocked_dims: frozenset[str] = frozenset(),
+        prefix: str | None = None,
+        allow_prefixed: bool = False,
+    ) -> None:
+        object.__setattr__(self, "_table", table)
+        object.__setattr__(self, "_raw_columns", frozenset(raw_columns))
+        object.__setattr__(self, "_root_dims", dict(root_dims))
+        object.__setattr__(self, "_column_renames", dict(column_renames or {}))
+        object.__setattr__(self, "_resolving", tuple(resolving))
+        object.__setattr__(self, "_blocked_dims", frozenset(blocked_dims))
+        object.__setattr__(self, "_prefix", prefix)
+        object.__setattr__(self, "_allow_prefixed", allow_prefixed)
+
+    def _get_raw_column(self, col_name: str):
+        mapped = self._column_renames.get(col_name, col_name)
+        if _is_deferred(self._table):
+            return getattr(self._table, mapped) if mapped.isidentifier() else self._table[mapped]
+        if hasattr(self._table, "columns"):
+            if mapped in self._table.columns:
+                return self._table[mapped]
+            if col_name in self._table.columns:
+                return self._table[col_name]
+        return self._table[mapped]
+
+    def _resolve_dim(self, dim_name: str):
+        dim_fn = self._root_dims[dim_name]
+        child_scope = _RootLexicalScope(
+            self._table,
+            self._raw_columns,
+            self._root_dims,
+            self._column_renames,
+            resolving=(*self._resolving, dim_name),
+            blocked_dims=self._blocked_dims,
+            prefix=self._prefix,
+            allow_prefixed=self._allow_prefixed,
+        )
+        if isinstance(dim_fn, Dimension):
+            return dim_fn(child_scope, _dims=self._root_dims)
+        if _is_deferred(dim_fn):
+            return dim_fn.resolve(child_scope)
+        if callable(dim_fn):
+            return dim_fn(child_scope)
+        return dim_fn
+
+    def _lookup(self, name: str, *, for_item: bool = False):
+        local_name = name
+        if self._allow_prefixed and self._prefix and name.startswith(f"{self._prefix}."):
+            local_name = name.split(".", 1)[1]
+
+        if self._resolving:
+            if local_name in self._resolving:
+                if local_name == self._resolving[-1] and local_name in self._raw_columns:
+                    return self._get_raw_column(local_name)
+                cycle = " -> ".join([*self._resolving, local_name])
+                raise ValueError(f"Circular dimension dependency detected: {cycle}")
+            if local_name in self._blocked_dims:
+                if for_item:
+                    raise KeyError(name)
+                raise AttributeError(f"'Table' object has no attribute {name!r}")
+            if local_name in self._root_dims:
+                return self._resolve_dim(local_name)
+            if local_name in self._raw_columns:
+                return self._get_raw_column(local_name)
+        else:
+            if local_name in self._raw_columns:
+                return self._get_raw_column(local_name)
+            if not for_item and local_name not in self._root_dims and hasattr(ir.Table, name):
+                return getattr(self._table, name)
+            if local_name in self._blocked_dims:
+                if for_item:
+                    raise KeyError(name)
+                raise AttributeError(f"'Table' object has no attribute {name!r}")
+            if local_name in self._root_dims:
+                return self._resolve_dim(local_name)
+
+        if self._allow_prefixed and self._prefix and not for_item and name == self._prefix:
+            return self
+
+        if _is_deferred(self._table):
+            if not for_item and hasattr(ir.Table, name):
+                return getattr(self._table, name)
+            if for_item:
+                raise KeyError(name)
+            raise AttributeError(f"'Table' object has no attribute {name!r}")
+
+        if hasattr(self._table, "columns") and name in self._table.columns:
+            # Never fall through to a foreign column on the joined table.
+            if for_item:
+                raise KeyError(name)
+            raise AttributeError(f"'Table' object has no attribute {name!r}")
+
+        if for_item:
+            raise KeyError(name)
+        return getattr(self._table, name)
+
+    def __getattr__(self, name: str):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return self._lookup(name, for_item=False)
+
+    def __getitem__(self, name: str):
+        return self._lookup(name, for_item=True)
+
+    @property
+    def columns(self):
+        base_cols = list(
+            dict.fromkeys(
+                [
+                    *self._raw_columns,
+                    *(d for d in self._root_dims if d not in self._blocked_dims),
+                ]
+            )
+        )
+        if self._allow_prefixed and self._prefix:
+            prefixed_cols = [f"{self._prefix}.{c}" for c in base_cols]
+            return tuple(dict.fromkeys([*base_cols, *prefixed_cols]))
+        return tuple(base_cols)
+
+    def op(self):
+        return self._table.op()
+
+    def schema(self):
+        return self._table.schema()
 
 
 @frozen(kw_only=True, slots=True)
@@ -175,17 +349,20 @@ class Dimension:
             result = self.expr.resolve(table) if _is_deferred(self.expr) else self.expr(table)
         except AttributeError as e:
             # Retry with a prefix-aware proxy for joined tables where
-            # model prefixes are used (e.g., lambda t: t.flights.carrier)
-            if _dims and not _is_deferred(self.expr) and callable(self.expr):
+            # model prefixes are used (e.g., lambda t: t.flights.carrier or _.flights.carrier)
+            if _dims and (_is_deferred(self.expr) or callable(self.expr)):
                 try:
                     proxy = _DimensionTableProxy(table, _dims)
-                    proxy_result = self.expr(proxy)
-                except AttributeError as proxy_err:
+                    proxy_result = (
+                        self.expr.resolve(proxy) if _is_deferred(self.expr) else self.expr(proxy)
+                    )
+                except (AttributeError, KeyError) as proxy_err:
                     # Preserve explicit prefix-proxy errors (e.g. missing
                     # "model.field") to avoid silent fallback to unprefixed
                     # columns, but keep normal missing-column errors on the
                     # original table so they get the helpful formatter below.
-                    if str(proxy_err).startswith("No dimension '"):
+                    msg = proxy_err.args[0] if proxy_err.args else str(proxy_err)
+                    if isinstance(msg, str) and msg.startswith("No dimension '"):
                         raise
                 except Exception:
                     pass
@@ -277,6 +454,7 @@ class CalcMeasure:
     requires_unnest: tuple[str, ...] = ()
     depends_on: frozenset[str] = field(factory=frozenset, converter=frozenset)
     prefer_known: frozenset[str] = field(factory=frozenset, converter=frozenset)
+    base_table_transform: Callable[[Any], Any] | None = field(default=None, eq=False, hash=False)
     metadata: Mapping[str, Any] = field(factory=dict, eq=False, hash=False)
 
     def to_json(self) -> Mapping[str, Any]:

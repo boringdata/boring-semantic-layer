@@ -41,7 +41,6 @@ from .ops import (
     _get_merged_fields,
     _has_prior_aggregate,
     _is_deferred,
-    _is_join_table,
     _normalize_join_predicate,
     _normalize_to_name,
     _unwrap,
@@ -654,6 +653,7 @@ def _build_semantic_model_from_roots(
     all_roots: tuple,
     field_filter: set | None = None,
     materialized_result: bool = False,
+    source: Any = None,
 ) -> SemanticModel:
     # A model derived from a materialized query result stays a result model
     # (executable); a model derived from raw sources stays a definition.
@@ -669,9 +669,9 @@ def _build_semantic_model_from_roots(
             _materialized_result=materialized,
         )
 
-    all_dims = _get_merged_fields(all_roots, "dimensions")
-    all_measures = _get_merged_fields(all_roots, "measures")
-    all_calc = _get_merged_fields(all_roots, "calc_measures")
+    all_dims = _get_merged_fields(all_roots, "dimensions", source=source)
+    all_measures = _get_merged_fields(all_roots, "measures", source=source)
+    all_calc = _get_merged_fields(all_roots, "calc_measures", source=source)
 
     if field_filter is not None:
         all_dims = {k: v for k, v in all_dims.items() if k in field_filter}
@@ -987,7 +987,11 @@ def _replace_metadata_preserving_filters(
             for field in fields:
                 if field not in scope_dims and field in runtime_dims:
                     scope_dims[field] = runtime_dims[field]
-            scope = _Resolver(physical_table, scope_dims)
+            try:
+                runtime_renames = object.__getattribute__(t, "_root_renames")
+            except (AttributeError, TypeError):
+                runtime_renames = {}
+            scope = _Resolver(physical_table, scope_dims, root_renames=runtime_renames)
             return pred.resolve(scope) if _is_deferred(pred) else pred(scope)
 
         def serialization_predicate(
@@ -1033,7 +1037,11 @@ def _replace_metadata_preserving_filters(
                     serialization_dims[field] = lambda _table, _field=field, _scope=t: _scope[
                         _field
                     ]
-            scope = _Resolver(physical_scope, serialization_dims)
+            try:
+                runtime_renames = object.__getattribute__(t, "_root_renames")
+            except (AttributeError, TypeError):
+                runtime_renames = {}
+            scope = _Resolver(physical_scope, serialization_dims, root_renames=runtime_renames)
             return pred.resolve(scope) if _is_deferred(pred) else pred(scope)
 
         # JSON filters need their exact AST field spellings after this
@@ -1178,10 +1186,9 @@ class SemanticModel(SemanticTable):
         all_measure_names = (
             tuple(new_base_meas.keys()) + tuple(new_calc_meas.keys()) + tuple(meas.keys())
         )
-        base_tbl = self.op().table
-        if self.op()._source_join is None and not _is_join_table(base_tbl):
-            # Joined models keep their existing resolution; see #310.
-            base_tbl = _with_derived_dimensions(base_tbl, self.get_dimensions(), all_measure_names)
+        base_tbl = _with_derived_dimensions(
+            self.op().table, self.get_dimensions(), all_measure_names
+        )
         scope = MeasureScope(_tbl=base_tbl, _known=all_measure_names)
 
         for name, fn_or_expr in meas.items():
@@ -1473,6 +1480,7 @@ class SemanticJoin(SemanticTable):
             self.op().to_untagged(),
             all_roots,
             materialized_result=_has_prior_aggregate(self.op()),
+            source=self.op(),
         )
 
     def with_dimensions(self, **dims) -> SemanticModel:
@@ -1495,7 +1503,8 @@ class SemanticJoin(SemanticTable):
             + list(self.get_calculated_measures().keys())
             + list(meas.keys())
         )
-        scope = MeasureScope(_tbl=joined_tbl, _known=all_known)
+        classify_tbl = _with_derived_dimensions(joined_tbl, self.get_dimensions(), all_known)
+        scope = MeasureScope(_tbl=classify_tbl, _known=all_known)
 
         new_base, new_calc = (
             dict(self.get_measures()),
@@ -1648,9 +1657,21 @@ class SemanticFilter(SemanticTable):
     def with_measures(self, **meas) -> SemanticTable:
         """Add or update measures while retaining filter/join lineage."""
         all_roots = _find_all_root_models(self.op().source)
-        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
-        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
-        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_dims = (
+            _get_merged_fields(all_roots, "dimensions", source=self.op().source)
+            if all_roots
+            else {}
+        )
+        existing_meas = (
+            _get_merged_fields(all_roots, "measures", source=self.op().source)
+            if all_roots
+            else {}
+        )
+        existing_calc = (
+            _get_merged_fields(all_roots, "calc_measures", source=self.op().source)
+            if all_roots
+            else {}
+        )
 
         new_base_meas = dict(existing_meas)
         new_calc_meas = dict(existing_calc)
@@ -1658,7 +1679,10 @@ class SemanticFilter(SemanticTable):
         all_measure_names = (
             tuple(new_base_meas.keys()) + tuple(new_calc_meas.keys()) + tuple(meas.keys())
         )
-        scope = MeasureScope(_tbl=self.op().to_untagged(), _known=all_measure_names)
+        classify_tbl = _with_derived_dimensions(
+            self.op().to_untagged(), existing_dims, all_measure_names
+        )
+        scope = MeasureScope(_tbl=classify_tbl, _known=all_measure_names)
 
         for name, fn_or_expr in meas.items():
             kind, value = _classify_measure(fn_or_expr, scope, name)
@@ -2243,9 +2267,21 @@ class SemanticUnnest(SemanticTable):
 
     def with_measures(self, **meas) -> SemanticModel:
         all_roots = _find_all_root_models(self.source)
-        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
-        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
-        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_dims = (
+            _get_merged_fields(all_roots, "dimensions", source=self.source)
+            if all_roots
+            else {}
+        )
+        existing_meas = (
+            _get_merged_fields(all_roots, "measures", source=self.source)
+            if all_roots
+            else {}
+        )
+        existing_calc = (
+            _get_merged_fields(all_roots, "calc_measures", source=self.source)
+            if all_roots
+            else {}
+        )
 
         new_base_meas = dict(existing_meas)
         new_calc_meas = dict(existing_calc)
@@ -2253,7 +2289,8 @@ class SemanticUnnest(SemanticTable):
         all_measure_names = (
             tuple(new_base_meas.keys()) + tuple(new_calc_meas.keys()) + tuple(meas.keys())
         )
-        scope = MeasureScope(_tbl=self, _known=all_measure_names)
+        classify_tbl = _with_derived_dimensions(self, existing_dims, all_measure_names)
+        scope = MeasureScope(_tbl=classify_tbl, _known=all_measure_names)
 
         for name, fn_or_expr in meas.items():
             kind, value = _classify_measure(fn_or_expr, scope, name)

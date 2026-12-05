@@ -13,10 +13,13 @@ from ._core import (
     SemanticTableOp,
     _augment_dimensions_with_raw_columns,
     _build_aggregation_plan,
+    _build_root_column_renames,
     _DeferrableJoin,
+    _find_all_root_models,
     _get_merged_fields,
     _JoinTreeInfo,
     _mutate_dimensions_with_dependencies,
+    _mutate_measure_dimension_deps,
     _resolve_expr,
     _to_untagged,
     _unwrap,
@@ -47,8 +50,8 @@ def to_untagged_with_deferred_joins(
     merged_dimensions = _augment_dimensions_with_raw_columns(
         merged_dimensions, op.keys, all_roots, join_op
     )
-    merged_base_measures = _get_merged_fields(all_roots, "measures")
-    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
+    merged_base_measures = _get_merged_fields(all_roots, "measures", source=join_op)
+    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
 
     # --- 1. Rebuild join tree without deferred tables ---
     def strip_deferred(node):
@@ -105,10 +108,20 @@ def to_untagged_with_deferred_joins(
     if filters:
         from ..convert import _Resolver
 
+        if isinstance(core_join, SemanticTableOp) and core_join.name:
+            core_root_renames = {core_join.name: {c: c for c in core_tbl.columns}}
+        else:
+            core_roots = _find_all_root_models(core_join)
+            core_root_renames = _build_root_column_renames(core_roots, core_join)
+
         for i, pred in enumerate(filters):
             pred_fn = _unwrap(pred)
             try:
-                resolver = _Resolver(core_tbl, merged_dimensions)
+                resolver = _Resolver(
+                    core_tbl,
+                    merged_dimensions,
+                    root_renames=core_root_renames,
+                )
                 pred_expr = _resolve_expr(pred_fn, resolver)
             except Exception as exc:
                 raise ValueError(
@@ -132,6 +145,13 @@ def to_untagged_with_deferred_joins(
         merged_base_measures=merged_base_measures,
         merged_calc_measures=merged_calc_measures,
         tbl=core_tbl,
+    )
+    core_tbl = _mutate_measure_dimension_deps(
+        core_tbl,
+        plan.agg_specs,
+        merged_dimensions,
+        calc_specs=plan.calc_specs,
+        known_measures=(*merged_base_measures, *merged_calc_measures),
     )
 
     # Execute aggregation on core table

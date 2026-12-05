@@ -13,6 +13,8 @@ from collections.abc import Callable
 from attrs import field, frozen
 from ibis.expr import types as ir
 
+from .measure_scope import _has_prefixed_columns
+
 
 class _PrefixProxy:
     """Proxy for chained attribute access like t.airports.state.
@@ -30,14 +32,46 @@ class _PrefixProxy:
         object.__setattr__(self, "_resolver", resolver)
         object.__setattr__(self, "_prefix", prefix)
 
-    def __getattr__(self, name: str):
+    def _resolve(self, name: str):
         full_name = f"{self._prefix}.{name}"
-        # Try to resolve the full prefixed name as a dimension
-        if full_name in self._resolver._dims:
-            return self._resolver._dims[full_name](self._resolver._t).name(full_name)
+        t = self._resolver._t
 
-        # Fallback to raw table column access
-        return getattr(self._resolver._t, name)
+        # 1. Materialized prefixed column on the table (e.g., post-agg HAVING)
+        if hasattr(t, "columns") and full_name in t.columns:
+            return t[full_name]
+
+        # 2. Declared dimension in _dims
+        if full_name in self._resolver._dims:
+            return self._resolver._dims[full_name](t).name(full_name)
+
+        # 3. Undeclared raw column resolved collision-safely via _root_renames
+        root_map = self._resolver._root_renames.get(self._prefix)
+        if root_map is not None and name in root_map:
+            mapped = root_map[name]
+            if hasattr(t, "columns") and mapped in t.columns:
+                return t[mapped]
+
+        return None
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        resolved = self._resolve(name)
+        if resolved is not None:
+            return resolved
+        full_name = f"{self._prefix}.{name}"
+        raise AttributeError(
+            f"No column or dimension '{full_name}' found on model '{self._prefix}'."
+        )
+
+    def __getitem__(self, name: str):
+        resolved = self._resolve(name)
+        if resolved is not None:
+            return resolved
+        full_name = f"{self._prefix}.{name}"
+        raise KeyError(
+            f"No column or dimension '{full_name}' found on model '{self._prefix}'."
+        )
 
 
 @frozen
@@ -54,6 +88,7 @@ class _Resolver:
 
     _t: ir.Table
     _dims: dict[str, Callable] = field(factory=dict)
+    _root_renames: dict[str, dict[str, str]] = field(factory=dict)
 
     def __getattr__(self, name: str):
         # Direct match in dims
@@ -63,7 +98,11 @@ class _Resolver:
         # Check if name is a table prefix (e.g., "airports" in "airports.state")
         prefix_pattern = f"{name}."
         has_prefixed_dims = any(k.startswith(prefix_pattern) for k in self._dims)
-        if has_prefixed_dims:
+        if (
+            has_prefixed_dims
+            or _has_prefixed_columns(self._t, name)
+            or name in self._root_renames
+        ):
             return _PrefixProxy(resolver=self, prefix=name)
 
         # Fallback to raw table column
@@ -80,6 +119,13 @@ class _Resolver:
         except AttributeError:
             if name in self._dims:
                 return self._dims[name](self._t).name(name)
+            prefix_pattern = f"{name}."
+            if (
+                any(k.startswith(prefix_pattern) for k in self._dims)
+                or _has_prefixed_columns(self._t, name)
+                or name in self._root_renames
+            ):
+                return _PrefixProxy(resolver=self, prefix=name)
             raise
 
 
