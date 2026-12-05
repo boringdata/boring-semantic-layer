@@ -478,3 +478,104 @@ def test_joined_derived_dim_measure_serialization_roundtrip():
         {"categories.label": "A", "sales.total_big": 300},
         {"categories.label": "B", "sales.total_big": 800},
     ]
+
+
+def test_joined_dot_prefix_calc_mixing_inline_reduction_over_derived_dim_and_measure_ref():
+    from ibis import _
+
+    stories = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 2], "story_type": ["ask", "show"]}),
+            name="stories",
+        )
+        .with_dimensions(id=_.id, story_type=_.story_type)
+        .with_measures(story_count=_.count())
+    )
+    comments = (
+        to_semantic_table(
+            ibis.memtable({"id": [10, 11, 12], "story_id": [1, 1, 2], "parent_id": [0, 10, 0]}),
+            name="comments",
+        )
+        .with_dimensions(
+            story_id=_.story_id,
+            is_top_level=(_.parent_id == 0).cast("int64"),
+        )
+        .with_measures(cnt=_.count())
+    )
+    joined_one = stories.join_one(comments, lambda s, c: s.id == c.story_id).with_measures(
+        top_level_share=lambda t: t.comments.is_top_level.sum() / t.comments.cnt,
+        top_level_share_deferred=_.comments.is_top_level.sum() / _.comments.cnt,
+    )
+    res_one = _records(
+        joined_one.group_by("stories.story_type").aggregate(
+            "top_level_share", "top_level_share_deferred"
+        ),
+        "stories.story_type",
+    )
+    assert res_one[0]["stories.story_type"] == "ask"
+    assert res_one[0]["top_level_share"] == pytest.approx(0.5)
+    assert res_one[0]["top_level_share_deferred"] == pytest.approx(0.5)
+    assert res_one[1]["stories.story_type"] == "show"
+    assert res_one[1]["top_level_share"] == pytest.approx(1.0)
+    assert res_one[1]["top_level_share_deferred"] == pytest.approx(1.0)
+
+    # Also verify join_many preagg path materializes derived dim deps in _apply_calc_specs
+    joined_many = stories.join_many(comments, lambda s, c: s.id == c.story_id).with_measures(
+        top_level_share=lambda t: t.comments.is_top_level.sum() / t.comments.cnt,
+        top_level_share_deferred=_.comments.is_top_level.sum() / _.comments.cnt,
+    )
+    res_many = _records(
+        joined_many.group_by("stories.story_type").aggregate(
+            "top_level_share", "top_level_share_deferred"
+        ),
+        "stories.story_type",
+    )
+    assert len(res_many) == 2
+    assert all("top_level_share" in r and "top_level_share_deferred" in r for r in res_many)
+
+
+def test_joined_filtered_with_measures_and_with_dimensions_dot_access():
+    from ibis import _
+
+    stories = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 2], "score": [20, 80], "story_type": ["ask", "show"]}),
+            name="stories",
+        )
+        .with_dimensions(
+            id=_.id,
+            story_type=_.story_type,
+            doubled_score=_.score * 2,
+        )
+        .with_measures(story_count=_.count())
+    )
+    comments = (
+        to_semantic_table(
+            ibis.memtable({"id": [10, 11, 12], "story_id": [1, 2, 2], "parent_id": [0, 0, 11]}),
+            name="comments",
+        )
+        .with_dimensions(
+            story_id=_.story_id,
+            is_top_level=(_.parent_id == 0).cast("int64"),
+        )
+        .with_measures(cnt=_.count())
+    )
+    joined = (
+        stories.join_many(comments, lambda s, c: s.id == c.story_id)
+        .with_dimensions(
+            high_score_deferred=_.stories.doubled_score > 100,
+            high_score_lambda=lambda t: t.stories.doubled_score > 100,
+        )
+        .filter(_.stories.score > 10)
+        .with_measures(
+            top_comments=_.comments.is_top_level.sum(),
+        )
+    )
+    res = _records(
+        joined.group_by("high_score_deferred", "high_score_lambda").aggregate("top_comments"),
+        "high_score_deferred",
+    )
+    assert res == [
+        {"high_score_deferred": False, "high_score_lambda": False, "top_comments": 1},
+        {"high_score_deferred": True, "high_score_lambda": True, "top_comments": 1},
+    ]

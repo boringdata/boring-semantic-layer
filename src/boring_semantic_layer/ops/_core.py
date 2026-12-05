@@ -656,6 +656,7 @@ def _mutate_measure_dimension_deps(
     dependency: calc scopes resolve columns first, so it would hide the
     measure.
     """
+    dim_prefixes = frozenset(d.split(".", 1)[0] for d in dimensions if "." in d)
     known = frozenset(known_measures) | frozenset(agg_specs) | frozenset(calc_specs or {})
 
     def probe(spec: Any) -> None:
@@ -666,9 +667,10 @@ def _mutate_measure_dimension_deps(
                 known,
                 priority_measures=spec.prefer_known,
                 base_table_transform=spec.base_table_transform,
+                extra_prefixes=dim_prefixes,
             )
         else:
-            spec(tbl)
+            spec(ColumnScope(_tbl=tbl, _extra_prefixes=dim_prefixes))
 
     for spec in {**agg_specs, **(calc_specs or {})}.values():
         while True:
@@ -1288,7 +1290,12 @@ class SemanticFilterOp(_SourcePassThroughOp, Relation):
                     enriched, [dim_name], dim_map, overwrite_existing=False
                 )
 
-        resolver = _Resolver(enriched, dim_map)
+        root_renames = (
+            _build_root_column_renames(all_roots, self.source)
+            if not isinstance(self.source, SemanticAggregateOp)
+            else {}
+        )
+        resolver = _Resolver(enriched, dim_map, root_renames=root_renames)
         pred = _resolve_expr(pred_fn, resolver)
         return enriched.filter(pred)
 
@@ -4612,7 +4619,7 @@ class SemanticOrderByOp(_SourcePassThroughOp, Relation):
                 return tbl[key] if key in tbl.columns else getattr(tbl, key, key)
             elif isinstance(key, _CallableWrapper):
                 unwrapped = _unwrap(key)
-                return _resolve_expr(unwrapped, tbl)
+                return _resolve_expr(unwrapped, ColumnScope(_tbl=tbl))
             return key
 
         return tbl.order_by([resolve_order_key(key) for key in self.keys])
@@ -5429,7 +5436,7 @@ def _build_root_column_renames(
     )
     join_depth_map = _build_join_depth_map(source) if source is not None else {}
 
-    renames_by_root: dict[str, dict[str, str]] = {}
+    renames_by_root: dict[str, dict[str, str]] = {k: dict(v) for k, v in join_lineage.items()}
     for idx, root in enumerate(all_roots):
         root_name = getattr(root, "name", None)
         if not root_name:

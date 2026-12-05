@@ -1530,3 +1530,62 @@ def test_all_with_aggregation_expr_post_ops():
 
     assert pytest.approx(got["a"]) == 1.0
     assert pytest.approx(got["b"]) == 0.0
+
+
+def test_deferred_dotted_prefix_in_group_by_aggregate_order_by_mutate_and_having():
+    """Dot-access Deferred (_.prefix.field) works across group_by, aggregate, order_by, mutate, and post-agg filter."""
+    con = ibis.duckdb.connect(":memory:")
+    stories_tbl = con.create_table(
+        "stories_dot",
+        pd.DataFrame({"id": [1, 2, 3], "story_type": ["ask", "show", "ask"]}),
+    )
+    comments_tbl = con.create_table(
+        "comments_dot",
+        pd.DataFrame({"cid": [10, 11, 12, 13], "story_id": [1, 1, 2, 3]}),
+    )
+
+    stories = to_semantic_table(stories_tbl, "stories").with_dimensions(
+        id=_.id, story_type=_.story_type
+    )
+    comments = (
+        to_semantic_table(comments_tbl, "comments")
+        .with_dimensions(story_id=_.story_id)
+        .with_measures(cnt=_.count())
+    )
+    joined = stories.join_many(comments, lambda s, c: s.id == c.story_id)
+
+    df = (
+        joined.mutate(upper_type=_.stories.story_type.upper())
+        .group_by(_.stories.story_type, "upper_type")
+        .aggregate(_.comments.cnt)
+        .mutate(doubled=_.comments.cnt * 2)
+        .filter(_.comments.cnt > 1)
+        .order_by(_.stories.story_type)
+        .execute()
+    )
+    assert df["stories.story_type"].tolist() == ["ask"]
+    assert df["upper_type"].tolist() == ["ASK"]
+    assert df["comments.cnt"].tolist() == [3]
+    assert df["doubled"].tolist() == [6]
+
+    # Bracket form _.stories["story_type"] in group_by and order_by(_.comments.cnt.desc())
+    df_bracket = (
+        joined.group_by(_.stories["story_type"])
+        .aggregate(_.comments.cnt)
+        .order_by(_.comments.cnt.desc())
+        .execute()
+    )
+    assert df_bracket["stories.story_type"].tolist() == ["ask", "show"]
+    assert df_bracket["comments.cnt"].tolist() == [3, 1]
+
+
+def test_normalize_join_predicate_still_rejects_dotted_deferred():
+    """Join predicates must remain single-segment _.col, not _.a.b."""
+    con = ibis.duckdb.connect(":memory:")
+    a_tbl = con.create_table("a_tbl", pd.DataFrame({"id": [1]}))
+    b_tbl = con.create_table("b_tbl", pd.DataFrame({"id": [1]}))
+    a_st = to_semantic_table(a_tbl, "a")
+    b_st = to_semantic_table(b_tbl, "b")
+
+    with pytest.raises(TypeError):
+        a_st.join_one(b_st, on=_.a.id)

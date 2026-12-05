@@ -230,7 +230,7 @@ def _build_scope(
 
         for i, pred_fn in enumerate(filter_fns):
             try:
-                resolver = _Resolver(tbl, dims_for_tbl)
+                resolver = _Resolver(tbl, dims_for_tbl, root_renames=join_column_lineage)
                 pred_expr = _resolve_expr(pred_fn, resolver)
                 filtered = tbl.filter(pred_expr)
             except Exception:
@@ -1258,7 +1258,14 @@ def _apply_calc_phase(scope: _PreaggScope, plan, acc: _PreaggAccumulators, resul
                 total = total.cross_join(p)
             return total
 
-        result = _apply_calc_specs(result, plan, tbl, totals_builder=_fanout_safe_totals)
+        result = _apply_calc_specs(
+            result,
+            plan,
+            tbl,
+            totals_builder=_fanout_safe_totals,
+            dimensions=scope.merged_dimensions,
+            known_measures=(*scope.merged_base_measures, *scope.merged_calc_measures),
+        )
 
     return result
 
@@ -1457,7 +1464,15 @@ def _build_minimal_dim_bridge(
     return _fill_missing_count_identities(result, empty_count_measures)
 
 
-def _apply_calc_specs(result, plan, tbl, totals_builder=None):
+def _apply_calc_specs(
+    result,
+    plan,
+    tbl,
+    totals_builder=None,
+    *,
+    dimensions=None,
+    known_measures=(),
+):
     """Apply calculated measure specs to the pre-aggregated result.
 
     Each calc spec is a :class:`CalcMeasure` whose lambda is
@@ -1476,6 +1491,14 @@ def _apply_calc_specs(result, plan, tbl, totals_builder=None):
     if not plan.calc_specs:
         return result
     base_for_calc = tbl if tbl is not None else result
+    if dimensions:
+        base_for_calc = _mutate_measure_dimension_deps(
+            base_for_calc,
+            plan.agg_specs,
+            dimensions,
+            calc_specs=plan.calc_specs,
+            known_measures=known_measures,
+        )
     known = frozenset(plan.agg_specs.keys()) | frozenset(plan.calc_specs.keys())
     return apply_calc_measures(
         result,
@@ -1485,7 +1508,6 @@ def _apply_calc_specs(result, plan, tbl, totals_builder=None):
         agg_specs=dict(plan.agg_specs),
         totals_base_builder=totals_builder,
     )
-    return result
 
 
 def to_untagged_with_preagg(

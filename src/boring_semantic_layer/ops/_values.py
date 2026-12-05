@@ -109,7 +109,7 @@ def _format_column_error(e: AttributeError, table: ir.Table) -> str:
 
 
 class _DimPrefixProxy:
-    """Resolves ``proxy.column`` to ``dims["prefix.column"](table)``."""
+    """Resolves ``proxy.column`` to materialized column or ``dims["prefix.column"](table)``."""
 
     __slots__ = ("_tbl", "_dims", "_prefix")
 
@@ -118,15 +118,33 @@ class _DimPrefixProxy:
         object.__setattr__(self, "_dims", dims)
         object.__setattr__(self, "_prefix", prefix)
 
-    def __getattr__(self, name: str):
+    def _resolve(self, name: str):
         full_name = f"{self._prefix}.{name}"
+        if hasattr(self._tbl, "columns") and full_name in self._tbl.columns:
+            return self._tbl[full_name]
         if full_name in self._dims:
             return self._dims[full_name](self._tbl)
+        return None
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        resolved = self._resolve(name)
+        if resolved is not None:
+            return resolved
+        full_name = f"{self._prefix}.{name}"
         raise AttributeError(
             f"No dimension '{full_name}' found. "
             f"Available dimensions with prefix '{self._prefix}.': "
             f"{[k for k in self._dims if k.startswith(self._prefix + '.')]}"
         )
+
+    def __getitem__(self, name: str):
+        resolved = self._resolve(name)
+        if resolved is not None:
+            return resolved
+        full_name = f"{self._prefix}.{name}"
+        raise KeyError(f"No dimension '{full_name}' found.")
 
 
 class _DimensionTableProxy:
@@ -145,7 +163,10 @@ class _DimensionTableProxy:
 
     def __getattr__(self, name: str):
         prefix = f"{name}."
-        if any(k.startswith(prefix) for k in self._dims):
+        if any(k.startswith(prefix) for k in self._dims) or (
+            hasattr(self._tbl, "columns")
+            and any(c.startswith(prefix) for c in self._tbl.columns)
+        ):
             return _DimPrefixProxy(self._tbl, self._dims, name)
         return getattr(self._tbl, name)
 
@@ -328,11 +349,13 @@ class Dimension:
             result = self.expr.resolve(table) if _is_deferred(self.expr) else self.expr(table)
         except AttributeError as e:
             # Retry with a prefix-aware proxy for joined tables where
-            # model prefixes are used (e.g., lambda t: t.flights.carrier)
-            if _dims and not _is_deferred(self.expr) and callable(self.expr):
+            # model prefixes are used (e.g., lambda t: t.flights.carrier or _.flights.carrier)
+            if _dims and (_is_deferred(self.expr) or callable(self.expr)):
                 try:
                     proxy = _DimensionTableProxy(table, _dims)
-                    proxy_result = self.expr(proxy)
+                    proxy_result = (
+                        self.expr.resolve(proxy) if _is_deferred(self.expr) else self.expr(proxy)
+                    )
                 except AttributeError as proxy_err:
                     # Preserve explicit prefix-proxy errors (e.g. missing
                     # "model.field") to avoid silent fallback to unprefixed
