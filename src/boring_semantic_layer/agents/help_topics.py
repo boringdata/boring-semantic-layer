@@ -315,9 +315,9 @@ KEY DIFFERENCE:
   .mutate() folds into the same aggregation (measure path)
 
 RULES:
-  - .mutate() goes directly on the aggregate, BEFORE .order_by()/.limit()
-  - .mutate() after .filter()/.order_by()/.limit() raises — the result of a
-    query is a plain table; use .to_untagged().mutate(...) for row math there""",
+  - .mutate() directly on the aggregate folds into the measure path
+  - .mutate() after .filter()/.order_by()/.limit() returns a plain ibis Table
+    (equivalent to .to_ibis().mutate(...))""",
             },
             "window": {
                 "summary": "Window functions (rolling, cumulative, rank)",
@@ -345,8 +345,8 @@ LAG / LEAD:
 
 Result stays semantic — .chart() and further order_by/limit keep working.
 
-On a FILTERED result (.aggregate().filter(...)), the result is a plain
-table: drop to ibis first with .to_untagged().mutate(...).
+On a FILTERED result (.aggregate().filter(...)), .mutate(...) returns a plain
+ibis Table (equivalent to .to_ibis().mutate(...)).
 
 See: bsl docs query mutate""",
             },
@@ -699,12 +699,12 @@ Common Pitfalls
 10. EXECUTING A MODEL WITHOUT A QUERY:
     model.execute()                                      # WRONG — a model is a definition, raises
     model.group_by("x").aggregate("y").execute()         # CORRECT — execute a query
-    model.to_untagged().execute()                        # CORRECT — explicit raw rows
+    model.to_ibis().execute()                            # CORRECT — explicit raw rows
 
-11. MUTATE AFTER ORDER_BY/LIMIT/FILTER ON A RESULT:
-    .order_by("date").mutate(avg=...)                    # WRONG — result is a plain table, raises
-    .mutate(avg=...).order_by("date")                    # CORRECT — mutate the aggregate first
-    .order_by("date").to_untagged().mutate(avg=...)      # CORRECT — row math via ibis""",
+11. MUTATE ON A QUERY RESULT VS AGGREGATE:
+    .mutate(avg=...).order_by("date")                    # measure-path desugar on aggregate
+    .order_by("date").mutate(avg=...)                    # returns plain ibis Table
+    .order_by("date").to_ibis().mutate(avg=...)          # explicit ibis conversion""",
     },
     "examples": {
         "summary": "Quick recipes for common patterns",

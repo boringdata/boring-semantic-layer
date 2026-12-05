@@ -801,7 +801,7 @@ def query(
     if not dimensions and not measures:
         raise QueryError(
             "query() requires at least one dimension or measure — an empty "
-            "query has no semantic result. For raw rows, use .to_untagged()."
+            "query has no semantic result. For raw rows, use .to_ibis()."
         )
 
     result = semantic_table

@@ -4825,6 +4825,26 @@ class SemanticIndexOp(Relation):
     def pipe(self, func, *args, **kwargs):
         return func(self, *args, **kwargs)
 
+    def to_ibis(self):
+        return _rebind_to_canonical_backend(self.to_untagged())
+
+    def select(self, *args, **kwargs):
+        tbl = self.to_ibis()
+        resolved_args = [
+            _resolve_expr(arg, tbl) if _is_deferred(arg) else arg for arg in args
+        ]
+        resolved_kwargs = {
+            k: _resolve_expr(v, tbl) if _is_deferred(v) else v for k, v in kwargs.items()
+        }
+        return tbl.select(*resolved_args, **resolved_kwargs)
+
+    def mutate(self, **post):
+        tbl = self.to_ibis()
+        for name, fn in post.items():
+            resolved = _resolve_expr(fn, tbl)
+            tbl = tbl.mutate(resolved.name(name))
+        return tbl
+
 
 def _find_root_model(node: Any) -> SemanticTableOp | None:
     """Find root SemanticTableOp in the operation tree."""
