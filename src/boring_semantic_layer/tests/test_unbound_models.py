@@ -389,3 +389,87 @@ def test_guard_still_blocks_unbound_definitions(unbound_orders):
         unbound_orders.filter(lambda t: t.amt > 5).sql(dialect="duckdb")
     with pytest.raises(QueryError, match=r"\.aggregate"):
         unbound_orders.group_by("cust").execute(backend=con)
+
+
+def test_bind_mapping_rejects_non_table_value(unbound_orders):
+    with pytest.raises(TypeError, match="must be an ibis or xorq Table"):
+        unbound_orders.bind({"orders": "not_a_table"})
+
+
+def test_bind_compound_expr_flavor_mismatch(monkeypatch):
+    from boring_semantic_layer.ops._compat import _bind_table_expr
+
+    con = _make_duckdb_with_orders(
+        {"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]}
+    )
+    # 1. xorq compound expr -> plain-ibis-only backend raises TypeError
+    xo = pytest.importorskip("xorq.api")
+    xorq_compound = xo.table({"cust": "string", "amt": "float64"}, name="orders").filter(
+        lambda t: t.amt > 5
+    )
+    def fail_on_duckdb(tbl):
+        raise TypeError("simulated unsupported backend")
+
+    monkeypatch.setattr("boring_semantic_layer._xorq.from_ibis", fail_on_duckdb)
+    with pytest.raises(TypeError, match="Cannot rebind compound xorq"):
+        _bind_table_expr(xorq_compound, con)
+
+    # 2. plain-ibis compound expr -> xorq table raises TypeError
+    plain_compound = ibis.table({"cust": "string", "amt": "float64"}, name="orders").filter(
+        lambda t: t.amt > 5
+    )
+    xo_tbl = xo.table({"cust": "string", "amt": "float64"}, name="orders")
+    with pytest.raises(TypeError, match="Cannot rebind compound plain-ibis"):
+        _bind_table_expr(plain_compound, xo_tbl)
+
+
+def test_rebind_databasetable_does_not_leak_old_catalog(tmp_path):
+    db1_path = tmp_path / "source_db.duckdb"
+    con1 = ibis.duckdb.connect(str(db1_path))
+    con1.create_table("orders", pd.DataFrame({"cust": ["a"], "amt": [10.0]}))
+
+    con2 = ibis.duckdb.connect(":memory:")
+    con2.create_table("orders", pd.DataFrame({"cust": ["a"], "amt": [20.0]}))
+
+    calls = []
+
+    class RecordingBackend:
+        def table(self, name, **kwargs):
+            calls.append((name, kwargs))
+            return con2.table(name, **kwargs)
+
+    model = (
+        to_semantic_table(con1.table("orders"), name="orders")
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    df = model.bind(RecordingBackend()).group_by("cust").aggregate("revenue").execute()
+    # Must NOT forward con1's catalog ("source_db") to con2
+    assert calls == [("orders", {})]
+    assert df["revenue"].tolist() == [20.0]
+
+
+def test_index_to_sql_and_plain_ibis_fallback_sql(unbound_orders, monkeypatch):
+    idx = unbound_orders.index("cust")
+    assert str(idx.to_sql(dialect="duckdb")) == str(idx.sql(dialect="duckdb"))
+
+    con = _make_duckdb_with_orders(
+        {"o_id": [1], "cust": ["a"], "amt": [42.0], "tags": [["x"]]}
+    )
+
+    class PlainOnlyBackend:
+        def table(self, name):
+            return con.table(name)
+
+    from boring_semantic_layer._xorq import from_ibis as real_from_ibis
+
+    def fail_on_duckdb(tbl):
+        if "duckdb" in type(getattr(tbl.op(), "source", None)).__name__.lower():
+            raise TypeError("simulated unsupported backend")
+        return real_from_ibis(tbl)
+
+    monkeypatch.setattr("boring_semantic_layer._xorq.from_ibis", fail_on_duckdb)
+
+    bound = unbound_orders.bind(PlainOnlyBackend())
+    sql_str = str(bound.group_by("cust").aggregate("revenue").sql(dialect="postgres"))
+    assert '"orders"' in sql_str

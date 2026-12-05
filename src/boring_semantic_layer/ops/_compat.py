@@ -186,11 +186,20 @@ def _leaf_table_op_types() -> tuple[type, ...]:
     return tuple(types)
 
 
-def _resolve_table_node(node, target, seen_names: set[str]):
+def _resolve_table_node(
+    node,
+    target,
+    seen_names: set[str],
+    *,
+    convert_to_xorq: bool = True,
+):
     seen_names.add(node.name)
 
     if callable(getattr(target, "table", None)):
-        ns = getattr(node, "namespace", None)
+        # Only forward namespace (catalog/database) from UnboundTable; rebinding an
+        # already-bound DatabaseTable across backends must not leak the old backend's
+        # catalog (e.g. a SQLite/DuckDB filename stem) into the new backend.
+        ns = getattr(node, "namespace", None) if type(node).__name__ == "UnboundTable" else None
         catalog = getattr(ns, "catalog", None)
         database = getattr(ns, "database", None)
         if catalog is not None and database is not None:
@@ -201,7 +210,7 @@ def _resolve_table_node(node, target, seen_names: set[str]):
             tbl = target.table(node.name, database=database)
         else:
             tbl = target.table(node.name)
-        return _ensure_xorq_table(tbl)
+        return _ensure_xorq_table(tbl) if convert_to_xorq else tbl
 
     if isinstance(target, Mapping):
         if node.name not in target:
@@ -209,7 +218,13 @@ def _resolve_table_node(node, target, seen_names: set[str]):
             raise KeyError(
                 f"Table {node.name!r} not found in binding mapping (available: {available})"
             )
-        return _ensure_xorq_table(target[node.name])
+        tbl = target[node.name]
+        if not _is_plain_or_xorq_table(tbl):
+            raise TypeError(
+                f"Mapping value for table {node.name!r} must be an ibis or xorq Table, "
+                f"got {type(tbl).__name__!r}."
+            )
+        return _ensure_xorq_table(tbl) if convert_to_xorq else tbl
 
     if _is_plain_or_xorq_table(target):
         if len(seen_names) > 1:
@@ -218,7 +233,7 @@ def _resolve_table_node(node, target, seen_names: set[str]):
                 f"Cannot bind multi-table expression ({names}) to a single Table; "
                 "pass a backend or a Mapping[str, Table] instead."
             )
-        return _ensure_xorq_table(target)
+        return _ensure_xorq_table(target) if convert_to_xorq else target
 
     raise TypeError(
         f"Cannot bind to {type(target).__name__!r}; "
@@ -238,19 +253,26 @@ def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
     root_op = table.op()
 
     if isinstance(root_op, leaf_types):
-        return _resolve_table_node(root_op, target, seen_names)
+        return _resolve_table_node(root_op, target, seen_names, convert_to_xorq=True)
 
     is_xorq_expr = "xorq.vendor.ibis" in type(table).__module__
 
     def replacer(node, _kwargs):
         if isinstance(node, leaf_types):
-            bound_tbl = _resolve_table_node(node, target, seen_names)
+            bound_tbl = _resolve_table_node(
+                node,
+                target,
+                seen_names,
+                convert_to_xorq=is_xorq_expr,
+            )
             bound_op = bound_tbl.op()
             bound_is_xorq = "xorq.vendor.ibis" in type(bound_op).__module__
-            if is_xorq_expr and not bound_is_xorq:
+            if is_xorq_expr != bound_is_xorq:
+                expr_flavor = "xorq" if is_xorq_expr else "plain-ibis"
+                bound_flavor = "xorq" if bound_is_xorq else "plain-ibis"
                 raise TypeError(
-                    f"Cannot rebind compound xorq table expression to plain-ibis-only "
-                    f"table {node.name!r} (unsupported by xorq)."
+                    f"Cannot rebind compound {expr_flavor} table expression to {bound_flavor} "
+                    f"table {node.name!r}."
                 )
             return bound_op
         if _kwargs:
