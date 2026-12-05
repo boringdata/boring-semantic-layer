@@ -123,7 +123,7 @@ _BLOCKED_IBIS_METHODS = [
 ]
 
 
-def to_untagged(expr):
+def to_ibis(expr):
     from .ops import _rebind_to_canonical_backend
 
     if isinstance(expr, SemanticTable):
@@ -134,6 +134,24 @@ def to_untagged(expr):
         return _rebind_to_canonical_backend(result.unwrap())
 
     raise TypeError(f"Cannot convert {type(expr)} to Ibis expression")
+
+
+def to_untagged(expr):
+    return to_ibis(expr)
+
+
+def _is_query_result(op) -> bool:
+    """Return True if ``op`` represents a query result rather than a definition."""
+    node = op
+    while node is not None:
+        if isinstance(node, SemanticAggregateOp | SemanticIndexOp):
+            return True
+        if isinstance(node, SemanticGroupByOp | SemanticJoinOp):
+            return False
+        if isinstance(node, SemanticTableOp):
+            return bool(node._materialized_result)
+        node = getattr(node, "source", None)
+    return False
 
 
 def _ensure_executable(expr: SemanticTable) -> None:
@@ -148,12 +166,11 @@ def _ensure_executable(expr: SemanticTable) -> None:
     (``_materialized_result``); everything else raises ``QueryError``
     pointing at the intended spellings.
     """
+    if _is_query_result(expr.op()):
+        return
+
     node = expr.op()
     while node is not None:
-        if isinstance(node, SemanticAggregateOp | SemanticIndexOp):
-            # An aggregate completes a query; an index IS a query result
-            # (fieldName/fieldValue/weight summary rows).
-            return
         if isinstance(node, SemanticGroupByOp):
             keys = ", ".join(repr(k) for k in node.keys)
             raise QueryError(
@@ -161,11 +178,7 @@ def _ensure_executable(expr: SemanticTable) -> None:
                 "with .aggregate(...) (an empty .aggregate() returns the "
                 "distinct grouped values)."
             )
-        if isinstance(node, SemanticTableOp):
-            if node._materialized_result:
-                return
-            break
-        if isinstance(node, SemanticJoinOp):
+        if isinstance(node, SemanticTableOp | SemanticJoinOp):
             break
         node = getattr(node, "source", None)
 
@@ -184,7 +197,7 @@ def _ensure_executable(expr: SemanticTable) -> None:
         "raw underlying table (every physical column at row grain), bypassing "
         "its dimensions and measures. Build a query first, e.g. "
         f".group_by({dim_hint}).aggregate({meas_hint}) or "
-        ".query(dimensions=[...], measures=[...]), or call .to_untagged() to "
+        ".query(dimensions=[...], measures=[...]), or call .to_ibis() to "
         "work with the raw ibis table explicitly."
         + (f" Declared dimensions: {dims}; measures: {meas}." if dims or meas else "")
     )
@@ -404,30 +417,44 @@ class SemanticTable(ir.Table):
     agg = aggregate
 
     def mutate(self, **post):
-        """Add derived row-grain columns (ADR 0001: desugars to dimensions).
+        """Add derived columns on a definition or post-query result.
 
-        The derivations are row-grain expressions — they register as
-        dimensions on the model (usable as group-by keys and in downstream
-        queries). Post-aggregation derivations are not part of the semantic
-        layer: declare a calculated measure for cross-measure math, or drop
-        to ibis with ``.to_untagged().mutate(...)`` for row math over a
-        query result.
+        On a semantic model definition, derivations register as row-grain
+        dimensions (ADR 0001). On a post-aggregate or post-index query
+        result wrapper (e.g. after ``filter()``, ``order_by()``, ``limit()``),
+        derivations are applied directly to the compiled Ibis table and
+        return a plain ``ibis.Table``.
         """
         from .ops import (
+            SemanticGroupByOp,
             SemanticJoinOp,
             SemanticTableOp,
             _resolve_expr,
         )
 
-        if _has_prior_aggregate(self.op()):
-            raise QueryError(
-                ".mutate() on a filtered/ordered/limited query result is not "
-                "supported: the result is a plain table, not a semantic model. "
-                "Call .mutate() on the aggregate itself (before "
-                "filter/order_by/limit — it desugars to the measure path), "
-                "declare a calculated measure on the model, or drop to ibis "
-                "with .to_untagged().mutate(...)."
-            )
+        op = self.op()
+        node = op
+        while node is not None:
+            if isinstance(
+                node,
+                SemanticAggregateOp | SemanticIndexOp | SemanticTableOp | SemanticJoinOp,
+            ):
+                break
+            if isinstance(node, SemanticGroupByOp):
+                keys = ", ".join(repr(k) for k in node.keys)
+                raise QueryError(
+                    f".mutate() is not supported on .group_by({keys}) before .aggregate() — "
+                    "complete the query with .aggregate(...) first, or call .mutate() on the "
+                    "model before .group_by()."
+                )
+            node = getattr(node, "source", None)
+
+        if _is_query_result(op):
+            tbl = self.to_ibis()
+            for name, fn in post.items():
+                resolved = _resolve_expr(fn, tbl)
+                tbl = tbl.mutate(**{name: resolved})
+            return tbl
 
         def contains_join(node) -> bool:
             if isinstance(node, SemanticJoinOp):
@@ -437,7 +464,7 @@ class SemanticTable(ir.Table):
             source = getattr(node, "source", None)
             return contains_join(source) if source is not None else False
 
-        if contains_join(self.op()):
+        if contains_join(op):
             # Register lazily so the join structure (and the pre-agg
             # fan-out machinery behind it) stays intact; the dimension
             # materializes per-table or via the dimension bridge at
@@ -470,15 +497,24 @@ class SemanticTable(ir.Table):
         return SemanticUnnest(source=self.op(), column=column)
 
     def select(self, *args, **kwargs):
-        """Prevent select() on semantic tables.
+        """Select columns from a query result, or refuse on definitions.
 
-        The semantic layer works with dimensions and measures, not arbitrary column selection.
-        Use .to_untagged().select() if you need to perform Ibis operations.
+        On a query result (``aggregate()``, ``index()``, or a materialized
+        ``as_table()``), compiles to an Ibis table and delegates ``select()``.
+        On a definition-side expression, raises ``NotImplementedError``.
         """
+        if _is_query_result(self.op()):
+            from .ops import _resolve_select_item
+
+            tbl = self.to_ibis()
+            resolved_args = [_resolve_select_item(arg, tbl) for arg in args]
+            resolved_kwargs = {k: _resolve_select_item(v, tbl) for k, v in kwargs.items()}
+            return tbl.select(*resolved_args, **resolved_kwargs)
+
         raise NotImplementedError(
             "select() is not supported on semantic tables. "
             "Use group_by() and aggregate() to work with dimensions and measures, "
-            "or call .to_untagged().select() to convert to an Ibis table first."
+            "or call .to_ibis().select() to convert to an Ibis table first."
         )
 
     def pipe(self, func, *args, **kwargs):
@@ -488,8 +524,13 @@ class SemanticTable(ir.Table):
         """Return the graph repr of the underlying operation."""
         return repr(self.op())
 
+    def to_ibis(self):
+        from .ops import _rebind_to_canonical_backend
+
+        return _rebind_to_canonical_backend(self.op().to_untagged())
+
     def to_untagged(self):
-        return self.op().to_untagged()
+        return self.to_ibis()
 
     def to_tagged(self, aggregate_cache_storage=None):
         return to_tagged(self, aggregate_cache_storage=aggregate_cache_storage)
@@ -562,7 +603,7 @@ def _make_blocked_method(name):
     def method(self, *args, **kwargs):
         raise AttributeError(
             f"'{type(self).__name__}' does not support '{name}()'. "
-            f"Call .to_untagged().{name}() to use ibis operations directly."
+            f"Call .to_ibis().{name}() to use ibis operations directly."
         )
 
     method.__name__ = name
@@ -1305,9 +1346,6 @@ class SemanticModel(SemanticTable):
             sample=sample,
         )
 
-    def to_untagged(self):
-        return self.op().to_untagged()
-
     def as_expr(self):
         return self
 
@@ -1415,9 +1453,6 @@ class SemanticJoin(SemanticTable):
             by=by,
             sample=sample,
         )
-
-    def to_untagged(self):
-        return self.op().to_untagged()
 
     def as_expr(self):
         return self

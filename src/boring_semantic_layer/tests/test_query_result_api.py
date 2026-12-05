@@ -1,0 +1,244 @@
+"""Tests for the definition vs query-result boundary, .to_ibis(), select(), and mutate()."""
+
+import ibis
+import pytest
+from ibis import _
+
+import boring_semantic_layer as bsl
+from boring_semantic_layer import (
+    SemanticModel,
+    SemanticTable,
+    to_ibis,
+    to_semantic_table,
+    to_untagged,
+)
+from boring_semantic_layer._xorq import api as xo
+from boring_semantic_layer.errors import QueryError
+from boring_semantic_layer.expr import SemanticAggregate
+
+
+@pytest.fixture
+def orders():
+    con = ibis.duckdb.connect(":memory:")
+    t = con.create_table(
+        "orders",
+        {
+            "id": [1, 2, 3, 4],
+            "cust": ["a", "b", "a", "b"],
+            "amt": [10, 20, 30, 40],
+            "order_date": ["2024-01-15", "2024-01-20", "2024-02-10", "2024-02-15"],
+        },
+    )
+    t = t.mutate(order_date=t.order_date.cast("date"))
+    return to_semantic_table(t, name="orders").with_dimensions(
+        cust=lambda x: x.cust,
+        order_date={"expr": lambda x: x.order_date, "is_time_dimension": True},
+    ).with_measures(
+        revenue=lambda x: x.amt.sum(),
+        order_count=lambda x: x.id.count(),
+    )
+
+
+@pytest.fixture
+def customers():
+    con = ibis.duckdb.connect(":memory:")
+    t = con.create_table("customers", {"cust": ["a", "b"], "tier": ["gold", "silver"]})
+    return to_semantic_table(t, name="customers").with_dimensions(
+        cust=lambda x: x.cust,
+        tier=lambda x: x.tier,
+    )
+
+
+class TestToIbis:
+    def test_module_and_method_to_ibis(self, orders, customers):
+        assert isinstance(to_ibis(orders), xo.Table)
+        assert isinstance(orders.to_ibis(), xo.Table)
+        assert orders.to_ibis().execute().shape == (4, 4)
+
+        joined = orders.join_one(customers, on="cust")
+        assert isinstance(joined.to_ibis(), xo.Table)
+
+        agg = orders.group_by("cust").aggregate("revenue")
+        assert isinstance(agg.to_ibis(), xo.Table)
+        assert isinstance(to_ibis(agg), xo.Table)
+
+        idx = orders.index("cust")
+        assert isinstance(idx.to_ibis(), xo.Table)
+        assert isinstance(to_ibis(idx), xo.Table)
+
+    def test_to_untagged_is_alias_for_to_ibis(self, orders):
+        assert to_untagged(orders).equals(to_ibis(orders))
+        assert orders.to_untagged().equals(orders.to_ibis())
+        assert bsl.to_ibis is to_ibis
+
+
+class TestPostAggSelect:
+    def test_select_on_aggregate_and_wrappers(self, orders):
+        agg = orders.group_by("cust").aggregate("revenue", "order_count")
+        for expr in (
+            agg,
+            agg.order_by("cust"),
+            agg.filter(lambda t: t.revenue > 0),
+            agg.limit(2),
+        ):
+            res = expr.select("cust", "revenue")
+            assert isinstance(res, xo.Table)
+            assert not isinstance(res, SemanticTable)
+            assert list(res.columns) == ["cust", "revenue"]
+
+    def test_select_with_deferred_and_kwargs(self, orders):
+        agg = orders.group_by("cust").aggregate("revenue", "order_count").order_by("cust")
+        res = agg.select(_.cust, doubled=_.revenue * 2)
+        assert isinstance(res, xo.Table)
+        assert not isinstance(res, SemanticTable)
+        df = res.execute()
+        assert list(df.columns) == ["cust", "doubled"]
+        assert df["doubled"].tolist() == [80, 120]
+
+    def test_select_with_plain_ibis_expr_and_selectors(self, orders):
+        agg = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        res = agg.select("cust", tag=ibis.literal("ok"))
+        assert isinstance(res, xo.Table)
+        assert not isinstance(res, SemanticTable)
+        assert res.execute()["tag"].tolist() == ["ok", "ok"]
+
+        sel_cols = agg.select(xo.selectors.numeric())
+        assert isinstance(sel_cols, xo.Table)
+        assert list(sel_cols.columns) == ["revenue"]
+
+
+class TestPostAggMutate:
+    def test_mutate_on_aggregate_stays_semantic(self, orders):
+        agg = orders.group_by("cust").aggregate("revenue").mutate(dbl=lambda t: t.revenue * 2)
+        assert isinstance(agg, SemanticAggregate)
+        df = agg.order_by("cust").execute()
+        assert df["dbl"].tolist() == [80, 120]
+
+    def test_mutate_on_wrapped_aggregate_with_lambda_and_deferred(self, orders):
+        wrapped = orders.group_by("cust").aggregate("revenue").order_by("cust")
+
+        res_lambda = wrapped.mutate(dbl=lambda t: t.revenue * 2)
+        assert isinstance(res_lambda, xo.Table)
+        assert not isinstance(res_lambda, SemanticTable)
+        assert res_lambda.execute()["dbl"].tolist() == [80, 120]
+
+        res_deferred = wrapped.mutate(dbl=_.revenue * 2)
+        assert isinstance(res_deferred, xo.Table)
+        assert not isinstance(res_deferred, SemanticTable)
+        assert res_deferred.execute()["dbl"].tolist() == [80, 120]
+
+    def test_mutate_with_scalar_literals(self, orders):
+        wrapped = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        res = wrapped.mutate(one=1, flag=True)
+        assert isinstance(res, xo.Table)
+        assert not isinstance(res, SemanticTable)
+        df = res.execute()
+        assert df["one"].tolist() == [1, 1]
+        assert df["flag"].tolist() == [True, True]
+
+        idx_res = orders.index("cust").mutate(one=1)
+        assert isinstance(idx_res, xo.Table)
+        assert idx_res.execute()["one"].unique().tolist() == [1]
+
+
+class TestSemanticIndexOpQueryResult:
+    def test_index_select_and_mutate(self, orders):
+        idx = orders.index("cust")
+        sel = idx.select("fieldValue", "weight")
+        assert isinstance(sel, xo.Table)
+        assert not isinstance(sel, SemanticTable)
+        assert list(sel.columns) == ["fieldValue", "weight"]
+
+        mut = idx.mutate(double_weight=_.weight * 2)
+        assert isinstance(mut, xo.Table)
+        assert not isinstance(mut, SemanticTable)
+        df = mut.execute()
+        assert (df["double_weight"] == df["weight"] * 2).all()
+
+    def test_wrapped_index_select_and_mutate(self, orders):
+        wrapped = orders.index("cust").filter(lambda t: t.fieldValue == "a")
+        sel = wrapped.select(_.fieldValue, w2=_.weight * 2)
+        assert isinstance(sel, xo.Table)
+        assert not isinstance(sel, SemanticTable)
+        assert sel.execute()["w2"].tolist() == [4]
+
+        mut = wrapped.mutate(w2=lambda t: t.weight * 2)
+        assert isinstance(mut, xo.Table)
+        assert not isinstance(mut, SemanticTable)
+        assert mut.execute()["w2"].tolist() == [4]
+
+
+class TestAsTableAndComparePeriods:
+    def test_as_table_from_aggregate_is_query_result(self, orders):
+        tbl_model = orders.group_by("cust").aggregate("revenue").as_table()
+        assert isinstance(tbl_model, SemanticModel)
+        sel = tbl_model.select(_.cust, _.revenue)
+        assert isinstance(sel, xo.Table)
+        assert not isinstance(sel, SemanticTable)
+        assert sel.execute().shape == (2, 2)
+
+        mut = tbl_model.mutate(dbl=_.revenue * 2)
+        assert isinstance(mut, xo.Table)
+        assert not isinstance(mut, SemanticTable)
+        assert sorted(mut.execute()["dbl"].tolist()) == [80, 120]
+
+    def test_as_table_from_filter_is_still_definition(self, orders):
+        filtered_model = orders.filter(lambda t: t.amt > 10).as_table()
+        with pytest.raises(QueryError, match="definition, not a query"):
+            filtered_model.execute()
+        with pytest.raises(NotImplementedError, match="to_ibis"):
+            filtered_model.select("cust")
+
+    def test_compare_periods_is_query_result(self, orders):
+        cp = orders.compare_periods(
+            dimensions=["cust"],
+            measures=["revenue"],
+            current_time_range={"start": "2024-02-01", "end": "2024-02-28"},
+            previous_time_range={"start": "2024-01-01", "end": "2024-01-31"},
+        )
+        sel = cp.select("cust", "revenue_current", "revenue_previous")
+        assert isinstance(sel, xo.Table)
+        assert not isinstance(sel, SemanticTable)
+        df = sel.execute()
+        assert set(df.columns) == {"cust", "revenue_current", "revenue_previous"}
+
+        mut = cp.mutate(one=1)
+        assert isinstance(mut, xo.Table)
+        assert not isinstance(mut, SemanticTable)
+        assert mut.execute()["one"].tolist() == [1, 1]
+
+
+class TestDefinitionSideRefusals:
+    def test_select_refused_on_definitions(self, orders, customers):
+        for expr in (
+            orders,
+            orders.filter(lambda t: t.amt > 5),
+            orders.order_by("cust"),
+            orders.limit(2),
+            orders.join_one(customers, on="cust"),
+            orders.group_by("cust"),
+        ):
+            with pytest.raises(NotImplementedError, match="to_ibis"):
+                expr.select("cust")
+
+    def test_mutate_refused_on_group_by(self, orders):
+        for expr in (
+            orders.group_by("cust"),
+            orders.group_by("cust").order_by("cust"),
+            orders.group_by("cust").limit(2),
+        ):
+            with pytest.raises(QueryError, match="before .aggregate"):
+                expr.mutate(x=lambda t: t.amt * 2)
+
+    def test_execute_refused_on_definitions(self, orders, customers):
+        for expr in (
+            orders,
+            orders.filter(lambda t: t.amt > 5),
+            orders.join_one(customers, on="cust"),
+        ):
+            with pytest.raises(QueryError, match="to_ibis"):
+                expr.execute()
+
+    def test_blocked_ibis_method_error_mentions_to_ibis(self, orders):
+        with pytest.raises(AttributeError, match="to_ibis"):
+            orders.head(2)

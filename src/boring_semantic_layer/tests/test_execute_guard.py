@@ -85,7 +85,7 @@ def test_error_names_the_model_and_its_fields(model):
         model.execute()
     msg = str(exc.value)
     assert "'orders'" in msg
-    assert "to_untagged" in msg
+    assert "to_ibis" in msg
     assert "cust" in msg and "revenue" in msg
 
 
@@ -204,19 +204,25 @@ def test_index_result_operations_execute(model):
 
 
 # ---------------------------------------------------------------------------
-# Post-aggregation mutate is refused with guidance
+# Post-aggregation mutate on wrapped aggregate returns an Ibis table
 # ---------------------------------------------------------------------------
 
 
-def test_mutate_on_wrapped_aggregate_is_refused(model):
+def test_mutate_on_wrapped_aggregate_returns_ibis_table(model):
+    from boring_semantic_layer._xorq import api as xo
+    from boring_semantic_layer.expr import SemanticTable
+
     agg = model.group_by("cust").aggregate("revenue")
     for wrapped in (
         agg.order_by("revenue"),
         agg.filter(lambda t: t.revenue > 5),
         agg.limit(2),
     ):
-        with pytest.raises(QueryError, match="to_untagged"):
-            wrapped.mutate(x=lambda t: t.revenue * 2)
+        res = wrapped.mutate(x=lambda t: t.revenue * 2)
+        assert isinstance(res, xo.Table)
+        assert not isinstance(res, SemanticTable)
+        df = res.execute()
+        assert df["x"].tolist() == (df["revenue"] * 2).tolist()
 
 
 def test_mutate_directly_on_aggregate_stays_on_the_measure_path(model):

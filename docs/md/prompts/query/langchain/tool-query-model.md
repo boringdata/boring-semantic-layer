@@ -89,13 +89,13 @@ model.group_by("category").aggregate("revenue").order_by(ibis.desc("revenue")).l
 **CRITICAL**: `.limit()` in query limits data **before** calculations. Use `limit` parameter for display-only limiting.
 
 ## Window Functions
-Apply `.mutate()` directly on the aggregate (before `.order_by()`/`.limit()` — after those the result is a plain table and `.mutate()` raises); the window carries its own ordering via the keyword form of `.over()`:
+Apply `.mutate()` directly on the aggregate to stay on the semantic measure path; the window carries its own ordering via the keyword form of `.over()`:
 ```python
 model.group_by("week").aggregate("count").mutate(
     rolling_avg=lambda t: t["count"].mean().over(rows=(-9, 0), order_by="week")
 ).order_by("week")
 ```
-On a filtered result, drop to ibis first: `.filter(...).to_untagged().mutate(...)`.
+On a filtered/ordered/limited result, `.mutate(...)` (or `.to_ibis().mutate(...)`) returns a plain `ibis.Table`.
 **More**: `get_documentation(topic="windowing")`
 
 ## Chart

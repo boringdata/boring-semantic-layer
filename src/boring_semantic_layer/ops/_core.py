@@ -331,6 +331,13 @@ def _resolve_expr(expr: Deferred | Callable | Any, scope: ir.Table) -> ir.Value:
     return result
 
 
+def _resolve_select_item(item: Any, tbl: Any) -> Any:
+    """Resolve Deferred or plain-ibis Expr items against ``tbl`` for ``select()``."""
+    if _is_deferred(item) or isinstance(item, ir.Expr):
+        return _resolve_expr(item, tbl)
+    return item
+
+
 def _get_field_dict(root: Any, field_type: str) -> dict:
     method_map = {
         "dimensions": "get_dimensions",
@@ -4824,6 +4831,22 @@ class SemanticIndexOp(Relation):
 
     def pipe(self, func, *args, **kwargs):
         return func(self, *args, **kwargs)
+
+    def to_ibis(self):
+        return _rebind_to_canonical_backend(self.to_untagged())
+
+    def select(self, *args, **kwargs):
+        tbl = self.to_ibis()
+        resolved_args = [_resolve_select_item(arg, tbl) for arg in args]
+        resolved_kwargs = {k: _resolve_select_item(v, tbl) for k, v in kwargs.items()}
+        return tbl.select(*resolved_args, **resolved_kwargs)
+
+    def mutate(self, **post):
+        tbl = self.to_ibis()
+        for name, fn in post.items():
+            resolved = _resolve_expr(fn, tbl)
+            tbl = tbl.mutate(**{name: resolved})
+        return tbl
 
 
 def _find_root_model(node: Any) -> SemanticTableOp | None:
