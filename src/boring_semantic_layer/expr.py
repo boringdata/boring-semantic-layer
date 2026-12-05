@@ -2374,6 +2374,22 @@ class SemanticUnnest(SemanticTable):
             views=existing_views,
         )
 
+    def with_views(self, **views) -> SemanticModel:
+        """Add or update named semantic views on this unnested model."""
+        all_roots = _find_all_root_models(self.source)
+        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
+        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
+        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_views = _get_merged_fields(all_roots, "views") if all_roots else {}
+
+        return SemanticModel(
+            table=self.op().to_untagged(),
+            dimensions=existing_dims,
+            measures=existing_meas,
+            calc_measures=existing_calc,
+            views={**existing_views, **views},
+        )
+
 
 def _store_classified_measure(name, kind, value, base_meas, calc_meas):
     """Store a classified measure, evicting a same-named entry of the other

@@ -198,6 +198,11 @@ def test_view_preserved_on_join():
     joined = m.join_one(carriers, lambda f, c: f.carrier == c.code)
     assert "flights.by_carrier" in joined.views
 
+    # Execute inherited prefixed view on the join
+    inherited_df = joined.view("flights.by_carrier").execute()
+    assert set(inherited_df["flights.carrier"]) == {"AA", "UA", "DL"}
+    assert inherited_df["flights.flight_count"].sum() == 3
+
     joined_with_view = joined.with_views(
         carrier_names={
             "dimensions": ["carriers.full_name"],
@@ -245,6 +250,43 @@ def test_declarative_view_refinement_and_limit_clear(flights_model):
         .execute()
     )
     assert set(df_having["carrier"]) == {"AA", "UA"}
+
+    # Post-agg having chained BEFORE pre-agg filter
+    df_having_then_filter = (
+        bound.limit(None)
+        .having(lambda t: t.flight_count >= 1)
+        .filter(lambda t: t.origin == "JFK")
+        .execute()
+    )
+    assert set(df_having_then_filter["carrier"]) == {"AA", "UA", "DL"}
+    assert df_having_then_filter["flight_count"].sum() == 3
+
+    # refine() with dimensions, measures, add_measures, order_by, and ibis._ Deferred
+    df_refined = (
+        bound.refine(
+            dimensions=["origin"],
+            measures=["flight_count"],
+            add_measures=["total_distance"],
+            order_by=[("origin", "asc")],
+            filters=[ibis._.origin != "ORD"],
+            having=[ibis._.flight_count >= 1],
+            limit=None,
+        )
+        .execute()
+    )
+    assert list(df_refined["origin"]) == ["JFK", "LAX"]
+    assert "total_distance" in df_refined.columns
+
+    # refine() with time_grains
+    time_model = model.with_views(
+        daily=SemanticView(dimensions=["dep_date"], measures=["flight_count"], limit=2)
+    )
+    df_tg = (
+        time_model.view("daily")
+        .refine(time_grains={"dep_date": "TIME_GRAIN_MONTH"}, limit=None)
+        .execute()
+    )
+    assert len(df_tg) == 3
 
     # group_by / aggregate extends
     df_ext = (
@@ -378,6 +420,56 @@ def test_create_view_sql_multidialect_and_quoting(flights_model):
         model.view("carrier_stats"), view_name="v_direct", dialect="spark"
     )
     assert "CREATE VIEW `v_direct`" in direct_sql
+
+    # Backslash escaping in BigQuery, Snowflake, Databricks
+    bs_model = flights_model.with_dimensions(
+        carrier=Dimension(expr=lambda t: t.carrier, description=r"Line1\nLine2's")
+    ).with_views(
+        bs_view=SemanticView(
+            dimensions=["carrier"],
+            measures=["flight_count"],
+            description=r"Path C:\data\flights",
+        )
+    )
+    for d in ("bigquery", "snowflake", "databricks"):
+        ddl_bs = bs_model.to_create_view_sql("bs_view", dialect=d)
+        assert r"C:\\data\\flights" in ddl_bs
+        assert r"Line1\\nLine2''s" in ddl_bs
+
+    # Multi-line column description in SQLite emits '--' on every line
+    ml_model = flights_model.with_dimensions(
+        carrier=Dimension(expr=lambda t: t.carrier, description="Line one\nLine two")
+    ).with_views(
+        ml_view=SemanticView(dimensions=["carrier"], measures=["flight_count"])
+    )
+    sqlite_ml = ml_model.to_create_view_sql("ml_view", dialect="sqlite")
+    assert "-- carrier: Line one\n--   Line two" in sqlite_ml
+
+    # SQLite rejects or_replace=True; invalid qualified names rejected
+    with pytest.raises(ValueError, match="SQLite does not support"):
+        ml_model.to_create_view_sql("ml_view", dialect="sqlite", or_replace=True)
+    for bad_name in ("", ".view", "schema..view", "view."):
+        with pytest.raises(ValueError, match="Invalid view name"):
+            ml_model.to_create_view_sql("ml_view", sql_name=bad_name, dialect="duckdb")
+
+
+def test_unnest_with_views():
+    con = ibis.duckdb.connect(":memory:")
+    tbl = con.create_table(
+        "events",
+        ibis.memtable({"id": [1, 2], "tags": [["a", "b"], ["b"]]}),
+    )
+    m = (
+        to_semantic_table(tbl, name="events")
+        .with_dimensions(tag=lambda t: t.tags)
+        .with_measures(event_count=lambda t: t.count())
+    )
+    u = m.unnest("tags").with_views(
+        by_tag=SemanticView(dimensions=["tag"], measures=["event_count"])
+    )
+    assert "by_tag" in u.views
+    df = u.view("by_tag").execute()
+    assert set(df["tag"]) == {"a", "b"}
 
 
 def test_create_view_sql_executes_in_live_duckdb(flights_model):

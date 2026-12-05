@@ -237,6 +237,47 @@ class SemanticView:
             )
         )
 
+    def _with_prefix(self, prefix: str) -> SemanticView:
+        """Return a copy of this declarative view with field references prefixed."""
+        if self.expr is not None:
+            return self
+        return evolve(
+            self,
+            dimensions=tuple(_prefix_field(d, prefix) for d in self.dimensions),
+            measures=tuple(_prefix_field(m, prefix) for m in self.measures),
+            filters=tuple(_prefix_filter_spec(f, prefix) for f in self.filters),
+            having=tuple(_prefix_filter_spec(h, prefix) for h in self.having),
+            order_by=tuple(_prefix_order_item(o, prefix) for o in self.order_by),
+            time_grains=FrozenDict(
+                {_prefix_field(k, prefix): v for k, v in self.time_grains.items()}
+            ),
+        )
+
+
+def _prefix_field(name: str, prefix: str) -> str:
+    return name if "." in name else f"{prefix}.{name}"
+
+
+def _prefix_filter_spec(spec: Any, prefix: str) -> Any:
+    if isinstance(spec, (FrozenDict, Mapping)):
+        updated = dict(spec)
+        if "conditions" in updated and isinstance(updated["conditions"], (list, tuple)):
+            updated["conditions"] = tuple(
+                _prefix_filter_spec(c, prefix) for c in updated["conditions"]
+            )
+        if "field" in updated and isinstance(updated["field"], str):
+            updated["field"] = _prefix_field(updated["field"], prefix)
+        return FrozenDict(updated)
+    return spec
+
+
+def _prefix_order_item(item: Any, prefix: str) -> Any:
+    if isinstance(item, str):
+        return _prefix_field(item, prefix)
+    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+        return (_prefix_field(item[0], prefix), item[1])
+    return item
+
 
 def _create_view(val: SemanticView | Mapping[str, Any] | Callable) -> SemanticView:
     """Coerce a SemanticView, dict/Mapping, or callable into a SemanticView."""
@@ -615,7 +656,7 @@ class BoundSemanticView:
         """Render a CREATE VIEW DDL statement for this bound view."""
         return render_create_view_sql(
             self,
-            view_name=sql_name or self.name,
+            view_name=self.name if sql_name is None else sql_name,
             dialect=dialect,
             or_replace=or_replace,
         )
@@ -633,13 +674,15 @@ def _quote_ident(ident: str, dialect: str) -> str:
 
 
 def _quote_qualified_name(name: str, dialect: str) -> str:
-    parts = [p for p in name.split(".") if p]
-    if not parts:
+    parts = name.split(".")
+    if not name or any(not p for p in parts):
         raise ValueError(f"Invalid view name: {name!r}")
     return ".".join(_quote_ident(part, dialect) for part in parts)
 
 
-def _escape_sql_str(value: str) -> str:
+def _escape_sql_str(value: str, dialect: str) -> str:
+    if dialect in ("bigquery", "databricks", "spark", "snowflake", "mysql"):
+        return value.replace("\\", "\\\\").replace("'", "''")
     return value.replace("'", "''")
 
 
@@ -707,12 +750,16 @@ def render_create_view_sql(
     if isinstance(target, BoundSemanticView):
         query_expr = target.to_query()
         source = target.source
-        eff_name = view_name or target.name
+        eff_name = target.name if view_name is None else view_name
         eff_desc = description if description is not None else target.description
     else:
         query_expr = target
         source = target
-        eff_name = view_name or getattr(target, "name", None) or "semantic_view"
+        eff_name = (
+            (getattr(target, "name", None) or "semantic_view")
+            if view_name is None
+            else view_name
+        )
         eff_desc = description if description is not None else getattr(target, "description", None)
 
     eff_dialect = _normalize_dialect(dialect, query_expr)
@@ -730,13 +777,15 @@ def render_create_view_sql(
     if eff_dialect in ("duckdb", "postgres"):
         stmts = [f"{create_kw} {qualified_view} AS\n{select_sql};"]
         if eff_desc:
-            stmts.append(f"COMMENT ON VIEW {qualified_view} IS '{_escape_sql_str(eff_desc)}';")
+            stmts.append(
+                f"COMMENT ON VIEW {qualified_view} IS '{_escape_sql_str(eff_desc, eff_dialect)}';"
+            )
         for col in output_columns:
             if col in col_descs:
                 quoted_col = _quote_ident(col, eff_dialect)
                 stmts.append(
                     f"COMMENT ON COLUMN {qualified_view}.{quoted_col} "
-                    f"IS '{_escape_sql_str(col_descs[col])}';"
+                    f"IS '{_escape_sql_str(col_descs[col], eff_dialect)}';"
                 )
         return "\n".join(stmts)
 
@@ -747,12 +796,13 @@ def render_create_view_sql(
             for col in output_columns:
                 qcol = _quote_ident(col, eff_dialect)
                 if col in col_descs:
-                    col_lines.append(f"  {qcol} OPTIONS(description='{_escape_sql_str(col_descs[col])}')")
+                    escaped = _escape_sql_str(col_descs[col], eff_dialect)
+                    col_lines.append(f"  {qcol} OPTIONS(description='{escaped}')")
                 else:
                     col_lines.append(f"  {qcol}")
             parts.append("(\n" + ",\n".join(col_lines) + "\n)")
         if eff_desc:
-            parts.append(f"OPTIONS(description='{_escape_sql_str(eff_desc)}')")
+            parts.append(f"OPTIONS(description='{_escape_sql_str(eff_desc, eff_dialect)}')")
         parts.append(f"AS\n{select_sql};")
         return "\n".join(parts)
 
@@ -763,17 +813,22 @@ def render_create_view_sql(
             for col in output_columns:
                 qcol = _quote_ident(col, eff_dialect)
                 if col in col_descs:
-                    col_lines.append(f"  {qcol} COMMENT '{_escape_sql_str(col_descs[col])}'")
+                    escaped = _escape_sql_str(col_descs[col], eff_dialect)
+                    col_lines.append(f"  {qcol} COMMENT '{escaped}'")
                 else:
                     col_lines.append(f"  {qcol}")
             parts.append("(\n" + ",\n".join(col_lines) + "\n)")
         if eff_desc:
+            escaped_desc = _escape_sql_str(eff_desc, eff_dialect)
             if eff_dialect == "snowflake":
-                parts.append(f"COMMENT = '{_escape_sql_str(eff_desc)}'")
+                parts.append(f"COMMENT = '{escaped_desc}'")
             else:
-                parts.append(f"COMMENT '{_escape_sql_str(eff_desc)}'")
+                parts.append(f"COMMENT '{escaped_desc}'")
         parts.append(f"AS\n{select_sql};")
         return "\n".join(parts)
+
+    if eff_dialect == "sqlite" and or_replace:
+        raise ValueError("SQLite does not support CREATE OR REPLACE VIEW (or_replace=True).")
 
     # sqlite / fallback: header comments
     header: list[str] = []
@@ -782,7 +837,10 @@ def render_create_view_sql(
             header.append(f"-- {line}")
     for col in output_columns:
         if col in col_descs:
-            header.append(f"-- {col}: {col_descs[col]}")
+            lines = col_descs[col].splitlines() or [""]
+            header.append(f"-- {col}: {lines[0]}")
+            for extra_line in lines[1:]:
+                header.append(f"--   {extra_line}")
     ddl = f"{create_kw} {qualified_view} AS\n{select_sql};"
     if header:
         return "\n".join([*header, ddl])

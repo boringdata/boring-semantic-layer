@@ -5406,6 +5406,8 @@ def _merge_fields_with_prefixing(
                     )
                 elif isinstance(field_value, CalcMeasure):
                     field_value = _qualify_calc_measure_for_root(field_value, root)
+                elif hasattr(field_value, "_with_prefix"):
+                    field_value = field_value._with_prefix(root_name)
 
                 merged_fields[prefixed_name] = field_value
             else:
