@@ -94,6 +94,26 @@ def test_unbound_joined_sql_across_dialects(unbound_orders, unbound_customers):
     assert '"customers"' in sql_str
 
 
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres"])
+def test_offline_sql_matches_sql_of_bound_model(unbound_orders, unbound_customers, dialect):
+    con = _make_duckdb_with_orders_and_customers()
+
+    def query(orders, customers):
+        return (
+            orders.join_one(customers, on="cust")
+            .filter(lambda t: t.amt > 5)
+            .group_by("customers.region")
+            .aggregate("orders.revenue")
+            .order_by("customers.region")
+        )
+
+    offline = query(unbound_orders, unbound_customers).sql(dialect=dialect)
+    assert offline == query(unbound_orders, unbound_customers).bind(con).sql(dialect=dialect)
+    assert offline == query(unbound_orders.bind(con), unbound_customers.bind(con)).sql(
+        dialect=dialect
+    )
+
+
 # ---------------------------------------------------------------------------
 # .bind(con) across plain ibis, xorq, joins, _source_join, mappings, tables
 # ---------------------------------------------------------------------------
