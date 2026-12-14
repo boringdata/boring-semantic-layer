@@ -205,20 +205,24 @@ def test_totals_stay_correct_under_join_many(model, airports):
     assert _shares(joined, "flights.share", "flights.carrier") == SUM_SHARE
 
 
-def test_inline_reduction_in_totals_under_join_many_is_refused(model, airports):
-    """A calc measure that builds its own reduction has no fan-out-safe base.
+def test_inline_reduction_in_totals_under_join_many_preaggregates(model, airports):
+    """A calc measure that builds its own reduction pre-aggregates it per source.
 
-    This used to reach the engine as an aggregate with no columns at all and
-    surface as an unrelated arrow error ("Schema and number of arrays
-    unequal"); the message now names the problem and the fix.
+    This used to reach the engine as an aggregate with no columns at all, then
+    was refused. The inline reductions are now lifted into the fan-out-safe
+    pre-aggregation, so they give the same shares as declared measures.
     """
     joined = model.with_measures(
-        pot=lambda t: t.distance.sum() / t.all(t.distance.sum())
+        pot=lambda t: t.distance.sum() / t.all(t.distance.sum()),
+        mean_pot=lambda t: t.distance.mean() / t.all(t.distance.mean()),
     ).join_many(airports, on=lambda left, right: left.origin == right.code)
-    with pytest.raises(ValueError, match="fan-out-safe"):
-        joined.group_by("flights.carrier").aggregate("flights.pot").execute()
+    assert _shares(joined, "flights.pot", "flights.carrier") == SUM_SHARE
+    assert _shares(joined, "flights.mean_pot", "flights.carrier") == MEAN_SHARE
+    # By the other side: west is origin x (10, 30), east is origin y (20, 100).
+    by_region = {"west": 40 / 160, "east": 120 / 160}
+    assert _shares(joined, "flights.pot", "airports.region") == by_region
 
-    # ...and the suggested spelling works.
+    # ...and the declared-measure spelling still works.
     fixed = model.with_measures(share=lambda t: t.total / t.all(t.total)).join_many(
         airports, on=lambda left, right: left.origin == right.code
     )

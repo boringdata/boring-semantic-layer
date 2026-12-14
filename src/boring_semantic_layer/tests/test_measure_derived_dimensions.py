@@ -599,12 +599,14 @@ def test_joined_dot_prefix_calc_mixing_inline_reduction_over_derived_dim_and_mea
         ),
         "stories.story_type",
     )
+    # Same shares as join_one: ask has top flags [1, 0], show [1]. The inline
+    # SUM must stay per group, not a grand total over all comments.
     assert res_many[0]["stories.story_type"] == "ask"
-    assert res_many[0]["top_level_share"] == pytest.approx(1.0)
-    assert res_many[0]["top_level_share_deferred"] == pytest.approx(1.0)
+    assert res_many[0]["top_level_share"] == pytest.approx(0.5)
+    assert res_many[0]["top_level_share_deferred"] == pytest.approx(0.5)
     assert res_many[1]["stories.story_type"] == "show"
-    assert res_many[1]["top_level_share"] == pytest.approx(2.0)
-    assert res_many[1]["top_level_share_deferred"] == pytest.approx(2.0)
+    assert res_many[1]["top_level_share"] == pytest.approx(1.0)
+    assert res_many[1]["top_level_share_deferred"] == pytest.approx(1.0)
 
 
 def test_joined_filtered_with_measures_and_with_dimensions_dot_access():
@@ -813,3 +815,65 @@ def test_joined_as_table_keeps_fan_out_protection():
     filtered = joined.filter(_["l.id"] > 1).as_table()
     assert scalar(filtered.aggregate("b.bsum"), "b.bsum") == [40]
     assert scalar(joined.filter(_["l.id"] > 0).as_table().aggregate("b.bsum"), "b.bsum") == [60]
+
+
+def test_joined_calc_inline_reductions_preaggregate_per_group():
+    # Each story's tags fan its comments out; inline reductions inside a calc
+    # must still aggregate comments at their own grain, per group.
+    stories = to_semantic_table(
+        ibis.memtable({"id": [1, 2, 3], "kind": ["ask", "show", "ask"]}), name="stories"
+    ).with_dimensions(kind=_.kind)
+    comments = (
+        to_semantic_table(
+            ibis.memtable({"sid": [1, 1, 2, 3], "top": [1, 0, 1, 1], "score": [4, 6, 8, 10]}),
+            name="comments",
+        )
+        .with_dimensions(sid=_.sid, is_top=_.top * 1, score=_.score)
+        .with_measures(cnt=_.count(), share=lambda t: t.is_top.sum() / t.cnt)
+    )
+    tags = (
+        to_semantic_table(ibis.memtable({"sid": [1, 1, 1, 2, 3]}), name="tags")
+        .with_dimensions(sid=_.sid)
+        .with_measures(tcnt=_.count())
+    )
+    joined = stories.join_many(comments, lambda s, c: s.id == c.sid).join_many(
+        tags, lambda s, g: s.id == g.sid
+    )
+
+    def by_kind(**calcs):
+        q = joined.with_measures(**calcs).group_by("stories.kind").aggregate(*calcs)
+        return {r["stories.kind"]: r for r in _records(q, "stories.kind")}
+
+    # DuckDB, stories JOIN comments GROUP BY kind:
+    #   SUM(top) / COUNT(*)             -> ask 2/3,  show 1
+    #   SUM(score) / COUNT(*)           -> ask 20/3, show 8
+    #   AVG(score) + COUNT(*)           -> ask 29/3, show 9
+    #   SUM(top) / (SELECT SUM(top))    -> ask 2/3,  show 1/3
+    res = by_kind(
+        share=lambda t: t.comments.is_top.sum() / t.comments.cnt,
+        per=lambda t: t["comments.score"].sum() / t["comments.cnt"],
+        avg_plus=lambda t: t.comments.score.mean() + t.comments.cnt,
+        of_all=lambda t: t.comments.is_top.sum() / t.all(t.comments.is_top.sum()),
+    )
+    assert res["ask"]["share"] == pytest.approx(2 / 3)
+    assert res["show"]["share"] == pytest.approx(1.0)
+    assert res["ask"]["per"] == pytest.approx(20 / 3)
+    assert res["show"]["per"] == pytest.approx(8.0)
+    assert res["ask"]["avg_plus"] == pytest.approx(29 / 3)
+    assert res["show"]["avg_plus"] == pytest.approx(9.0)
+    assert res["ask"]["of_all"] == pytest.approx(2 / 3)
+    assert res["show"]["of_all"] == pytest.approx(1 / 3)
+
+    # A calc declared on the comments model keeps its per-group meaning.
+    leaf = _records(joined.group_by("stories.kind").aggregate("comments.share"), "stories.kind")
+    assert [r["comments.share"] for r in leaf] == pytest.approx([2 / 3, 1.0])
+
+    # Filters still apply before the lifted reduction (score > 5 keeps 6, 8, 10).
+    filtered = _records(
+        joined.with_measures(share=lambda t: t.comments.is_top.sum() / t.comments.cnt)
+        .filter(_.comments.score > 5)
+        .group_by("stories.kind")
+        .aggregate("share"),
+        "stories.kind",
+    )
+    assert [r["share"] for r in filtered] == pytest.approx([0.5, 1.0])
