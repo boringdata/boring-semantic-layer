@@ -66,7 +66,7 @@ from ..measure_scope import (
     MeasureScope,
 )
 from ..nested_access import NestedAccessMarker
-from ._compat import _bind_semantic_op, _rebind_to_backend, _rebind_to_canonical_backend
+from ._compat import _rebind_to_backend, _rebind_to_canonical_backend
 from ._normalize import (
     _JOIN_REMOVED_MESSAGE,
     _allocate_right_collision_names,
@@ -4436,22 +4436,17 @@ class SemanticJoinOp(Relation):
             _rebind_to_backend(right_tbl, canonical),
         )
 
-    def execute(self, *, backend=None, **kwargs):
-        target = _bind_semantic_op(self, backend) if backend is not None else self
-        return _rebind_to_canonical_backend(target.to_untagged()).execute(**kwargs)
+    # A join is a definition, not a query: its op-level sinks take the same
+    # guarded path as ``joined.execute()`` and refuse to return raw rows.
+    # ``to_untagged()`` stays the explicit way to read the joined table.
+    def execute(self, **kwargs):
+        return _expr_module().SemanticTable._from_op(self).execute(**kwargs)
 
-    def compile(self, *, backend=None, **kwargs):
-        target = _bind_semantic_op(self, backend) if backend is not None else self
-        return _rebind_to_canonical_backend(target.to_untagged()).compile(**kwargs)
+    def compile(self, **kwargs):
+        return _expr_module().SemanticTable._from_op(self).compile(**kwargs)
 
-    def sql(self, dialect=None, *, backend=None, **kwargs):
-        from .._xorq import get_ibis_module
-
-        target = _bind_semantic_op(self, backend) if backend is not None else self
-        untagged = _rebind_to_canonical_backend(target.to_untagged())
-        if dialect is not None:
-            kwargs["dialect"] = dialect
-        return get_ibis_module(untagged).to_sql(untagged, **kwargs)
+    def sql(self, **kwargs):
+        return _expr_module().SemanticTable._from_op(self).sql(**kwargs)
 
     def __getitem__(self, key):
         dims_dict = self.get_dimensions()

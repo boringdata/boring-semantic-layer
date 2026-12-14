@@ -114,6 +114,31 @@ def test_bare_join_is_a_definition(model, customers):
         joined.execute()
 
 
+def test_join_op_sinks_refuse_raw_rows_too(con, model, customers):
+    # The op's own sinks used to skip the guard, bound or unbound.
+    unbound = to_semantic_table(
+        ibis.table({"cust": "string", "region": "string"}, name="customers")
+    ).with_dimensions(cust=lambda t: t.cust)
+    sinks = [
+        ("execute", {}),
+        ("execute", {"backend": con}),
+        ("compile", {}),
+        ("compile", {"backend": con}),
+        ("sql", {}),
+        ("sql", {"dialect": "duckdb"}),
+        ("sql", {"dialect": "postgres", "backend": con}),
+    ]
+    for joined in (model.join_one(customers, on="cust"), model.join_one(unbound, on="cust")):
+        for sink, kwargs in sinks:
+            with pytest.raises(QueryError, match="definition, not a query"):
+                getattr(joined.op(), sink)(**kwargs)
+
+    # Raw joined rows stay one explicit call away.
+    rows = model.join_one(customers, on="cust").op().to_untagged().execute()
+    assert len(rows) == 3
+    assert {"cust", "amt", "region"} <= set(rows.columns)
+
+
 def test_group_by_without_aggregate_is_an_incomplete_query(model):
     with pytest.raises(QueryError, match=r"\.aggregate"):
         model.group_by("cust").execute()
