@@ -2693,6 +2693,7 @@ def _find_deferrable_joins(
                     getattr(mod, "Unnest", None),
                     getattr(mod, "Impure", None),
                     getattr(getattr(mod, "udf", None), "ScalarUDF", None),
+                    getattr(mod, "ElementWiseVectorizedUDF", None),
                 )
                 if t
             )
