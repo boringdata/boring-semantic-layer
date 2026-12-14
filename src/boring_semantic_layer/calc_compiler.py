@@ -673,8 +673,11 @@ def _carry_constant_total_col(col_expr):
     Uses ``min()`` (or ``any()`` for booleans, since Postgres lacks
     ``MIN(boolean)``) instead of ``arbitrary()``, which Ibis compiles to
     ``FIRST(...)`` on Postgres where that function does not exist (#281).
-    Raises :class:`TotalsNotAvailableError` for non-orderable,
-    non-boolean types so ``arbitrary()`` / ``ANY_VALUE()`` is never emitted.
+    JSON is carried with ``min()`` too: the value is constant per group, so
+    MIN only has to exist for the type. Raises
+    :class:`TotalsNotAvailableError` for other non-orderable, non-boolean
+    types (arrays, structs, maps) so ``arbitrary()`` / ``ANY_VALUE()`` is
+    never emitted.
     """
     dt = None
     with contextlib.suppress(Exception):
