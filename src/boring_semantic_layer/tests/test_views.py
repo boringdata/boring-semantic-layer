@@ -603,3 +603,17 @@ def test_create_view_sql_sqlite_header_keeps_column_names_in_comment(tmp_path):
     raw = sqlite3.connect(path)
     raw.executescript(ddl)
     assert raw.execute("SELECT count(*) FROM flights").fetchone()[0] == 2
+
+
+def test_semantic_model_positional_signature_unchanged(flights_model):
+    """``views`` is keyword-only and last, so positional calls keep main's meaning."""
+    from boring_semantic_layer import SemanticModel
+    from boring_semantic_layer.ops import SemanticTableOp
+
+    table = flights_model.op().table
+    model = SemanticModel(table, {}, {}, {}, "air", "desc")
+    assert (model.name, model.description, model.views) == ("air", "desc", ())
+
+    op = SemanticTableOp(table, {}, {}, {}, "air", "desc")
+    assert (op.name, op.description) == ("air", "desc")
+    assert SemanticTableOp.__argnames__[-1] == "views"

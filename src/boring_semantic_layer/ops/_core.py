@@ -1052,7 +1052,6 @@ class SemanticTableOp(Relation):
     dimensions: FrozenDict[str, Dimension]
     measures: FrozenDict[str, Measure]
     calc_measures: FrozenDict[str, Any]
-    views: FrozenDict[str, Any] = FrozenDict()
     name: str | None = None
     description: str | None = None
     _source_join: Any = field(
@@ -1062,6 +1061,8 @@ class SemanticTableOp(Relation):
     # output, as_table() over an aggregate) rather than a raw source table.
     # Result models may be sunk to output; definition models may not.
     _materialized_result: bool = False
+    # Last, so the fields before it keep their positions.
+    views: FrozenDict[str, Any] = FrozenDict()
 
     def __init__(
         self,
@@ -1069,11 +1070,12 @@ class SemanticTableOp(Relation):
         dimensions: dict[str, Dimension] | FrozenDict[str, Dimension],
         measures: dict[str, Measure] | FrozenDict[str, Measure],
         calc_measures: dict[str, Any] | FrozenDict[str, Any],
-        views: Mapping[str, Any] | FrozenDict[str, Any] | None = None,
         name: str | None = None,
         description: str | None = None,
         _source_join: Any = None,
         _materialized_result: bool = False,
+        *,
+        views: Mapping[str, Any] | FrozenDict[str, Any] | None = None,
     ) -> None:
         # Accept both regular ibis and xorq tables without conversion
         # This allows using regular ibis by default, xorq only when provided
@@ -1086,11 +1088,11 @@ class SemanticTableOp(Relation):
             calc_measures=FrozenDict(calc_measures)
             if not isinstance(calc_measures, FrozenDict)
             else calc_measures,
-            views=views if isinstance(views, FrozenDict) else FrozenDict(views or {}),
             name=name,
             description=description,
             _source_join=_source_join,
             _materialized_result=_materialized_result,
+            views=views if isinstance(views, FrozenDict) else FrozenDict(views or {}),
         )
 
     def __repr__(self) -> str:

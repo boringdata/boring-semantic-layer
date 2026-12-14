@@ -1113,11 +1113,12 @@ class SemanticModel(SemanticTable):
         dimensions: Mapping[str, Dimension | Callable | dict] | None = None,
         measures: Mapping[str, Measure | Callable] | None = None,
         calc_measures: Mapping[str, Any] | None = None,
-        views: Mapping[str, Any] | None = None,
         name: str | None = None,
         description: str | None = None,
         _source_join: Any | None = None,
         _materialized_result: bool = False,
+        *,
+        views: Mapping[str, Any] | None = None,
     ) -> None:
         # Convert ibis → xorq once at the boundary; internal code paths can
         # then assume xorq-vendored tables when the backend is supported.
