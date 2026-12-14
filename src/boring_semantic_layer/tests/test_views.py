@@ -77,8 +77,8 @@ def unbound_flights_model():
 
 
 @pytest.fixture(params=["xorq", "plain"])
-def flavored_flights_model(request, monkeypatch):
-    """The flights model on xorq-wrapped tables and on plain ibis tables.
+def flavor(request, monkeypatch):
+    """Build the test's models on xorq-wrapped tables, then on plain ibis tables.
 
     "plain" simulates a backend xorq can't wrap; without xorq installed both
     params run on plain ibis.
@@ -90,9 +90,15 @@ def flavored_flights_model(request, monkeypatch):
             raise RuntimeError("simulated backend unsupported by xorq")
 
         monkeypatch.setattr(bsl_xorq, "from_ibis", _unsupported)
+    return request.param
+
+
+@pytest.fixture
+def flavored_flights_model(flavor):
+    """The flights model on xorq-wrapped tables and on plain ibis tables."""
     model = _build_flights_model()
     is_xorq = "xorq" in type(model.op().table).__module__
-    assert is_xorq == (request.param == "xorq" and HAS_XORQ)
+    assert is_xorq == (flavor == "xorq" and HAS_XORQ)
     return model
 
 
@@ -889,7 +895,7 @@ def _label_model(con, name, labels):
 
 
 @pytest.fixture
-def colliding_join():
+def colliding_join(flavor):
     """Rows (id, lhs.label, rhs.label): (1, A, C), (2, B, B), (3, C, A)."""
     con = ibis.duckdb.connect(":memory:")
     lhs = _label_model(con, "lhs", ["A", "B", "C"])
@@ -951,6 +957,26 @@ def test_views_defined_on_a_join_use_prefixed_names(colliding_join):
     expected = [{"rhs.label": "A", "rhs.n": 1}]
     assert model.view("flt").execute().to_dict("records") == expected
     assert model.view("fn").execute().to_dict("records") == expected
+
+
+def test_with_views_on_a_filtered_join_keeps_its_results(colliding_join):
+    """Adding a view to a filtered join leaves every colliding column on its own root."""
+    *_, joined = colliding_join
+    filtered = joined.filter(lambda t: t.id > 0)
+    spec = {"dimensions": ["rhs.label", "lhs.id"], "measures": ["rhs.n"]}
+    with_view = filtered.with_views(v=spec)
+
+    def rows(expr):
+        return expr.execute().sort_values("lhs.id").to_dict("records")
+
+    expected = rows(filtered.query(**spec))
+    assert [row["rhs.label"] for row in expected] == ["C", "B", "A"]
+    assert rows(with_view.query(**spec)) == expected
+    assert rows(with_view.view("v")) == expected
+
+    inherited = [{"rhs.label": "A", "rhs.n": 1}]
+    assert filtered.view("rhs.declarative").execute().to_dict("records") == inherited
+    assert with_view.view("rhs.declarative").execute().to_dict("records") == inherited
 
 
 @pytest.mark.parametrize("dialect", ["sqlite", "postgres", "bigquery"])

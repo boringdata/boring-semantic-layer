@@ -1785,10 +1785,13 @@ class SemanticFilter(SemanticTable):
     def with_views(self, **views) -> SemanticTable:
         """Add or update named views while retaining filter/join lineage."""
         all_roots = _find_all_root_models(self.op().source)
-        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
-        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
-        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
-        existing_views = _get_merged_fields(all_roots, "views") if all_roots else {}
+        # Merge through the filtered join, as get_dimensions() does: without
+        # it a colliding right-side dimension reads the left table's column.
+        src = self.op()
+        existing_dims = _get_merged_fields(all_roots, "dimensions", src) if all_roots else {}
+        existing_meas = _get_merged_fields(all_roots, "measures", src) if all_roots else {}
+        existing_calc = _get_merged_fields(all_roots, "calc_measures", src) if all_roots else {}
+        existing_views = _get_merged_fields(all_roots, "views", src) if all_roots else {}
 
         return _replace_metadata_preserving_filters(
             self.op(),
