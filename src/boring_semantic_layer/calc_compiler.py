@@ -363,10 +363,7 @@ class IbisCalcScope:
                 # If x already references only _totals_virtual_agg_tbl (no
                 # virtual_agg_tbl fields), e.g. nested t.all(t.all(m) + 1),
                 # return x directly so t.all(...) is idempotent.
-                if any(
-                    isinstance(n, Field) and id(n.rel) == id(totals_op)
-                    for n in _walk(op)
-                ):
+                if any(isinstance(n, Field) and id(n.rel) == id(totals_op) for n in _walk(op)):
                     return x
 
                 Reduction = getattr(ibis_ops, "Reduction", None)
@@ -699,8 +696,7 @@ def _carry_constant_total_col(col_expr):
         return col_expr.min()
     except Exception as exc:
         raise TotalsNotAvailableError(
-            f"Cannot carry windowed total across GROUP BY for column "
-            f"{col_expr.get_name()!r}: {exc}"
+            f"Cannot carry windowed total across GROUP BY for column {col_expr.get_name()!r}: {exc}"
         ) from exc
 
 
