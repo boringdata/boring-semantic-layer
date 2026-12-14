@@ -43,6 +43,7 @@ from .calc_analyzer import (
     CalcExprAnalysis,
     _is_empty_window,
     _walk,
+    _walk_children,
     analyze_calc_expr,
     virtual_agg_table,
 )
@@ -130,6 +131,51 @@ def _to_op(x):
     """
     op = getattr(x, "op", None)
     return op() if callable(op) else x
+
+
+def free_totals_prefix(names: Iterable[str]) -> str:
+    """Return a totals-column prefix that none of ``names`` starts with.
+
+    ``TOTALS_PREFIX`` unless a name already starts with it, in which case
+    ``__bsl_totals1__``, ``__bsl_totals2__``, and so on. Letter case is
+    ignored: backends such as DuckDB resolve quoted names regardless of
+    case, so ``__BSL_TOTALS__n`` would clash with ``__bsl_totals__n``.
+    """
+    names = tuple(name.casefold() for name in names)
+    prefix, n = TOTALS_PREFIX, 0
+    while any(name.startswith(prefix) for name in names):
+        n += 1
+        prefix = f"__bsl_totals{n}__"
+    return prefix
+
+
+def _split_base_reductions(op, base_op) -> tuple[list, set]:
+    """Split the reductions of ``op`` over ``base_op`` by nesting.
+
+    Returns ``(outer, nested)``: ``outer`` lists the reductions that sit
+    neither inside a window nor inside another reduction, ``nested``
+    holds every reduction found inside one of those.
+    """
+    Reduction = ibis_ops.Reduction
+    WindowFunction = ibis_ops.WindowFunction
+    outer: list = []
+    nested: set = set()
+    stack = [op]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, (Reduction, WindowFunction)):
+            if isinstance(node, Reduction) and base_op in node.relations:
+                outer.append(node)
+            nested.update(
+                n for c in _walk_children(node) for n in _walk(c) if isinstance(n, Reduction)
+            )
+            continue
+        stack.extend(_walk_children(node))
+    return outer, nested
 
 
 def _drop_totals_columns(tbl, totals_prefix: str = TOTALS_PREFIX):
@@ -263,6 +309,11 @@ class IbisCalcScope:
         Returns ``None`` when *x* contains no measure references, in which
         case the caller falls back to the reduction/windowed handling —
         ``t.all(t.raw_column)`` has no measure formula to re-apply.
+
+        Inline reductions beside the measure references
+        (``t.all(t.x.sum() / t.n)``) are totals too: each is windowed over
+        all rows, the shape ``t.all(t.x.sum())`` takes, so the lift reads
+        it from the totals table instead of the group's own value.
         """
         try:
             op = _to_op(x)
@@ -273,13 +324,23 @@ class IbisCalcScope:
                 for node in _walk(op)
                 if isinstance(node, Field) and id(node.rel) == id(vt_op)
             }
-            if not referenced:
-                return None
-            subs = {Field(vt_op, name): Field(totals_op, name) for name in referenced}
-            return op.replace(subs).to_expr()
         except Exception as exc:
             logger.debug("IbisCalcScope.all() totals rebind swallowed: %s", exc)
             return None
+        if not referenced:
+            return None
+        subs = {Field(vt_op, name): Field(totals_op, name) for name in referenced}
+        outer, nested = _split_base_reductions(op, _to_op(self._base_tbl))
+        if nested & set(outer):
+            # Replacing goes by equality, so the copy inside a window or
+            # another reduction would be rewritten as well.
+            raise TotalsNotAvailableError(
+                "Could not read the inline reductions inside t.all(...) over "
+                "all rows; define them as measures and reference those instead."
+            )
+        for r in outer:
+            subs[r] = r.to_expr().over(ibis_mod.window()).op()
+        return op.replace(subs).to_expr()
 
     def all(self, x: Any):
         """Resolve a measure reference to its totals-table column.
@@ -768,6 +829,7 @@ def attach_calc_totals(
     calc_specs: dict[str, Any],
     classifications: dict[str, CalcExprAnalysis],
     totals_prefix: str = TOTALS_PREFIX,
+    lifted_calc_specs: dict[str, tuple[Any, Any, Any] | None] | None = None,
 ):
     """Compute ``__bsl_totals__<calc_name>`` columns for calc-of-calc-AllOf chains.
 
@@ -820,20 +882,53 @@ def attach_calc_totals(
             continue
         cm = calc_specs[calc_name]
         fn = cm.expr if hasattr(cm, "expr") else cm
-        try:
-            scope = _TotalsResolvingScope(real_agg_tbl, totals_prefix)
-            if hasattr(fn, "_resolver") and hasattr(fn, "resolve"):
-                totals_expr = fn.resolve(scope)
-            elif callable(fn):
-                totals_expr = fn(scope)
-            else:
-                totals_expr = fn
-        except Exception as exc:
-            raise TotalsNotAvailableError(
-                f"Could not evaluate totals for calc measure {calc_name!r}; "
-                "a skipped totals column would silently substitute the "
-                "per-group value for the grand total."
-            ) from exc
+        lifted = (lifted_calc_specs or {}).get(calc_name)
+        if lifted is not None:
+            lifted_expr, lifted_vt, lifted_totals_vt = lifted
+            lifted_op = _to_op(lifted_expr)
+            real_op = _to_op(real_agg_tbl)
+            real_cols = set(getattr(real_agg_tbl, "columns", ()))
+            subs: dict = {}
+            for src_vt in (lifted_vt, lifted_totals_vt):
+                if src_vt is None:
+                    continue
+                src_vt_op = _to_op(src_vt)
+                src_schema = getattr(src_vt_op, "schema", None)
+                if src_schema is not None:
+                    for col_name in src_schema.items():
+                        c = col_name[0]
+                        prefixed = f"{totals_prefix}{c}"
+                        if prefixed in real_cols:
+                            subs[Field(src_vt_op, c)] = Field(real_op, prefixed)
+            totals_op = lifted_op.replace(subs)
+            # Any field not rewritten to a totals column (e.g. a group key)
+            # would bind to the per-group column inside the grand total.
+            missing = sorted(
+                {n.name for n in _walk(totals_op) if isinstance(n, Field) and n.rel != real_op}
+            )
+            if missing:
+                raise TotalsNotAvailableError(
+                    f"Could not evaluate totals for calc measure {calc_name!r}: "
+                    f"no totals column for {missing}; a skipped totals column "
+                    "would silently substitute the per-group value for the "
+                    "grand total."
+                )
+            totals_expr = totals_op.to_expr()
+        else:
+            try:
+                scope = _TotalsResolvingScope(real_agg_tbl, totals_prefix)
+                if hasattr(fn, "_resolver") and hasattr(fn, "resolve"):
+                    totals_expr = fn.resolve(scope)
+                elif callable(fn):
+                    totals_expr = fn(scope)
+                else:
+                    totals_expr = fn
+            except Exception as exc:
+                raise TotalsNotAvailableError(
+                    f"Could not evaluate totals for calc measure {calc_name!r}; "
+                    "a skipped totals column would silently substitute the "
+                    "per-group value for the grand total."
+                ) from exc
         col = f"{totals_prefix}{calc_name}"
         real_agg_tbl = real_agg_tbl.mutate(**{col: totals_expr})
 
@@ -1009,7 +1104,7 @@ def _topological_order(
 
 
 def lift_inline_reductions(
-    expr, virtual_agg_tbl, base_tbl, totals_virtual_agg_tbl=None, group_keys=()
+    expr, virtual_agg_tbl, base_tbl, totals_virtual_agg_tbl=None, group_keys=(), reserved_names=()
 ):
     """Lift inline reductions over the base table out of a calc expression.
 
@@ -1042,6 +1137,13 @@ def lift_inline_reductions(
 
     ``group_keys`` is the set of group-by column names of the enclosing
     aggregation; it gates the non-empty-window rewrite above.
+
+    ``reserved_names`` holds every column name already taken in the
+    enclosing aggregation: measures, calc measures, group keys and names
+    lifted from an earlier calc. Lifted names skip them, so a lifted column
+    never shares a name with another column (which would silently read or
+    overwrite the wrong value). They are compared regardless of letter
+    case, as backends such as DuckDB resolve quoted names.
 
     Returns ``(rewritten_expr, new_vt, new_totals_vt, lifted)`` where
     ``lifted`` maps anonymous names to the original scalar reduction
@@ -1086,12 +1188,16 @@ def lift_inline_reductions(
 
     name_to_reduction: dict[str, Any] = {}
     reduction_to_name: dict[int, str] = {}
+    reserved = frozenset(name.casefold() for name in reserved_names)
     counter = 0
     for r in base_reductions:
         if id(r) in reduction_to_name:
             continue
-        anon = f"__bsl_inline_{type(r).__name__.lower()}_{counter}"
-        counter += 1
+        while True:
+            anon = f"__bsl_inline_{type(r).__name__.lower()}_{counter}"
+            counter += 1
+            if anon not in reserved:
+                break
         name_to_reduction[anon] = r
         reduction_to_name[id(r)] = anon
 
@@ -1209,7 +1315,11 @@ def lift_inline_reductions(
     else:
         intermediate = op
 
-    field_subs = {r: Field(new_vt_op, reduction_to_name[id(r)]) for r in base_reductions}
+    field_subs: dict = {
+        vt_op: new_vt_op,
+        totals_vt_op: new_totals_vt_op,
+        **{r: Field(new_vt_op, reduction_to_name[id(r)]) for r in base_reductions},
+    }
     new_op = intermediate.replace(field_subs)
 
     lifted_aggs = {anon: r.to_expr() for anon, r in name_to_reduction.items()}

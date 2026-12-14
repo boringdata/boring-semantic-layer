@@ -6,13 +6,13 @@ Extracted verbatim from
 
 from __future__ import annotations
 
-from ..calc_compiler import apply_calc_measures
 from ..measure_scope import MeasureScope
 from ._core import (
     SemanticJoinOp,
     SemanticTableOp,
     _augment_dimensions_with_raw_columns,
     _build_aggregation_plan,
+    _compile_aggregation,
     _DeferrableJoin,
     _get_merged_fields,
     _JoinTreeInfo,
@@ -134,32 +134,24 @@ def to_untagged_with_deferred_joins(
         tbl=core_tbl,
     )
 
-    # Execute aggregation on core table
-    if plan.group_by_cols:
-        gb_exprs = []
-        for col in plan.group_by_cols:
-            if col in core_tbl.columns:
-                gb_exprs.append(core_tbl[col])
-            elif col in merged_dimensions:
-                dim_fn = merged_dimensions[col]
-                gb_exprs.append(dim_fn(core_tbl).name(col))
-
-        agg_exprs = {name: fn(core_tbl) for name, fn in plan.agg_specs.items()}
-        result = core_tbl.group_by(gb_exprs).aggregate(**agg_exprs)
-    else:
-        agg_exprs = {name: fn(core_tbl) for name, fn in plan.agg_specs.items()}
-        result = core_tbl.aggregate(**agg_exprs)
-
-    # Handle calculated measures
-    if plan.calc_specs:
-        known = frozenset(merged_base_measures) | frozenset(merged_calc_measures)
-        result = apply_calc_measures(
-            result,
-            core_tbl,
-            dict(plan.calc_specs),
-            known,
-            agg_specs=dict(plan.agg_specs),
-        )
+    # Execute aggregation and calc compilation via _compile_aggregation so
+    # inline reductions, windowed t.all(...) totals, and calc-of-calc chains
+    # behave identically to the non-deferred path (#314).
+    known = (
+        frozenset(merged_base_measures)
+        | frozenset(merged_calc_measures)
+        | frozenset(plan.agg_specs)
+        | frozenset(plan.calc_specs)
+    )
+    result = _compile_aggregation(
+        core_tbl,
+        list(plan.group_by_cols),
+        dict(plan.agg_specs),
+        dict(plan.calc_specs),
+        known_measures=known,
+        requested_measures=None,
+        is_post_agg=False,
+    )
 
     # --- 3. LEFT JOIN deferred dimension tables ---
     for d in deferrable:
@@ -169,47 +161,20 @@ def to_untagged_with_deferred_joins(
         # (avoids mismatch from independently sorting left/right keys)
         join_preds = d.on_predicate(result, dim_tbl)
 
-        # Compute deferred dimension columns on the dimension table.
-        # For direct columns (e.g., cc_name) this is a no-op rename.
-        # For derived expressions (e.g., cc_name.upper()) this materializes
-        # the computed column so it's available after the join.
-        dim_cols_to_add = []
+        # _find_deferrable_joins defers only dimensions computed from one
+        # row of the dimension table. Each is selected from the LEFT JOIN,
+        # which rebinds its columns to the joined rows, so it is computed
+        # after the join: an unmatched key reads NULL inputs, as in the
+        # joined rows (``label.fill_null("unknown")`` gives "unknown").
         right_dims = d.table_op.get_dimensions()
-        for dim_name in d.deferred_dims:
-            short = dim_name.split(".", 1)[1] if "." in dim_name else dim_name
-            if short in right_dims:
-                dim_fn = right_dims[short]
-                if callable(dim_fn):
-                    try:
-                        expr = dim_fn(dim_tbl)
-                    except Exception:
-                        # Derived dims may reference other derived dims;
-                        # materialize dependencies first. Failures beyond
-                        # that raise — silently dropping the requested
-                        # dimension returned unlabeled rows at a hidden
-                        # grain.
-                        dim_tbl = _mutate_dimensions_with_dependencies(dim_tbl, [short], right_dims)
-                        dim_cols_to_add.append((dim_name, short))
-                        continue
-                    col_name = expr.get_name()
-                    if col_name in dim_tbl.columns:
-                        # Direct column — use as-is
-                        dim_cols_to_add.append((dim_name, col_name))
-                    else:
-                        # Derived expression — mutate onto dim table
-                        # Use a temp name to avoid collisions
-                        temp_name = f"__deferred_{short}"
-                        dim_tbl = dim_tbl.mutate(**{temp_name: expr})
-                        dim_cols_to_add.append((dim_name, temp_name))
+        dim_exprs = [
+            right_dims[dim_name.split(".", 1)[1]](dim_tbl).name(dim_name)
+            for dim_name in d.deferred_dims
+        ]
 
-        if dim_cols_to_add:
-            # Perform the LEFT JOIN
+        if dim_exprs:
             joined = result.left_join(dim_tbl, join_preds)
-            # Select: all from result + deferred dim columns renamed to prefixed names
-            select_exprs = [result]
-            for prefixed_name, raw_col in dim_cols_to_add:
-                select_exprs.append(dim_tbl[raw_col].name(prefixed_name))
-            result = joined.select(select_exprs)
+            result = joined.select([result, *dim_exprs])
 
     # --- 4. Select only originally requested columns ---
     original_cols = list(op.keys) + list(op.aggs.keys())
