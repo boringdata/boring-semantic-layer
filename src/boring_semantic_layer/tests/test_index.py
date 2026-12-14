@@ -318,6 +318,65 @@ class TestIndexOnJoin:
             string = joined.index("a.cat", by=by).execute()
             assert dict(zip(string["fieldValue"], string["weight"], strict=True)) == expected, by
 
+    @pytest.mark.parametrize(
+        "shape", ["a_join_b", "b_join_a", "a_join_b_join_c", "wrapped_a_join_b"]
+    )
+    def test_index_joined_conditional_weight_reads_its_own_root(self, con, shape):
+        """Predicates nested in a joined weight measure read its own root's columns."""
+        a_df = pd.DataFrame(
+            {"id": [1, 2, 3], "cost": [1, 2, 3], "n": [5, 7, 9], "cat": ["x", "y", "x"]}
+        )
+        b_df = pd.DataFrame({"id": [1, 2, 3], "cost": [100, 200, 30]})
+        c_df = pd.DataFrame({"id": [1, 2, 3], "cost": [1000, 2000, 3000]})
+        a = to_semantic_table(
+            con.create_table("idx_cond_a", a_df, overwrite=True), name="a"
+        ).with_dimensions(n=lambda t: t.n, cat=lambda t: t.cat)
+        b = to_semantic_table(con.create_table("idx_cond_b", b_df, overwrite=True), name="b")
+        c = to_semantic_table(con.create_table("idx_cond_c", c_df, overwrite=True), name="c")
+        _ = get_ibis_module(b.to_untagged())._
+        b = b.with_measures(
+            high=lambda t: t.count(where=lambda row: row.cost > 50),
+            high_cost=lambda t: t.cost.sum(where=_.cost > 50),
+            high_deferred=_.count(where=_.cost > 50),
+        )
+        c = c.with_measures(
+            total=lambda t: t.cost.sum(),
+            total_deferred=_.cost.sum(),
+            high=lambda t: t.count(where=lambda row: row.cost > 1500),
+        )
+        on = lambda l, r: l.id == r.id  # noqa: E731
+        joined = {
+            "a_join_b": lambda: a.join_one(b, on=on),
+            "b_join_a": lambda: b.join_one(a, on=on),
+            "a_join_b_join_c": lambda: a.join_one(b, on=on).join_one(c, on=on),
+            "wrapped_a_join_b": lambda: a.join_one(b, on=on).with_dimensions(big=lambda t: t.n > 5),
+        }[shape]()
+
+        # Expected weights computed independently in pandas, per root's own cost.
+        rows = a_df.merge(b_df, on="id", suffixes=("", "_b")).merge(
+            c_df.rename(columns={"cost": "cost_c"}), on="id"
+        )
+        b_high = rows[rows["cost_b"] > 50]
+        c_high = rows[rows["cost_c"] > 1500]
+        expected = {
+            "b.high": b_high.groupby("cat").size(),
+            "b.high_cost": b_high.groupby("cat")["cost_b"].sum(),
+            "b.high_deferred": b_high.groupby("cat").size(),
+        }
+        if shape == "a_join_b_join_c":
+            expected |= {
+                "c.total": rows.groupby("cat")["cost_c"].sum(),
+                "c.total_deferred": rows.groupby("cat")["cost_c"].sum(),
+                "c.high": c_high.groupby("cat").size(),
+            }
+
+        for by, per_cat in expected.items():
+            numeric = joined.index("a.n", by=by).execute()
+            assert numeric["weight"].tolist() == [per_cat.sum()], by
+            string = joined.index("a.cat", by=by).execute()
+            weights = dict(zip(string["fieldValue"], string["weight"], strict=True))
+            assert weights == per_cat.to_dict(), by
+
     def test_index_join_with_order_and_limit(self, flights_semantic, airports_semantic):
         """Test index on join with order_by and limit."""
         joined = flights_semantic.join_one(airports_semantic, lambda f, a: f.origin == a.code)
