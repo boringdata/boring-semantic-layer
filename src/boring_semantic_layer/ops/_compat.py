@@ -361,9 +361,10 @@ def _bind_table_expr(table, target, _seen: _Seen | None = None):
     """Rebind UnboundTable and DatabaseTable nodes in *table* to *target*.
 
     *target* may be a backend with ``.table()``, a ``Mapping[str, Table]``,
-    or a single ``Table`` (when *table* references at most one distinct table
-    name). ``InMemoryTable`` / ``MemTable`` nodes are left untouched, and a
-    ``con.sql(...)`` result raises unless *target* is its own connection.
+    or a single ``Table`` (when *table* references at most one distinct table,
+    counting catalog and database). ``InMemoryTable`` / ``MemTable`` nodes are
+    left untouched, and a ``con.sql(...)`` result raises unless *target* is
+    its own connection.
     """
     seen = _seen if _seen is not None else {}
     leaf_types = _leaf_table_op_types()
