@@ -382,6 +382,27 @@ def test_joined_derived_dim_reads_raw_column_before_same_named_dimension():
         ]
 
 
+def test_joined_wrapper_measure_named_like_leaf_measure_keeps_its_own_expression():
+    sales = to_semantic_table(
+        ibis.memtable({"id": [1, 2, 1], "amount": [15, 40, 5]}), name="sales"
+    ).with_measures(total=lambda t: t.amount.sum())
+    categories = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "label": ["A", "B"]}), name="categories"
+    ).with_dimensions(label=lambda t: t.label)
+    for join in ("join_one", "join_many"):
+        joined = getattr(sales, join)(categories, on="id").with_measures(
+            total=lambda t: t["sales.amount"].max()
+        )
+        res = _records(
+            joined.group_by("categories.label").aggregate("total", "sales.total"),
+            "categories.label",
+        )
+        assert res == [
+            {"categories.label": "A", "total": 15, "sales.total": 20},
+            {"categories.label": "B", "total": 40, "sales.total": 40},
+        ]
+
+
 def test_joined_measure_cannot_silently_read_foreign_raw_column():
     sales = to_semantic_table(
         ibis.memtable({"id": [1, 2], "amount": [15, 40]}), name="sales"

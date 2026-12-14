@@ -683,7 +683,10 @@ def _preaggregate_sources(
             source_measure = (
                 table_measures.get(short)
                 if "." in mname
-                else (table_measures.get(mname) or merged_base_measures.get(mname))
+                # A measure declared on the join under this exact name wins
+                # over a leaf measure it shadows; a bare short name falls
+                # back to the leaf.
+                else (merged_base_measures.get(mname) or table_measures.get(mname))
             )
             if isinstance(source_measure, Measure):
                 scoped_source_measure = _wrap_for_leaf(source_measure)
