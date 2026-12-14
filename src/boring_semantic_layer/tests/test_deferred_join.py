@@ -10,6 +10,12 @@ import pandas as pd
 import pytest
 
 from boring_semantic_layer import Dimension, to_semantic_table
+from boring_semantic_layer._xorq import ibis as xibis
+
+
+@xibis.udf.scalar.builtin(name="random")
+def _builtin_random() -> float:
+    """DuckDB's ``random()`` as a scalar UDF, whose volatility ibis cannot see."""
 
 
 @pytest.fixture(scope="module")
@@ -829,6 +835,51 @@ class TestDeferralFallsBackWhenUnsound:
         assert df[left_key].tolist() == [1, 2, 3, 4]
         assert df[right_key].tolist() == pytest.approx(expected, nan_ok=True)
         assert df["u.n"].tolist() == [2, 1, 1, 1]
+
+    @staticmethod
+    def join_with_dimension(tables, **dimensions):
+        facts, dims = tables
+        u = (
+            to_semantic_table(facts, name="u")
+            .with_dimensions(k=lambda t: t.k)
+            .with_measures(n=lambda t: t.count())
+        )
+        v = to_semantic_table(dims, name="v").with_dimensions(
+            id=Dimension(expr=lambda t: t.id, is_entity=True), **dimensions
+        )
+        return u.join_one(v, on=lambda u, v: u.k == v.id)
+
+    def test_unnest_dimension_is_not_deferred(self, con, tables, deferred_calls):
+        """``unnest()`` adds rows: computed after aggregating, it splits the groups' counts."""
+        model = self.join_with_dimension(
+            tables, tag=lambda t: xibis.array([t.label, t.raw]).unnest()
+        )
+        df = model.group_by("u.k", "v.tag").aggregate("u.n").execute()
+        assert not deferred_calls
+        facts, dims = tables
+        expected = con.raw_sql(
+            f"SELECT k, tag, count(*) FROM (SELECT k, unnest([label, raw]) AS tag "
+            f"FROM {facts.get_name()} LEFT JOIN {dims.get_name()} ON k = id) "
+            "GROUP BY 1, 2 ORDER BY 1, 2 NULLS LAST"
+        ).fetchall()
+        rows = df.sort_values(["u.k", "v.tag"], na_position="last").itertuples(index=False)
+        assert [(k, None if pd.isna(tag) else tag, n) for k, tag, n in rows] == expected
+
+    @pytest.mark.parametrize(
+        "volatile",
+        [
+            lambda t: xibis.random() + t.id.fill_null(0),
+            lambda t: _builtin_random() + t.id.fill_null(0),
+        ],
+        ids=["random", "scalar-udf"],
+    )
+    def test_volatile_dimension_is_not_deferred(self, tables, deferred_calls, volatile):
+        """A volatile value differs per row; computed once per key, it merges groups."""
+        model = self.join_with_dimension(tables, r=volatile)
+        df = model.group_by("u.k", "v.r").aggregate("u.n").execute()
+        assert not deferred_calls
+        # Each of the 5 fact rows draws its own value: 5 groups of one row.
+        assert df["u.n"].tolist() == [1, 1, 1, 1, 1]
 
     @pytest.mark.parametrize("name", ["k", "K"], ids=["same-case", "other-case"])
     @pytest.mark.parametrize(

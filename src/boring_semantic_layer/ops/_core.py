@@ -2683,8 +2683,25 @@ def _find_deferrable_joins(
             analytic_types = tuple(
                 t for t in (ibis_ops.Analytic, getattr(xorq_ops, "Analytic", None)) if t
             )
+            # ``unnest()`` adds rows, and a volatile value (``ibis.random()``,
+            # or a scalar UDF, whose volatility ibis cannot know) differs per
+            # row: computed once per aggregated key, either changes the groups.
+            not_row_wise_types = tuple(
+                t
+                for mod in (ibis_ops, xorq_ops)
+                for t in (
+                    getattr(mod, "Unnest", None),
+                    getattr(mod, "Impure", None),
+                    getattr(getattr(mod, "udf", None), "ScalarUDF", None),
+                )
+                if t
+            )
             for node in _walk_calc_expr(_to_op(dim(tbl))):
-                if _is_reduction(node) or _is_window(node) or isinstance(node, analytic_types):
+                if (
+                    _is_reduction(node)
+                    or _is_window(node)
+                    or isinstance(node, analytic_types + not_row_wise_types)
+                ):
                     return False
                 # The walk skips relations, so check each one a node reads.
                 if any(
