@@ -1,0 +1,280 @@
+"""Which rows a measure aggregates on a joined model (#315).
+
+Every expected value is also computed by hand-written SQL on DuckDB, over the
+same rows, by the ``sql`` fixture.
+"""
+
+import duckdb
+import ibis
+import pandas as pd
+import pytest
+from ibis import _
+
+from boring_semantic_layer.api import to_semantic_table
+
+# a JOIN b USING (id) has three rows: (1, x, 10), (1, x, 10), (2, y, 20).
+A = pd.DataFrame({"id": [1, 1, 2], "score": [5, 6, 7], "g": ["x", "x", "y"]})
+B = pd.DataFrame({"id": [1, 2], "score": [10.0, 20.0]})
+C = pd.DataFrame({"id": [1, 1, 1, 2], "z": [1, 2, 3, 4]})
+
+
+@pytest.fixture(scope="module")
+def sql():
+    con = duckdb.connect()
+    for name, df in {"a": A, "b": B, "c": C}.items():
+        con.register(name, df)
+
+    def run(query):
+        rows = con.execute(query).fetchall()
+        return rows[0][0] if len(rows) == 1 and len(rows[0]) == 1 else dict(rows)
+
+    yield run
+    con.close()
+
+
+def _a(columns=("id", "score", "g")):
+    return (
+        to_semantic_table(ibis.memtable(A[list(columns)]), name="a")
+        .with_dimensions(**{c: _[c] for c in columns})
+        .with_measures(ac=_.count())
+    )
+
+
+def _b():
+    return (
+        to_semantic_table(ibis.memtable(B), name="b")
+        .with_dimensions(score=_.score, tw=_.score * 2)
+        .with_measures(braw=_.score.sum(), bsum=_.tw.sum(), bc=_.count())
+    )
+
+
+def _joined(join="join_one", left=None):
+    return getattr(_a() if left is None else left, join)(_b(), on="id")
+
+
+def _value(expr, name):
+    return expr.execute()[name].tolist()
+
+
+def _by_g(expr, name):
+    rows = expr.execute()
+    return dict(zip(rows["a.g"], rows[name], strict=True))
+
+
+# SUM(b.score) over b's rows that join a: each b row counts once.
+_B_SUM = "SELECT SUM(score) FROM b WHERE id IN (SELECT id FROM a)"
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("name", ["b.braw", "a.ac", "w"])
+def test_wrapper_measure_reading_one_model_aggregates_its_rows(sql, join, name):
+    model = _joined(join).with_measures(**{name: lambda t: t["b.score"].sum() * 2})
+    # Over the joined rows it would be 2 * 40 = 80.
+    assert sql(f"SELECT 2 * ({_B_SUM})") == 60
+    assert _value(model.aggregate(name), name) == [60]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("name", ["b.braw", "w"])
+def test_serialized_wrapper_measure_keeps_its_owner(sql, join, name):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    model = _joined(join).with_measures(**{name: lambda t: t["b.score"].sum() * 2})
+    restored = from_tagged(to_tagged(model))
+    assert sql(f"SELECT 2 * ({_B_SUM})") == 60
+    assert _value(restored.aggregate(name), name) == [60]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_inline_alias_named_like_a_stored_measure_keeps_the_calc_on_the_stored_one(sql, join):
+    model = _joined(join).with_measures(v=lambda t: t["b.braw"] + 1)
+    row = model.aggregate("v", **{"b.braw": lambda t: t.count()}).execute()
+    # v reads the stored b.braw; the inline b.braw only names a joined-row count.
+    assert sql(f"SELECT ({_B_SUM}) + 1") == 31
+    assert sql("SELECT COUNT(*) FROM a JOIN b USING (id)") == 3
+    assert row.to_dict("records") == [{"v": 31, "b.braw": 3}]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("siblings", [(), ("b.bc",)], ids=["alone", "with_sibling"])
+def test_chained_wrapper_measures_keep_the_inner_owner(sql, join, siblings):
+    model = (
+        _joined(join)
+        .with_measures(w=lambda t: t["b.score"].sum())
+        .with_measures(v=lambda t: t.w + 1)
+    )
+    assert sql(f"SELECT ({_B_SUM}) + 1") == 31
+    assert _value(model.aggregate("v", *siblings), "v") == [31]
+
+
+@pytest.mark.parametrize("siblings", [(), ("b.bc",)], ids=["alone", "with_sibling"])
+def test_model_column_named_like_a_qualified_field_does_not_shadow_the_model(sql, siblings):
+    # The left table has a raw column literally named "b.score".
+    left = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 2], "b.score": [99, 0], "score": [1, 2]}), name="l"
+        )
+        .with_dimensions(id=_.id)
+        .with_measures(cnt=_.count())
+    )
+    joined = left.join_one(_b(), on="id")
+    assert sql("SELECT SUM(b.score) FROM b JOIN (VALUES (1), (2)) l(id) USING (id)") == 30
+    query = joined.aggregate(*siblings, total=lambda t: t.b.score.sum())
+    assert _value(query, "total") == [30]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_ordered_limited_rows_keep_their_order(sql, join):
+    joined = _joined(join)
+    query = "SELECT MAX(id) FROM (SELECT a.id FROM a JOIN b USING (id) ORDER BY a.id {} LIMIT 1)"
+    assert sql(query.format("DESC")) == 2
+    assert sql(query.format("ASC")) == 1
+    for key, expected in ((_.id.desc(), 2), (_.id.asc(), 1)):
+        top = joined.order_by(key).as_table().limit(1).as_table()
+        assert _value(top.aggregate(mx=lambda t: t.id.max()), "mx") == [expected]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_filter_after_order_by_before_as_table_keeps_measure_owner(sql, join):
+    flat = _joined(join).order_by("id").filter(_["a.id"] > 0).as_table()
+    assert sql("SELECT SUM(score) FROM b WHERE id IN (SELECT id FROM a WHERE id > 0)") == 30
+    assert _value(flat.aggregate("b.braw"), "b.braw") == [30]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_filter_after_limit_before_as_table_refuses_join_measures(join):
+    flat = _joined(join).limit(3).filter(_["a.id"] > 0).as_table()
+    with pytest.raises(ValueError, match="limit"):
+        flat.aggregate("b.braw").execute()
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_explicit_expressions_on_a_flattened_join_aggregate_the_joined_rows(sql, join):
+    # An expression written in the query, or declared on a relation that
+    # no longer knows its models, aggregates the rows it is given.
+    assert sql("SELECT SUM(b.score) FROM a JOIN b USING (id)") == 40
+    flat = _joined(join).as_table()
+    assert _value(flat.aggregate(total=lambda t: t["b.score"].sum()), "total") == [40]
+    limited = _joined(join, left=_a(("id", "g"))).limit(3).as_table()
+    declared = limited.with_measures(w=lambda t: t.score.sum())
+    assert _value(declared.aggregate("w"), "w") == [40]
+
+
+# Per a.g, over b's rows that join the group (each b row once), and over
+# the joined rows for t.count().
+_B_ROWS = "SELECT DISTINCT a.g, b.id, b.score FROM a JOIN b USING (id)"
+_GROUP_CALCS = {
+    "distinct": (
+        lambda t: t["b.score"].nunique() + t["b.bc"],
+        f"SELECT g, COUNT(DISTINCT score) + COUNT(*) FROM ({_B_ROWS}) GROUP BY g",
+        {"x": 2, "y": 2},
+    ),
+    "count": (
+        lambda t: t.count() + t["b.bc"],
+        "SELECT g, COUNT(*) + COUNT(DISTINCT b.id) FROM a JOIN b USING (id) GROUP BY g",
+        {"x": 3, "y": 2},
+    ),
+    "mean": (
+        lambda t: t["b.score"].mean() / t.all(t["b.score"].mean()),
+        f"SELECT g, AVG(score) / (SELECT AVG(score) FROM ({_B_ROWS})) FROM ({_B_ROWS}) GROUP BY g",
+        {"x": 2 / 3, "y": 4 / 3},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_GROUP_CALCS))
+def test_grouped_calc_reads_each_model_at_its_grain(sql, case):
+    calc, query, expected = _GROUP_CALCS[case]
+    assert sql(query) == pytest.approx(expected)
+    model = _joined().with_measures(w=calc).group_by("a.g")
+    assert _by_g(model.aggregate("w"), "w") == pytest.approx(expected)
+
+
+def test_filtered_reduction_over_two_models_refuses_unrelated_fan_out(sql):
+    c = to_semantic_table(ibis.memtable(C), name="c").with_dimensions(z=_.z)
+    joined = _joined().join_many(c, on="id")
+    # c repeats every a-b row three times for x: over the joined rows,
+    # SUM(b.score) WHERE a.score > 5 is 30 instead of 10.
+    assert sql("SELECT SUM(b.score) FROM a JOIN b USING (id) WHERE a.score > 5") == 30
+    query = joined.with_measures(w=lambda t: t.b.score.sum(where=t.a.score > 5) + t.a.ac)
+    with pytest.raises(ValueError, match="fan"):
+        query.group_by("a.g").aggregate("w").execute()
+
+
+def _fees():
+    region = pd.DataFrame({"id": [1, 2], "region": ["x", "y"], "fee": [77, 88]})
+    fee = pd.DataFrame({"id": [1, 2], "fee": [10, 20]})
+    left = to_semantic_table(ibis.memtable(region), name="c").with_dimensions(
+        region=lambda t: t.region
+    )
+    right = to_semantic_table(ibis.memtable(fee), name="d").with_measures(
+        fee_total=lambda t: t.fee.sum()
+    )
+    return left.join_one(right, on=lambda l, r: l.id == r.id), region, fee
+
+
+@pytest.mark.parametrize("name", ["fee_total", "d.fee_total"])
+def test_right_measure_by_bare_name_reads_its_own_column(name):
+    joined, region, fee = _fees()
+    con = duckdb.connect()
+    con.register("c", region)
+    con.register("d", fee)
+    expected = dict(
+        con.execute("SELECT region, SUM(d.fee) FROM c JOIN d USING (id) GROUP BY region").fetchall()
+    )
+    assert expected == {"x": 10, "y": 20}
+    rows = joined.group_by("c.region").aggregate(name).execute()
+    assert dict(zip(rows["c.region"], rows[name], strict=True)) == expected
+
+
+def _facts():
+    facts = pd.DataFrame({"k": [1, 1, 2], "x": [10, 20, 70]})
+    dims = pd.DataFrame({"id": [1, 2], "label": ["a", "b"], "x": [1000, 2000]})
+    u = (
+        to_semantic_table(ibis.memtable(facts), name="u")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count())
+    )
+    v = (
+        to_semantic_table(ibis.memtable(dims), name="v")
+        .with_dimensions(label=lambda t: t.label, vx=lambda t: t.x)
+        .with_measures(vmax=lambda t: t.x.max())
+    )
+    con = duckdb.connect()
+    con.register("facts", facts)
+    con.register("dims", dims)
+    return u.join_one(v, on=lambda a, b: a.k == b.id), con
+
+
+def test_with_dimensions_after_filter_reads_the_right_model():
+    joined, con = _facts()
+    expected = dict(
+        con.execute(
+            "SELECT d.x, COUNT(*) FROM facts f LEFT JOIN dims d ON f.k = d.id "
+            "WHERE f.k > 0 GROUP BY d.x"
+        ).fetchall()
+    )
+    assert expected == {1000: 2, 2000: 1}
+    model = joined.filter(lambda t: t.k > 0).with_dimensions(d=lambda t: t["v.vx"])
+    rows = model.group_by("d").aggregate("u.n").execute()
+    assert dict(zip(rows["d"], rows["u.n"], strict=True)) == expected
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [lambda t: t["v.vx"].max(), lambda t: t["v.vmax"] * 1],
+    ids=["column", "calc"],
+)
+@pytest.mark.parametrize("filtered", [False, True], ids=["joined", "filtered"])
+def test_with_measures_on_a_joined_model_reads_the_right_model(measure, filtered):
+    joined, con = _facts()
+    expected = dict(
+        con.execute(
+            "SELECT f.k, MAX(d.x) FROM facts f LEFT JOIN dims d ON f.k = d.id GROUP BY f.k"
+        ).fetchall()
+    )
+    assert expected == {1: 1000, 2: 2000}
+    model = joined.filter(lambda t: t.k > 0) if filtered else joined
+    rows = model.with_measures(m=measure).group_by("u.k").aggregate("m").execute()
+    assert dict(zip(rows["u.k"], rows["m"], strict=True)) == expected

@@ -128,7 +128,37 @@ def _extract_semantic_table(op, context: BSLSerializationContext) -> dict[str, A
     source_join = getattr(op, "_source_join", None)
     if source_join is not None:
         metadata["source_join"] = extract_op_tree(source_join, context)
+        inherited = _inherited_fields(op, source_join)
+        if inherited:
+            metadata["inherited"] = inherited
     return metadata
+
+
+def _inherited_fields(op, source_join) -> dict[str, list[str]]:
+    """The fields a joined model took unchanged from its join.
+
+    Reconstruction takes them from the rebuilt join, so a measure keeps the
+    model that declared it (and aggregates that model's rows) instead of
+    becoming a copy declared on the joined model.
+    """
+    from ..ops._core import _is_namespace_bound
+
+    join_dims = source_join.get_dimensions()
+    join_measures = source_join.get_measures()
+    join_calcs = source_join.get_calculated_measures()
+    inherited = {
+        # Merging re-creates a joined model's dimensions in its own namespace.
+        "dimensions": [
+            name
+            for name, dim in op.get_dimensions().items()
+            if name in join_dims and _is_namespace_bound(dim)
+        ],
+        "measures": [name for name, m in op.get_measures().items() if join_measures.get(name) is m],
+        "calc_measures": [
+            name for name, c in op.get_calculated_measures().items() if join_calcs.get(name) is c
+        ],
+    }
+    return {kind: names for kind, names in inherited.items() if names}
 
 
 @_register_lazy("SemanticFilterOp")

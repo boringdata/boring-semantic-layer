@@ -283,6 +283,21 @@ class IbisCalcScope:
         eligible = [k for k in self._priority_measures if k in self._known_measures]
         return resolve_suffix(name, eligible)
 
+    @property
+    def known_measures(self) -> frozenset[str]:
+        return self._known_measures
+
+    def measure_column(self, name: str):
+        """The aggregated column of known measure ``name`` (exact name)."""
+        return self._virtual_agg_tbl[name]
+
+    def measure_field(self, name: str, *, priority_only: bool = False):
+        """The aggregated column ``name`` refers to as a measure, or ``None``."""
+        resolved = self._resolve_priority_measure_name(name)
+        if resolved is None and not priority_only:
+            resolved = self._resolve_measure_name(name)
+        return None if resolved is None else self._virtual_agg_tbl[resolved]
+
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)

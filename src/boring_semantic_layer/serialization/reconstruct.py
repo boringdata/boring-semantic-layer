@@ -190,6 +190,17 @@ def _reconstruct_semantic_table(
     if source_join_meta:
         join_model = reconstruct_bsl_operation(source_join_meta, xorq_expr, context)
         join_op = join_model.op() if hasattr(join_model, "op") else join_model
+        # Fields taken unchanged from the join come from the rebuilt join,
+        # so each measure stays the one its model declared.
+        inherited = context.parse_field(metadata, "inherited")
+        for kind, fields, from_join in (
+            ("dimensions", dimensions, join_op.get_dimensions()),
+            ("measures", measures, join_op.get_measures()),
+            ("calc_measures", calc_measures, join_op.get_calculated_measures()),
+        ):
+            for name in inherited.get(kind, ()):
+                if name in from_join:
+                    fields[name] = from_join[name]
         return bsl_expr.SemanticModel(
             table=join_op.to_untagged(),
             dimensions=dimensions,
@@ -443,11 +454,17 @@ def _validate_join_leaf(model, metadata, side: str) -> None:
         tbl = op.table.to_expr() if hasattr(op.table, "to_expr") else op.table
     except Exception:
         return
+    from ..ops._namespace import LeafScope
+
     name = metadata.get("name") or side
-    for kind, fields in (("dimension", op.get_dimensions()), ("measure", op.get_measures())):
+    dims = op.get_dimensions()
+    # Each field reads the model's own namespace: its columns, then its
+    # dimensions (``bsum = t.tw.sum()`` over a dimension ``tw``).
+    scope = LeafScope(tbl, {c: c for c in tbl.columns}, dims, name)
+    for kind, fields in (("dimension", dims), ("measure", op.get_measures())):
         for fname, fn in fields.items():
             try:
-                fn(tbl)
+                scope.dimension(fname) if kind == "dimension" else fn(scope)
             except (AttributeError, KeyError) as exc:
                 raise ValueError(
                     f"Round-trip could not recover the {side} join table "

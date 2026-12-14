@@ -1,9 +1,8 @@
 """Compile strategy: fan-out-safe source-grain pre-aggregation.
 
-Extracted verbatim from ``SemanticAggregateOp._to_untagged_with_preagg``
-and its dimension-bridge helpers; ``op`` is the aggregate op being
-compiled. Decomposing the pipeline body along its ``# --- N.`` phase
-markers is the follow-up.
+``op`` is the aggregate op being compiled; its owner plan says which
+model's rows each aggregated column reads. Decomposing the pipeline body
+along its ``# --- N.`` phase markers is the follow-up.
 """
 
 from __future__ import annotations
@@ -11,31 +10,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .._xorq import FrozenDict, null_safe_equal
+from .._xorq import null_safe_equal
 from ..calc_compiler import _to_op, apply_calc_measures
 from ..graph_utils import walk_nodes
-from ..measure_scope import MeasureScope
 from ..nested_access import NestedAccessMarker
 from ._core import (
-    Measure,
     SemanticJoinOp,
-    _AggregationPlan,
     _allocate_local_group_alias,
     _attach_dim_column,
     _augment_dimensions_with_raw_columns,
     _base_rel_key,
-    _build_aggregation_plan,
     _build_join_column_lineage,
     _compile_evaluated_measure_table,
     _compile_exact_measure_table,
     _exact_filter_fields,
     _exact_grain_preagg,
-    _find_all_root_models,
+    _filter_scope,
     _flatten_and_legs,
     _get_field_dict,
     _get_merged_fields,
     _infer_join_wrapper_dimension_owners,
-    _infer_join_wrapper_measure_owner,
     _inline_to_base_op,
     _is_direct_physical_field,
     _join_wrapper_local_dimensions,
@@ -43,9 +37,7 @@ from ._core import (
     _JoinWrapperDimensionResolver,
     _leaf_rel_types,
     _leg_source_tables,
-    _make_agg_callable,
     _mutate_dimensions_with_dependencies,
-    _partition_agg_specs_by_source,
     _reject_unresolvable_group_keys,
     _rename_preagg_grain_to_joined_aliases,
     _resolve_expr,
@@ -111,8 +103,13 @@ def _build_scope(
     join_op,
     join_tree_info,
     filters: list | None,
+    owners,
 ) -> _PreaggScope:
-    """Prologue + phase 1: metadata merge, joined-table build, filter application."""
+    """Prologue + phase 1: metadata merge, joined-table build, filter application.
+
+    ``owners`` are the models the owner plan's reductions aggregate
+    (``None`` for the joined rows).
+    """
     root_names = {
         name
         for name, cardinality in join_tree_info.table_cardinalities.items()
@@ -120,11 +117,8 @@ def _build_scope(
     }
     predicate_sensitive = (
         bool(filters)
-        or any(
-            "." in name and name.split(".", 1)[0] not in root_names
-            for name in (*op.keys, *op.aggs.keys())
-        )
-        or any("." not in name for name in op.aggs)
+        or any("." in name and name.split(".", 1)[0] not in root_names for name in op.keys)
+        or any(owner not in root_names for owner in owners)
     )
     if predicate_sensitive:
         _validate_preaggregation_join_predicates(join_op)
@@ -206,8 +200,6 @@ def _build_scope(
     filters_on_tbl: set[int] = set()
     tbl_filter_exprs: dict[int, Any] = {}
     if tbl is not None and filter_fns:
-        from ..convert import _Resolver
-
         # Bare aliases for prefixed dims: a filter written `t.size`
         # against a join where exactly one table declares `size` must
         # resolve on the joined table too — otherwise the dim bridge is
@@ -228,8 +220,7 @@ def _build_scope(
 
         for i, pred_fn in enumerate(filter_fns):
             try:
-                resolver = _Resolver(tbl, dims_for_tbl)
-                pred_expr = _resolve_expr(pred_fn, resolver)
+                pred_expr = _resolve_expr(pred_fn, _filter_scope(tbl, dims_for_tbl, join_op))
                 filtered = tbl.filter(pred_expr)
             except Exception:
                 continue
@@ -348,74 +339,6 @@ def _split_cross_table_legs(scope: _PreaggScope, raw_tables: dict, filter_owners
     return filter_legs
 
 
-def _build_plan(scope: _PreaggScope):
-    """Phase 2: build the aggregation plan (or its chasm-fallback shape)."""
-    op = scope.op
-    tbl = scope.tbl
-    merged_base_measures = scope.merged_base_measures
-    merged_calc_measures = scope.merged_calc_measures
-    # --- 2. Build aggregation plan ---
-    if tbl is not None:
-        scope = MeasureScope(
-            _tbl=tbl,
-            _known=list(merged_base_measures.keys()) + list(merged_calc_measures.keys()),
-        )
-        plan = _build_aggregation_plan(
-            aggs=op.aggs,
-            keys=op.keys,
-            scope=scope,
-            is_post_agg=False,
-            merged_base_measures=merged_base_measures,
-            merged_calc_measures=merged_calc_measures,
-            tbl=tbl,
-        )
-    else:
-        # Derive plan directly from metadata (chasm fallback)
-        agg_specs = {}
-        for name in op.aggs:
-            if name in merged_base_measures:
-                agg_specs[name] = _make_agg_callable(merged_base_measures[name])
-        plan = _AggregationPlan(
-            agg_specs=FrozenDict(agg_specs),
-            calc_specs=FrozenDict({}),
-            requested_measures=tuple(op.aggs.keys()),
-            group_by_cols=tuple(op.keys),
-        )
-    return plan
-
-
-def _partition_by_source(scope: _PreaggScope, plan) -> dict:
-    """Phase 3: partition agg specs by owning source table."""
-    join_op = scope.join_op
-    join_tree_info = scope.join_tree_info
-    merged_base_measures = scope.merged_base_measures
-    # --- 3. Partition agg_specs by source table ---
-    # Partition by the join's per-table roots, not ``all_roots``. When a
-    # wrapper SemanticTableOp from ``SemanticJoin.with_measures()`` /
-    # ``with_dimensions()`` is in the tree, ``all_roots`` collapses to a
-    # single name=None root, so prefixed aggregates would all fall into the
-    # unprefixed bucket and bypass per-grain pre-aggregation.
-    partition_roots = _find_all_root_models(join_op)
-    partitioned = _partition_agg_specs_by_source(dict(plan.agg_specs), partition_roots)
-    # Measures declared on a joined wrapper have unprefixed result names.
-    # Route field-bearing reductions back to their unique owning leaf so
-    # they do not aggregate the fanned-out join. Relation-only reductions
-    # (notably t.count()) remain explicit joined-row-grain measures.
-    wrapper_specs = partitioned.get(None, {})
-    for measure_name, measure_fn in tuple(wrapper_specs.items()):
-        measure_obj = merged_base_measures.get(measure_name)
-        if not isinstance(measure_obj, Measure):
-            continue
-        owner = _infer_join_wrapper_measure_owner(measure_obj, join_tree_info)
-        if owner is None:
-            continue
-        partitioned.setdefault(owner, {})[measure_name] = measure_fn
-        del wrapper_specs[measure_name]
-    if not wrapper_specs:
-        partitioned.pop(None, None)
-    return partitioned
-
-
 def _preaggregate_sources(
     scope: _PreaggScope,
     plan,
@@ -432,7 +355,6 @@ def _preaggregate_sources(
     join_tree_info = scope.join_tree_info
     filter_fns = scope.filter_fns
     merged_dimensions = scope.merged_dimensions
-    merged_base_measures = scope.merged_base_measures
     group_by_cols = scope.group_by_cols
     join_column_lineage = scope.join_column_lineage
     wrapper_local_dimensions = scope.wrapper_local_dimensions
@@ -619,7 +541,6 @@ def _preaggregate_sources(
                         preds = [raw_tbl[c] == key_bridge[c] for c in shared]
                         raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
 
-        table_measures = _get_field_dict(table_op, "measures")
         table_dims = _get_field_dict(table_op, "dimensions")
         raw_columns = set(raw_tbl.columns)
 
@@ -629,60 +550,55 @@ def _preaggregate_sources(
         _tot_exprs: dict = {}
         _exact_measures_t: dict = {}
         _nested_measures_t: dict = {}
-        for mname, _mfn in measures.items():
-            short = mname.split(".", 1)[1] if "." in mname else mname
-            source_measure = (
-                table_measures.get(short) if "." in mname else merged_base_measures.get(mname)
-            )
-            if isinstance(source_measure, Measure):
-                expr = source_measure(raw_tbl)
-                if isinstance(expr, NestedAccessMarker):
-                    # Nested arrays are a separate aggregation grain, not
-                    # ibis reductions that can be inspected via `.op()`.
-                    # Keep the original source-bound measure for exact
-                    # target-grain compilation after group-key routing.
-                    _nested_measures_t[mname] = source_measure
-                    _tot_exprs[mname] = expr
-                    if expr.operation in {"count", "nunique"}:
-                        _empty_count_measures.add(mname)
-                    continue
-                if _is_count_expr(expr):
-                    _empty_count_measures.add(mname)
-                # Original expression on the filtered raw table: at zero
-                # grain this is fan-out-safe, so it powers t.all(...) totals
+        for mname, source_measure in measures.items():
+            expr = source_measure(raw_tbl)
+            if isinstance(expr, NestedAccessMarker):
+                # Nested arrays are a separate aggregation grain, not
+                # ibis reductions that can be inspected via `.op()`.
+                # Keep the original source-bound measure for exact
+                # target-grain compilation after group-key routing.
+                _nested_measures_t[mname] = source_measure
                 _tot_exprs[mname] = expr
-                # Decompose MEAN into SUM + COUNT for correct re-aggregation
-                if _is_mean_expr(expr):
-                    mean_op = expr.op()
-                    base_col = mean_op.arg.to_expr()
-                    # mean(where=...) must filter both legs, or the
-                    # decomposed mean silently ignores its condition
-                    mean_where = mean_op.where.to_expr() if mean_op.where is not None else None
-                    sum_col = f"_sum__{mname}"
-                    count_col = f"_count__{mname}"
-                    agg_exprs[sum_col] = base_col.sum(where=mean_where)
-                    agg_exprs[count_col] = base_col.count(where=mean_where)
-                    _decomposed_means[mname] = (sum_col, count_col)
-                elif _is_count_distinct_expr(expr):
-                    # COUNT DISTINCT is immune to fan-out — defer past pre-agg
-                    _deferred_count_distincts[mname] = (
-                        table_name,
-                        short,
-                        raw_tbl,
-                        source_measure,
-                        {},
-                    )
+                if expr.operation in {"count", "nunique"}:
+                    _empty_count_measures.add(mname)
+                continue
+            if _is_count_expr(expr):
+                _empty_count_measures.add(mname)
+            # Original expression on the filtered raw table: at zero
+            # grain this is fan-out-safe, so it powers t.all(...) totals
+            _tot_exprs[mname] = expr
+            # Decompose MEAN into SUM + COUNT for correct re-aggregation
+            if _is_mean_expr(expr):
+                mean_op = expr.op()
+                base_col = mean_op.arg.to_expr()
+                # mean(where=...) must filter both legs, or the
+                # decomposed mean silently ignores its condition
+                mean_where = mean_op.where.to_expr() if mean_op.where is not None else None
+                sum_col = f"_sum__{mname}"
+                count_col = f"_count__{mname}"
+                agg_exprs[sum_col] = base_col.sum(where=mean_where)
+                agg_exprs[count_col] = base_col.count(where=mean_where)
+                _decomposed_means[mname] = (sum_col, count_col)
+            elif _is_count_distinct_expr(expr):
+                # COUNT DISTINCT is immune to fan-out — defer past pre-agg
+                _deferred_count_distincts[mname] = (
+                    table_name,
+                    mname,
+                    raw_tbl,
+                    source_measure,
+                    {},
+                )
+            else:
+                reagg = _reagg_op_for_expr(expr)
+                if reagg is None and group_by_cols:
+                    # Non-decomposable (median, stddev, compound
+                    # ratio): computed at the exact target grain
+                    # after the grain decision below
+                    _exact_measures_t[mname] = source_measure
                 else:
-                    reagg = _reagg_op_for_expr(expr)
-                    if reagg is None and group_by_cols:
-                        # Non-decomposable (median, stddev, compound
-                        # ratio): computed at the exact target grain
-                        # after the grain decision below
-                        _exact_measures_t[mname] = source_measure
-                    else:
-                        if reagg is not None:
-                            _reagg_ops[mname] = reagg
-                        agg_exprs[mname] = expr
+                    if reagg is not None:
+                        _reagg_ops[mname] = reagg
+                    agg_exprs[mname] = expr
 
         if _tot_exprs:
             _totals_sources[table_name] = (raw_tbl, _tot_exprs)
@@ -1442,16 +1358,25 @@ def to_untagged_with_preagg(
     join_op: SemanticJoinOp,
     join_tree_info: _JoinTreeInfo,
     filters: list | None = None,
+    owner_plan=None,
 ):
     """Pre-aggregate each source table's measures at its own grain, then join.
 
-    This prevents fan-out inflation when ``join_many`` is used.
+    This prevents fan-out inflation when ``join_many`` is used. Each of the
+    owner plan's reductions aggregates its owner's rows; one with no owner
+    aggregates the joined rows.
     """
-    scope = _build_scope(op, all_roots, join_op, join_tree_info, filters)
+    owners = {reduction.owner for reduction in owner_plan.reductions.values()}
+    scope = _build_scope(op, all_roots, join_op, join_tree_info, filters, owners)
     raw_tables, filter_owners = _resolve_filter_ownership(scope)
     filter_legs = _split_cross_table_legs(scope, raw_tables, filter_owners)
-    plan = _build_plan(scope)
-    partitioned = _partition_by_source(scope, plan)
+    plan = owner_plan.aggregation_plan(owner_plan.on_join)
+    partitioned: dict = {}
+    for column, reduction in owner_plan.reductions.items():
+        spec = (
+            owner_plan.on_join(column) if reduction.owner is None else owner_plan.on_model(column)
+        )
+        partitioned.setdefault(reduction.owner, {})[column] = spec
 
     acc = _preaggregate_sources(scope, plan, partitioned, raw_tables, filter_owners, filter_legs)
 
@@ -1462,11 +1387,11 @@ def to_untagged_with_preagg(
     empty_count_measures = tuple(acc.empty_count_measures)
 
     if not preagg_results and not acc.deferred_count_distincts:
-        return _aggregate_joined_fallback(scope, plan)
+        return owner_plan.finish(_aggregate_joined_fallback(scope, plan))
 
     result = _combine_preaggregates(
         scope, plan, preagg_results, decomposed_means, reagg_ops, empty_count_measures
     )
     result = _attach_deferred_count_distincts(scope, acc, result)
     result = _apply_calc_phase(scope, plan, acc, result)
-    return _project_requested(plan, result)
+    return owner_plan.finish(_project_requested(plan, result))
