@@ -1051,3 +1051,44 @@ def test_create_view_sql_from_unbound_model_runs_in_sqlite(
     assert rows == list(
         zip(expected["carrier"], expected["flight_count"], expected["total_distance"], strict=True)
     )
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [lambda t: t.op(), lambda t: t.filter(lambda x: x.origin == "JFK").op()],
+    ids=["model_op", "filter_op"],
+)
+def test_callable_view_returning_a_definition_op_is_refused(flavored_flights_model, fn):
+    """An op is checked like an expression: no DDL that publishes the raw table."""
+    view = flavored_flights_model.with_views(raw=fn).view("raw")
+    for run in (
+        view.to_create_view_sql,
+        view.execute,
+        view.sql,
+        lambda: view.limit(None).execute(),
+    ):
+        with pytest.raises(QueryError, match="is a definition, not a query"):
+            run()
+
+
+def test_callable_view_returning_an_index_op(flights_model):
+    """``t.index()`` returns an op: wrapped, it executes and takes refinements."""
+    view = flights_model.with_views(idx=lambda t: t.index(["carrier"])).view("idx")
+    df = view.execute()
+    assert dict(zip(df["fieldValue"], df["weight"], strict=True)) == {"AA": 2, "UA": 2, "DL": 1}
+    assert len(view.limit(None).execute()) == 3
+    assert len(view.order_by("weight").limit(1).execute()) == 1
+    assert "CREATE VIEW" in view.to_create_view_sql()
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [lambda t: t.to_untagged(), lambda t: t.op().to_expr(), lambda t: None],
+    ids=["ibis_table", "untagged_op_expr", "none"],
+)
+def test_callable_view_must_return_a_semantic_table(flavored_flights_model, fn):
+    view = flavored_flights_model.with_views(bad=fn).view("bad")
+    match = r"Callable view 'bad' must return a semantic table expression"
+    for run in (view.to_create_view_sql, view.execute, lambda: view.limit(None).execute()):
+        with pytest.raises(QueryError, match=match):
+            run()

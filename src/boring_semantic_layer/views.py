@@ -14,8 +14,15 @@ from .errors import DefinitionError, QueryError
 from .nested_compile import get_ibis_module
 from .ops import (
     SemanticAggregateOp,
+    SemanticFilterOp,
+    SemanticGroupByOp,
+    SemanticIndexOp,
+    SemanticJoinOp,
     SemanticLimitOp,
     SemanticOrderByOp,
+    SemanticProjectOp,
+    SemanticTableOp,
+    SemanticUnnestOp,
     _CallableWrapper,
     _is_deferred,
     _normalize_to_name,
@@ -409,6 +416,40 @@ def _reject_measure_filter(spec: Any, source: Any, query_mod: Any) -> None:
             )
 
 
+_SEMANTIC_OPS = (
+    SemanticTableOp,
+    SemanticJoinOp,
+    SemanticFilterOp,
+    SemanticProjectOp,
+    SemanticGroupByOp,
+    SemanticAggregateOp,
+    SemanticUnnestOp,
+    SemanticOrderByOp,
+    SemanticLimitOp,
+    SemanticIndexOp,
+)
+
+
+def _callable_view_query(name: str, res: Any) -> Any:
+    """Check that callable view ``name`` returned a semantic query.
+
+    A semantic op (``t.index(...)``, ``t.op()``) is wrapped in its
+    expression class. Then the guard ``.execute()`` runs refuses a definition
+    (a model, a filter-only chain): exported as DDL, it would publish the
+    raw table with every undeclared column.
+    """
+    expr_mod = importlib.import_module("boring_semantic_layer.expr")
+    if isinstance(res, _SEMANTIC_OPS):
+        res = expr_mod._wrap_semantic_op(res)
+    if not isinstance(res, expr_mod.SemanticTable):
+        raise QueryError(
+            f"Callable view {name!r} must return a semantic table expression, such "
+            f"as t.group_by(...).aggregate(...), got {type(res).__name__}."
+        )
+    expr_mod._ensure_executable(res)
+    return res
+
+
 def _replay_step(expr: Any, step: Any) -> Any:
     """Re-apply a peeled order_by/limit step to ``expr``."""
     if isinstance(step, SemanticLimitOp):
@@ -627,6 +668,7 @@ class BoundSemanticView:
                 if _is_deferred(fn_view)
                 else fn_view(filtered_source)
             )
+            res = _callable_view_query(self.name, res)
 
             overrides = self._order_by_override is not _UNSET or self._limit_override is not _UNSET
             if not (self._extra_having or overrides):
