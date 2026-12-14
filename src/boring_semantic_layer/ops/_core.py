@@ -4608,17 +4608,21 @@ def _weight_measure_columns(
         return lineage.get(by_measure.split(".", 1)[0], {})
     # An unprefixed measure of a wrapped join (``a.join_one(b).with_measures``)
     # reads that join's flattened columns, which an outer join may rename again.
-    for root in all_roots:
-        source_join = getattr(root, "_source_join", None)
-        if root.name or source_join is None or by_measure not in root.get_measures():
-            continue
-        defined_on = {
-            name: lineage.get(table, {}).get(column)
-            for table, names in _build_join_column_lineage(source_join)[0].items()
-            for column, name in names.items()
-        }
-        if all(defined_on.get(c) for c in root.table.columns):
-            return {c: defined_on[c] for c in root.table.columns}
+    # Unprefixed measures merge last-definition-wins, so map the last owner's.
+    owner = next(
+        (r for r in reversed(all_roots) if not r.name and by_measure in r.get_measures()),
+        None,
+    )
+    source_join = getattr(owner, "_source_join", None)
+    if source_join is None:
+        return {}
+    defined_on = {
+        name: lineage.get(table, {}).get(column)
+        for table, names in _build_join_column_lineage(source_join)[0].items()
+        for column, name in names.items()
+    }
+    if all(defined_on.get(c) for c in owner.table.columns):
+        return {c: defined_on[c] for c in owner.table.columns}
     return {}
 
 

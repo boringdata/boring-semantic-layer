@@ -468,6 +468,35 @@ class TestIndexOnJoin:
             numeric = model.index("a.n", by="both").execute()
             assert numeric["weight"].tolist() == [per_cat.sum()], shape
 
+    def test_index_weighted_by_last_definition_of_duplicate_wrapped_measure(self, con):
+        """Two wrapped joins defining ``both``: the last one wins, as in queries."""
+        a_df = pd.DataFrame({"id": [1, 2], "cost": [1, 2], "cat": ["x", "y"]})
+        b_df = pd.DataFrame({"id": [1, 2], "cost": [100, 200]})
+        c_df = pd.DataFrame({"id": [1, 2], "cost": [1000, 2000]})
+        d_df = pd.DataFrame({"id": [1, 2], "cost": [10000, 20000], "fee": [10, 20]})
+        e_df = pd.DataFrame({"id": [1, 2], "cost": [3, 6]})
+
+        def table(name, df):
+            return to_semantic_table(
+                con.create_table(f"idx_dup_{name}", df, overwrite=True), name=name
+            )
+
+        a = table("a", a_df).with_dimensions(cat=lambda t: t.cat)
+        on = lambda l, r: l.id == r.id  # noqa: E731
+        w = a.join_one(table("b", b_df), on=on).with_measures(
+            both=lambda t: (t.cost + t.cost_right).sum()
+        )
+        v = (
+            table("d", d_df)
+            .join_one(table("e", e_df), on=on)
+            .with_measures(both=lambda t: t.fee.sum())
+        )
+        model = table("c", c_df).join_one(w, on=on).join_one(v, on=on)
+
+        result = model.index("a.cat", by="both").execute()
+        weights = dict(zip(result["fieldValue"], result["weight"], strict=True))
+        assert weights == {"x": 10, "y": 20}
+
     def test_index_join_with_order_and_limit(self, flights_semantic, airports_semantic):
         """Test index on join with order_by and limit."""
         joined = flights_semantic.join_one(airports_semantic, lambda f, a: f.origin == a.code)
