@@ -339,6 +339,21 @@ def test_rebind_drops_only_the_source_connection_default_catalog(tmp_path):
         attached.aggregate("total").execute(backend=target)
 
 
+def test_bind_mapping_refuses_a_key_naming_a_dotted_table_and_a_qualified_one():
+    con = _orders_in_three_schemas(1)
+    con.raw_sql('CREATE TABLE "a.orders" AS SELECT 1::BIGINT AS id, 123::BIGINT AS amt')
+    schema = {"id": "int64", "amt": "int64"}
+    qualified = _total_by_id(ibis.table(schema, name="orders", database="a"), "a")
+    dotted = _total_by_id(ibis.table(schema, name="a.orders"), "b")
+    q = qualified.join_one(dotted, on="id").group_by("a.id").aggregate("a.total", "b.total")
+
+    df = q.execute(backend=con)
+    assert df["a.total"].tolist() + df["b.total"].tolist() == [10, 123]
+    # The key "a.orders" names both the table a.orders and the table literally named "a.orders".
+    with pytest.raises(ValueError, match="Mapping key 'a.orders' is ambiguous"):
+        q.execute(backend={"a.orders": con.table("orders", database="a")})
+
+
 def test_rebind_con1_to_con2():
     con1 = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]})
     con2 = _make_duckdb_with_orders(

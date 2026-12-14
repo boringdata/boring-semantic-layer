@@ -276,30 +276,42 @@ def _qualified_parts(node) -> tuple[str, ...]:
     return tuple(part for part in parts if part)
 
 
-def _key_matches(parts: tuple[str, ...], key: str) -> bool:
-    """Whether mapping *key* names the table *parts*: ``orders`` and ``a.orders`` match a.orders."""
-    key_parts = tuple(key.split("."))
-    return parts[-len(key_parts) :] == key_parts
+def _candidate_keys(parts: tuple[str, ...]) -> list[str]:
+    """The mapping keys that name the table *parts*, most qualified first: a.orders, orders."""
+    return [".".join(parts[i:]) for i in range(len(parts))]
+
+
+def _display_name(parts: tuple[str, ...]) -> str:
+    # Quote a part that itself contains a dot, so a table literally named
+    # "a.orders" reads apart from table orders in database a.
+    return ".".join(f'"{part}"' if "." in part else part for part in parts)
 
 
 def _mapping_key(parts: tuple[str, ...], target: Mapping, seen: _Seen) -> str:
     """Pick the most qualified key of *target* naming *parts*; refuse one that names two tables."""
-    qualified = ".".join(parts)
-    candidates = [".".join(parts[i:]) for i in range(len(parts))]  # most qualified first
-    key = next((k for k in candidates if k in target), None)
+    qualified = _display_name(parts)
+    key = next((k for k in _candidate_keys(parts) if k in target), None)
     if key is None:
         available = ", ".join(sorted(repr(k) for k in target)) or "none"
         raise KeyError(f"Table {qualified!r} not found in binding mapping (available: {available})")
     for other, other_key in seen.items():
         if other == parts:
             continue
-        shared = key if _key_matches(other, key) else other_key
-        if shared is not None and _key_matches(parts, shared) and _key_matches(other, shared):
-            other_name = ".".join(other)
+        # Compare whole key strings: splitting a key on dots would read the
+        # table literally named "a.orders" as table orders in database a.
+        shared = key if key in _candidate_keys(other) else other_key
+        if shared in _candidate_keys(parts) and shared in _candidate_keys(other):
+            other_name = _display_name(other)
+            if ".".join(other) == ".".join(parts):
+                fix = "No mapping key can tell them apart; bind to a backend instead."
+            else:
+                fix = (
+                    "Key the mapping by qualified name instead "
+                    f"({'.'.join(other)!r}, {'.'.join(parts)!r})."
+                )
             raise ValueError(
                 f"Mapping key {shared!r} is ambiguous: it names both {other_name!r} and "
-                f"{qualified!r}. Key the mapping by qualified name instead "
-                f"({other_name!r}, {qualified!r})."
+                f"{qualified!r}. {fix}"
             )
     return key
 
@@ -365,7 +377,7 @@ def _resolve_table_node(
         # Distinct qualified tables (a.orders, b.orders) are distinct tables
         # even when they share a name; the same table twice is a self-join.
         if len(seen) > 1:
-            names = ", ".join(sorted(repr(".".join(p)) for p in seen))
+            names = ", ".join(sorted(repr(_display_name(p)) for p in seen))
             raise ValueError(
                 f"Cannot bind multi-table expression ({names}) to a single Table; "
                 "pass a backend or a Mapping[str, Table] instead."
