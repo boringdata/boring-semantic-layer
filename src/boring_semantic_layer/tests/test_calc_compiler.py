@@ -728,3 +728,27 @@ def test_calcs_lifting_same_reduction_kind_keep_distinct_columns():
     assert df["price_per_row"].tolist() == pytest.approx([2.0, 51.0])
     assert df["amount_pct"].tolist() == pytest.approx([40 / 100, 60 / 100])
     assert df["price_pct"].tolist() == pytest.approx([4 / 106, 102 / 106])
+
+
+def test_calc_of_calc_totals_refuse_group_key_reference():
+    """``t.all(t.calc)`` must refuse a calc that reads a group key.
+
+    A group key has no grand total. Building the calc's totals from the
+    per-group key would silently mix per-group values into the grand total.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+    from boring_semantic_layer.calc_compiler import TotalsNotAvailableError
+
+    tbl = ibis.memtable({"amount": [10, 20, 30, 40], "yr": [1, 2, 1, 2]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(yr=lambda t: t.yr)
+        .with_measures(total=lambda t: t.amount.sum())
+        .with_measures(weighted=lambda t: t.total * t.yr)
+        .with_measures(share_w=lambda t: t.weighted / t.all(t.weighted))
+    )
+
+    with pytest.raises(TotalsNotAvailableError, match="weighted"):
+        model.group_by("yr").aggregate("share_w").execute()

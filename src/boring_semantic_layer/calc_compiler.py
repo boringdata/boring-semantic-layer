@@ -819,7 +819,20 @@ def attach_calc_totals(
                         prefixed = f"{totals_prefix}{c}"
                         if prefixed in real_cols:
                             subs[Field(src_vt_op, c)] = Field(real_op, prefixed)
-            totals_expr = lifted_op.replace(subs).to_expr()
+            totals_op = lifted_op.replace(subs)
+            # Any field not rewritten to a totals column (e.g. a group key)
+            # would bind to the per-group column inside the grand total.
+            missing = sorted(
+                {n.name for n in _walk(totals_op) if isinstance(n, Field) and n.rel != real_op}
+            )
+            if missing:
+                raise TotalsNotAvailableError(
+                    f"Could not evaluate totals for calc measure {calc_name!r}: "
+                    f"no totals column for {missing}; a skipped totals column "
+                    "would silently substitute the per-group value for the "
+                    "grand total."
+                )
+            totals_expr = totals_op.to_expr()
         else:
             try:
                 scope = _TotalsResolvingScope(real_agg_tbl, totals_prefix)
