@@ -1,5 +1,7 @@
 """Tests for first-class unbound models: sql(dialect=...), bind(), and execute(backend=...)."""
 
+import inspect
+
 import ibis
 import pandas as pd
 import pytest
@@ -293,6 +295,66 @@ def test_bind_all_remaining_semantic_ops(unbound_orders):
     # SemanticUnnestOp
     unnested = unbound_orders.unnest("tags").group_by("tags").aggregate("n")
     assert len(unnested.bind(con).execute()) == 3
+
+
+_RELATION_FIELDS = ("table", "source", "left", "right", "_source_join")
+
+
+def _paired_semantic_ops(original, bound):
+    yield original, bound
+    for field in _RELATION_FIELDS[1:]:
+        child = getattr(original, field, None) if field in original.__argnames__ else None
+        if child is not None:
+            yield from _paired_semantic_ops(child, getattr(bound, field))
+
+
+def test_bind_carries_over_every_op_field(unbound_orders, unbound_customers):
+    """bind() swaps the tables and nothing else, on every Semantic*Op type."""
+    from boring_semantic_layer.expr import SemanticProject
+
+    con = _make_duckdb_with_orders_and_customers()
+    joined = unbound_orders.join_one(unbound_customers, on="cust")
+    queries = [
+        joined.with_measures(dbl=lambda t: t.amt.sum() * 2)
+        .filter(lambda t: t.amt > 5)
+        .group_by("customers.region")
+        .aggregate("dbl")
+        .order_by("customers.region")
+        .limit(5, offset=1),
+        unbound_orders.unnest("tags").group_by("tags").aggregate("n"),
+        SemanticProject(unbound_orders.op(), ("cust", "revenue")),
+    ]
+    pairs = [(q.op(), q.bind(con).op()) for q in queries]
+    index = unbound_orders.index("cust", by="revenue", sample=10)  # an op, not an expr
+    pairs.append((index, index.bind(con)))
+
+    covered = set()
+    for op, bound in pairs:
+        for original, rebound in _paired_semantic_ops(op, bound):
+            assert type(rebound) is type(original)
+            covered.add(type(original).__name__)
+            before = dict(zip(original.__argnames__, original.__args__, strict=True))
+            after = dict(zip(rebound.__argnames__, rebound.__args__, strict=True))
+            for name in before.keys() - set(_RELATION_FIELDS):
+                # ibis wraps ``Callable``-annotated fields (the join ``on``) anew
+                # on every construction; compare the user's function underneath.
+                old, new = before[name], after[name]
+                if callable(old):
+                    old, new = inspect.unwrap(old), inspect.unwrap(new)
+                assert new == old, f"{type(original).__name__}.{name} changed"
+
+    assert covered == {
+        "SemanticTableOp",
+        "SemanticJoinOp",
+        "SemanticFilterOp",
+        "SemanticProjectOp",
+        "SemanticGroupByOp",
+        "SemanticAggregateOp",
+        "SemanticOrderByOp",
+        "SemanticLimitOp",
+        "SemanticUnnestOp",
+        "SemanticIndexOp",
+    }
 
 
 # ---------------------------------------------------------------------------

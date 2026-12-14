@@ -284,100 +284,51 @@ def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
     return root_op.replace(replacer).to_expr()
 
 
+# Semantic ops whose only relation child is ``source``.
+_SOURCE_OPS = frozenset(
+    {
+        "SemanticFilterOp",
+        "SemanticProjectOp",
+        "SemanticGroupByOp",
+        "SemanticAggregateOp",
+        "SemanticOrderByOp",
+        "SemanticLimitOp",
+        "SemanticUnnestOp",
+        "SemanticIndexOp",
+    }
+)
+
+
+def _recreate(op, **overrides):
+    """Rebuild *op* with *overrides*, carrying every other field over unchanged.
+
+    Copying ``__args__`` instead of naming each field keeps ``bind()`` from
+    silently dropping a field that an op gains later.
+    """
+    kwargs = dict(zip(op.__argnames__, op.__args__, strict=True))
+    kwargs.update(overrides)
+    return type(op)(**kwargs)
+
+
 def _bind_semantic_op(op, target, _seen_names: set[str] | None = None):
     """Recursively rebind all underlying table nodes in a Semantic*Op tree."""
     seen_names = _seen_names if _seen_names is not None else set()
-    op_cls = type(op)
-    op_name = op_cls.__name__
+    op_name = type(op).__name__
 
     if op_name == "SemanticTableOp":
-        dims = op.get_dimensions()
-        meas = op.get_measures()
-        calc_meas = op.get_calculated_measures()
         if op._source_join is not None:
             bound_join = _bind_semantic_op(op._source_join, target, seen_names)
-            return op_cls(
-                table=bound_join.to_untagged(),
-                dimensions=dims,
-                measures=meas,
-                calc_measures=calc_meas,
-                name=op.name,
-                description=op.description,
-                _source_join=bound_join,
-                _materialized_result=op._materialized_result,
-            )
-        bound_table = _bind_table_expr(op.table, target, seen_names)
-        return op_cls(
-            table=bound_table,
-            dimensions=dims,
-            measures=meas,
-            calc_measures=calc_meas,
-            name=op.name,
-            description=op.description,
-            _source_join=None,
-            _materialized_result=op._materialized_result,
-        )
+            return _recreate(op, table=bound_join.to_untagged(), _source_join=bound_join)
+        return _recreate(op, table=_bind_table_expr(op.table, target, seen_names))
 
     if op_name == "SemanticJoinOp":
-        return op_cls(
+        return _recreate(
+            op,
             left=_bind_semantic_op(op.left, target, seen_names),
             right=_bind_semantic_op(op.right, target, seen_names),
-            how=op.how,
-            on=op.on,
-            cardinality=op.cardinality,
         )
 
-    if op_name == "SemanticFilterOp":
-        return op_cls(
-            source=_bind_semantic_op(op.source, target, seen_names),
-            predicate=op.predicate,
-        )
-
-    if op_name == "SemanticProjectOp":
-        return op_cls(
-            source=_bind_semantic_op(op.source, target, seen_names),
-            fields=op.fields,
-        )
-
-    if op_name == "SemanticGroupByOp":
-        return op_cls(
-            source=_bind_semantic_op(op.source, target, seen_names),
-            keys=op.keys,
-        )
-
-    if op_name == "SemanticAggregateOp":
-        return op_cls(
-            source=_bind_semantic_op(op.source, target, seen_names),
-            keys=op.keys,
-            aggs=op.aggs,
-            nested_columns=op.nested_columns,
-        )
-
-    if op_name == "SemanticOrderByOp":
-        return op_cls(
-            source=_bind_semantic_op(op.source, target, seen_names),
-            keys=op.keys,
-        )
-
-    if op_name == "SemanticLimitOp":
-        return op_cls(
-            source=_bind_semantic_op(op.source, target, seen_names),
-            n=op.n,
-            offset=op.offset,
-        )
-
-    if op_name == "SemanticUnnestOp":
-        return op_cls(
-            source=_bind_semantic_op(op.source, target, seen_names),
-            column=op.column,
-        )
-
-    if op_name == "SemanticIndexOp":
-        return op_cls(
-            source=_bind_semantic_op(op.source, target, seen_names),
-            selector=op.selector,
-            by=op.by,
-            sample=op.sample,
-        )
+    if op_name in _SOURCE_OPS:
+        return _recreate(op, source=_bind_semantic_op(op.source, target, seen_names))
 
     raise TypeError(f"Cannot bind semantic operation of type {op_name!r}")
