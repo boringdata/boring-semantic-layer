@@ -201,6 +201,69 @@ def test_bind_single_table_and_reject_multi_table(unbound_orders, unbound_custom
         joined.bind(con.table("orders"))
 
 
+def _schema_qualified_orders():
+    con = ibis.duckdb.connect(":memory:")
+    con.raw_sql(
+        "CREATE SCHEMA a; CREATE SCHEMA b;"
+        "CREATE TABLE a.orders (id BIGINT, amt DOUBLE); INSERT INTO a.orders VALUES (1, 10);"
+        "CREATE TABLE b.orders (id BIGINT, amt DOUBLE); INSERT INTO b.orders VALUES (1, 90);"
+    )
+
+    def model(database, name):
+        tbl = ibis.table({"id": "int64", "amt": "float64"}, name="orders", database=database)
+        return (
+            to_semantic_table(tbl, name=name)
+            .with_dimensions(id=lambda t: t.id)
+            .with_measures(total=lambda t: t.amt.sum())
+        )
+
+    return con, model
+
+
+@pytest.mark.parametrize("a_first", [True, False])
+def test_bind_keeps_schema_qualified_tables_apart(a_first):
+    con, model = _schema_qualified_orders()
+    a, b = model("a", "a_orders"), model("b", "b_orders")
+    first, second = (a, b) if a_first else (b, a)
+    q = (
+        first.join_one(second, on="id")
+        .group_by(f"{first.name}.id")
+        .aggregate("a_orders.total", "b_orders.total")
+    )
+    a_tbl, b_tbl = con.table("orders", database="a"), con.table("orders", database="b")
+
+    expected = {"a_orders.total": [10.0], "b_orders.total": [90.0]}
+    for target in (con, {"a.orders": a_tbl, "b.orders": b_tbl}):
+        df = q.execute(backend=target)
+        assert {k: df[k].tolist() for k in expected} == expected
+
+    with pytest.raises(ValueError, match=r"multi-table expression \('a.orders', 'b.orders'\)"):
+        q.execute(backend=a_tbl)
+    # A bare name matches both tables, whichever is bound first or by a qualified key.
+    for target in ({"orders": a_tbl}, {"a.orders": a_tbl, "orders": b_tbl}):
+        with pytest.raises(ValueError, match="Mapping key 'orders' is ambiguous"):
+            q.execute(backend=target)
+
+    # On its own, a qualified table still binds by its bare name.
+    alone = a.group_by("id").aggregate("total")
+    assert alone.execute(backend={"orders": a_tbl})["total"].tolist() == [10.0]
+    assert alone.execute(backend=a_tbl)["total"].tolist() == [10.0]
+
+
+def test_bind_self_join_of_one_table_to_a_single_table_or_bare_key():
+    con, model = _schema_qualified_orders()
+    q = (
+        model("a", "left_orders")
+        .join_one(model("a", "right_orders"), on="id")
+        .group_by("left_orders.id")
+        .aggregate("left_orders.total", "right_orders.total")
+    )
+    a_tbl = con.table("orders", database="a")
+    for target in (a_tbl, {"orders": a_tbl}, {"a.orders": a_tbl}):
+        df = q.execute(backend=target)
+        assert df["left_orders.total"].tolist() == df["right_orders.total"].tolist() == [10.0]
+
+
 def test_rebind_con1_to_con2():
     con1 = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]})
     con2 = _make_duckdb_with_orders(

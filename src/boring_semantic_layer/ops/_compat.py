@@ -248,14 +248,55 @@ def _check_bound_schema(node, tbl) -> None:
     raise ValueError(f"Cannot bind table {node.name!r}: {'; '.join(problems)}.")
 
 
+# Each table bind() has resolved, as its qualified name parts (catalog,
+# database, name; unset parts dropped), mapped to the mapping key that bound it.
+_Seen = dict[tuple[str, ...], str | None]
+
+
+def _qualified_parts(node) -> tuple[str, ...]:
+    ns = getattr(node, "namespace", None)
+    parts = (getattr(ns, "catalog", None), getattr(ns, "database", None), node.name)
+    return tuple(part for part in parts if part)
+
+
+def _key_matches(parts: tuple[str, ...], key: str) -> bool:
+    """Whether mapping *key* names the table *parts*: ``orders`` and ``a.orders`` match a.orders."""
+    key_parts = tuple(key.split("."))
+    return parts[-len(key_parts) :] == key_parts
+
+
+def _mapping_key(parts: tuple[str, ...], target: Mapping, seen: _Seen) -> str:
+    """Pick the most qualified key of *target* naming *parts*; refuse one that names two tables."""
+    qualified = ".".join(parts)
+    candidates = [".".join(parts[i:]) for i in range(len(parts))]  # most qualified first
+    key = next((k for k in candidates if k in target), None)
+    if key is None:
+        available = ", ".join(sorted(repr(k) for k in target)) or "none"
+        raise KeyError(f"Table {qualified!r} not found in binding mapping (available: {available})")
+    for other, other_key in seen.items():
+        if other == parts:
+            continue
+        shared = key if _key_matches(other, key) else other_key
+        if shared is not None and _key_matches(parts, shared) and _key_matches(other, shared):
+            other_name = ".".join(other)
+            raise ValueError(
+                f"Mapping key {shared!r} is ambiguous: it names both {other_name!r} and "
+                f"{qualified!r}. Key the mapping by qualified name instead "
+                f"({other_name!r}, {qualified!r})."
+            )
+    return key
+
+
 def _resolve_table_node(
     node,
     target,
-    seen_names: set[str],
+    seen: _Seen,
     *,
     convert_to_xorq: bool = True,
 ):
-    seen_names.add(node.name)
+    parts = _qualified_parts(node)
+    key = _mapping_key(parts, target, seen) if isinstance(target, Mapping) else None
+    seen.setdefault(parts, key)
 
     if callable(getattr(target, "table", None)):
         # Only forward namespace (catalog/database) from UnboundTable; rebinding an
@@ -273,20 +314,17 @@ def _resolve_table_node(
         else:
             tbl = target.table(node.name)
     elif isinstance(target, Mapping):
-        if node.name not in target:
-            available = ", ".join(sorted(repr(k) for k in target)) or "none"
-            raise KeyError(
-                f"Table {node.name!r} not found in binding mapping (available: {available})"
-            )
-        tbl = target[node.name]
+        tbl = target[key]
         if not _is_plain_or_xorq_table(tbl):
             raise TypeError(
-                f"Mapping value for table {node.name!r} must be an ibis or xorq Table, "
+                f"Mapping value for table {key!r} must be an ibis or xorq Table, "
                 f"got {type(tbl).__name__!r}."
             )
     elif _is_plain_or_xorq_table(target):
-        if len(seen_names) > 1:
-            names = ", ".join(sorted(repr(n) for n in seen_names))
+        # Distinct qualified tables (a.orders, b.orders) are distinct tables
+        # even when they share a name; the same table twice is a self-join.
+        if len(seen) > 1:
+            names = ", ".join(sorted(repr(".".join(p)) for p in seen))
             raise ValueError(
                 f"Cannot bind multi-table expression ({names}) to a single Table; "
                 "pass a backend or a Mapping[str, Table] instead."
@@ -302,7 +340,7 @@ def _resolve_table_node(
     return _ensure_xorq_table(tbl) if convert_to_xorq else tbl
 
 
-def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
+def _bind_table_expr(table, target, _seen: _Seen | None = None):
     """Rebind UnboundTable and DatabaseTable nodes in *table* to *target*.
 
     *target* may be a backend with ``.table()``, a ``Mapping[str, Table]``,
@@ -310,12 +348,12 @@ def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
     name). ``InMemoryTable`` / ``MemTable`` nodes are left untouched, and a
     ``con.sql(...)`` result raises unless *target* is its own connection.
     """
-    seen_names = _seen_names if _seen_names is not None else set()
+    seen = _seen if _seen is not None else {}
     leaf_types = _leaf_table_op_types()
     root_op = table.op()
 
     if isinstance(root_op, leaf_types):
-        return _resolve_table_node(root_op, target, seen_names, convert_to_xorq=True)
+        return _resolve_table_node(root_op, target, seen, convert_to_xorq=True)
 
     is_xorq_expr = "xorq.vendor.ibis" in type(table).__module__
 
@@ -324,7 +362,7 @@ def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
             bound_tbl = _resolve_table_node(
                 node,
                 target,
-                seen_names,
+                seen,
                 convert_to_xorq=is_xorq_expr,
             )
             bound_op = bound_tbl.op()
@@ -372,7 +410,7 @@ def _recreate(op, **overrides):
     return type(op)(**kwargs)
 
 
-def _bind_nest_specs(aggs, target, seen_names: set[str]):
+def _bind_nest_specs(aggs, target, seen: _Seen):
     """Rebind the semantic query each ``nest=`` entry compiles on its own.
 
     A ``NestAggSpec`` keeps its inner aggregation as a plain attribute, not a
@@ -389,37 +427,37 @@ def _bind_nest_specs(aggs, target, seen_names: set[str]):
         if isinstance(spec, NestAggSpec):
             # Copy the spec so struct fields, ordering, limit and HAVING carry over.
             fn = copy.copy(spec)
-            fn.inner_op = _bind_semantic_op(spec.inner_op, target, seen_names)
+            fn.inner_op = _bind_semantic_op(spec.inner_op, target, seen)
         bound[name] = fn
     return bound
 
 
-def _bind_semantic_op(op, target, _seen_names: set[str] | None = None):
+def _bind_semantic_op(op, target, _seen: _Seen | None = None):
     """Recursively rebind all underlying table nodes in a Semantic*Op tree."""
-    seen_names = _seen_names if _seen_names is not None else set()
+    seen = _seen if _seen is not None else {}
     op_name = type(op).__name__
 
     if op_name == "SemanticTableOp":
         if op._source_join is not None:
-            bound_join = _bind_semantic_op(op._source_join, target, seen_names)
+            bound_join = _bind_semantic_op(op._source_join, target, seen)
             return _recreate(op, table=bound_join.to_untagged(), _source_join=bound_join)
-        return _recreate(op, table=_bind_table_expr(op.table, target, seen_names))
+        return _recreate(op, table=_bind_table_expr(op.table, target, seen))
 
     if op_name == "SemanticJoinOp":
         return _recreate(
             op,
-            left=_bind_semantic_op(op.left, target, seen_names),
-            right=_bind_semantic_op(op.right, target, seen_names),
+            left=_bind_semantic_op(op.left, target, seen),
+            right=_bind_semantic_op(op.right, target, seen),
         )
 
     if op_name == "SemanticAggregateOp":
         return _recreate(
             op,
-            source=_bind_semantic_op(op.source, target, seen_names),
-            aggs=_bind_nest_specs(op.aggs, target, seen_names),
+            source=_bind_semantic_op(op.source, target, seen),
+            aggs=_bind_nest_specs(op.aggs, target, seen),
         )
 
     if op_name in _SOURCE_OPS:
-        return _recreate(op, source=_bind_semantic_op(op.source, target, seen_names))
+        return _recreate(op, source=_bind_semantic_op(op.source, target, seen))
 
     raise TypeError(f"Cannot bind semantic operation of type {op_name!r}")
