@@ -1,14 +1,94 @@
 """xorq/plain-ibis backend interop for the semantic ops.
 
-Conversion of user tables into the xorq-vendored flavor, and rebinding of
-DatabaseTable backends so composed expressions share one connection.
+Conversion of user tables into the xorq-vendored flavor, rebinding of
+DatabaseTable backends so composed expressions share one connection, and
+refusing comparisons that mix the two flavors.
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
+from contextvars import ContextVar
 
 logger = logging.getLogger(__name__)
+
+_refusing_mixed_flavors: ContextVar[bool] = ContextVar("bsl_refusing_mixed_flavors", default=False)
+
+_MIXED_FLAVOR_ERROR = (
+    "`{left} {op} {right}` mixes a xorq-backed column with a plain-ibis "
+    "expression. The two ibis flavors cannot build an expression together, "
+    "so Python falls back to an identity check and the comparison would "
+    "silently compile to a constant {result}. Compare against plain Python "
+    "values instead (`t.col == 'AA'`), refer to result columns through the "
+    "lambda argument or `_`, or build the value with the table's own ibis "
+    "flavor: `from boring_semantic_layer.nested_compile import "
+    "get_ibis_module; get_ibis_module(t).literal(...)`."
+)
+
+
+def _install_mixed_flavor_guard() -> None:
+    """Wrap xorq's ``Value.__eq__``/``__ne__`` once to refuse plain-ibis operands.
+
+    Both flavors return ``NotImplemented`` for the other's expressions, so
+    ``xorq_col == ibis.literal("a")`` is Python's identity fallback: a plain
+    ``False``. Nested in a valid expression (``(t.x > 1) | (t.c == lit)``,
+    ``ibis.ifelse(t.c == lit, 1, 0)``) that bool compiles to a constant and
+    returns wrong rows. Python tries the reflected method of the other
+    operand before falling back, so guarding the xorq side covers both
+    operand orders. Outside ``_refuse_mixed_flavor_comparisons()`` the
+    wrappers return exactly what xorq returns.
+    """
+    from .._xorq import HAS_XORQ
+
+    if not HAS_XORQ:
+        return
+    from ibis.expr.types import Expr as PlainExpr
+
+    from .._xorq import types as xorq_types
+
+    value_cls = xorq_types.Value
+    for name, op in (("__eq__", "=="), ("__ne__", "!=")):
+        original = value_cls.__dict__[name]
+        if getattr(original, "_bsl_mixed_flavor_guard", False):
+            continue
+
+        def guarded(self, other, _original=original, _op=op):
+            result = _original(self, other)
+            if (
+                result is NotImplemented
+                and isinstance(other, PlainExpr)
+                and _refusing_mixed_flavors.get()
+            ):
+                raise TypeError(
+                    _MIXED_FLAVOR_ERROR.format(
+                        left=type(self).__name__,
+                        op=_op,
+                        right=f"ibis.{type(other).__name__}",
+                        result=self is other if _op == "==" else self is not other,
+                    )
+                )
+            return result
+
+        functools.update_wrapper(guarded, original)
+        guarded._bsl_mixed_flavor_guard = True
+        setattr(value_cls, name, guarded)
+
+
+@contextlib.contextmanager
+def _refuse_mixed_flavor_comparisons():
+    """Make mixed-flavor ``==``/``!=`` raise ``TypeError`` inside the block.
+
+    Scoped to the current context (thread or task), so BSL turns the guard
+    on only while it evaluates a user's lambda or deferred.
+    """
+    _install_mixed_flavor_guard()
+    token = _refusing_mixed_flavors.set(True)
+    try:
+        yield
+    finally:
+        _refusing_mixed_flavors.reset(token)
 
 
 def _patch_xorq_sortkey_compat():

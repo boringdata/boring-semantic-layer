@@ -66,7 +66,11 @@ from ..measure_scope import (
     MeasureScope,
 )
 from ..nested_access import NestedAccessMarker
-from ._compat import _rebind_to_backend, _rebind_to_canonical_backend
+from ._compat import (
+    _rebind_to_backend,
+    _rebind_to_canonical_backend,
+    _refuse_mixed_flavor_comparisons,
+)
 from ._normalize import (
     _JOIN_REMOVED_MESSAGE,
     _allocate_right_collision_names,
@@ -383,9 +387,14 @@ def _resolve_result_value(value: Any, tbl: Any, query_op: Any, source: Any = Non
     query object are rebound to ``tbl``, plain-ibis expressions converted to
     its flavor, and a lambda that returns a Python bool or a container is
     refused. Strings, scalars and selectors pass through to ibis unchanged.
+
+    The lambda or deferred runs with mixed-flavor comparisons refused: on a
+    xorq-backed result, ``t.c == ibis.literal("a")`` would otherwise be a
+    Python ``False`` that a valid outer expression hides from the bool check.
     """
     if _is_deferred(value) or callable(value):
-        resolved = value.resolve(tbl) if _is_deferred(value) else value(tbl)
+        with _refuse_mixed_flavor_comparisons():
+            resolved = value.resolve(tbl) if _is_deferred(value) else value(tbl)
         return _resolve_result_value(resolved, tbl, query_op, source=value)
     if source is not None:
         _reject_bool_resolution(value, source)

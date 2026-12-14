@@ -16,6 +16,7 @@ from boring_semantic_layer._xorq import HAS_XORQ
 from boring_semantic_layer._xorq import api as xo
 from boring_semantic_layer.errors import QueryError
 from boring_semantic_layer.expr import SemanticAggregate
+from boring_semantic_layer.nested_compile import get_ibis_module
 
 
 @pytest.fixture
@@ -66,6 +67,10 @@ def people(con):
     return to_semantic_table(t, name="people").with_dimensions(cust=lambda x: x.cust)
 
 
+# The error a mixed-flavor comparison raises while BSL resolves a value.
+MIXED_FLAVOR = "mixes a xorq-backed column with a plain-ibis expression"
+
+
 def _assert_is_a_or_refused(result, col):
     """A plain-ibis literal compared to a xorq column is a Python bool: it
     must raise, never select a constant False (plain ibis computes it)."""
@@ -74,7 +79,7 @@ def _assert_is_a_or_refused(result, col):
         return t[col] == ibis.literal("a")
 
     if HAS_XORQ:
-        with pytest.raises(TypeError, match="resolved to the Python bool"):
+        with pytest.raises(TypeError, match=MIXED_FLAVOR):
             result.select(col, is_a=is_a)
     else:
         df = result.select(col, is_a=is_a).execute().sort_values(col)
@@ -167,8 +172,8 @@ class TestPostAggSelect:
         # comparison inside selected a constant False.
         q = orders.group_by("cust").aggregate("revenue").order_by("cust")
         for returns_container in (
-            lambda t: {"cust": t.cust, "is_a": t.cust == ibis.literal("a")},
-            lambda t: [t.cust, t.cust == ibis.literal("a")],
+            lambda t: {"cust": t.cust, "is_a": t.cust == "a"},
+            lambda t: [t.cust, t.cust == "a"],
             lambda t: [_.cust, _.revenue],
             lambda t: (q.cust, "revenue"),
         ):
@@ -262,6 +267,100 @@ class TestSemanticIndexOpQueryResult:
         assert isinstance(mut, xo.Table)
         assert not isinstance(mut, SemanticTable)
         assert mut.execute()["w2"].tolist() == [4]
+
+
+def _mixed_flavor_values(key, num, cutoff):
+    """Valid outer expressions with a plain-ibis comparison nested inside.
+
+    On a xorq-backed result each nested comparison is Python's identity
+    fallback, a plain bool, which used to compile to a constant.
+    """
+    lit = ibis.literal("a")
+    return (
+        (_[num] > cutoff) | (_[key] == lit),
+        lambda t: (t[num] > cutoff) | (t[key] == lit),
+        lambda t: ibis.ifelse(t[key] == lit, 1, 0),
+        lambda t: (t[num] > cutoff) & (lit != t[key]),
+    )
+
+
+def _assert_mixed_flavors_refused_or_computed(result, key, num, cutoff, *, mutate=True):
+    """xorq refuses each value; plain ibis computes what ``to_ibis()`` does."""
+    for value in _mixed_flavor_values(key, num, cutoff):
+        calls = [("select", (key,), {"flag": value}), ("select", (key, value), {})]
+        if mutate:
+            calls.append(("mutate", (), {"flag": value}))
+        for method, args, kwargs in calls:
+            if HAS_XORQ:
+                with pytest.raises(TypeError, match=MIXED_FLAVOR):
+                    getattr(result, method)(*args, **kwargs)
+            else:
+                got = getattr(result, method)(*args, **kwargs).execute()
+                want = getattr(result.to_ibis(), method)(*args, **kwargs).execute()
+                assert (
+                    got.sort_values(key)
+                    .reset_index(drop=True)
+                    .equals(want.sort_values(key).reset_index(drop=True))
+                )
+
+
+class TestMixedFlavorExpressions:
+    """A plain-ibis comparison nested in a result's select()/mutate() value."""
+
+    def test_reported_nested_or_and_ifelse(self, orders):
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        nested_or = (_.revenue > 50) | (_.cust == ibis.literal("a"))
+
+        def ifelse(t):
+            return ibis.ifelse(t.cust == ibis.literal("a"), 1, 0)
+
+        if HAS_XORQ:
+            for call in (
+                lambda: q.select(flag=nested_or),
+                lambda: q.mutate(flag=nested_or),
+                lambda: q.select(flag=ifelse),
+                lambda: q.mutate(flag=ifelse),
+            ):
+                with pytest.raises(TypeError, match=MIXED_FLAVOR):
+                    call()
+        else:
+            assert q.select(flag=nested_or).execute()["flag"].tolist() == [True, True]
+            assert q.mutate(flag=nested_or).execute()["flag"].tolist() == [True, True]
+            assert q.select(flag=ifelse).execute()["flag"].tolist() == [1, 0]
+            assert q.mutate(flag=ifelse).execute()["flag"].tolist() == [1, 0]
+
+    def test_aggregate_results(self, orders):
+        agg = orders.group_by("cust").aggregate("revenue")
+        for result in (agg.order_by("cust"), agg.filter(lambda t: t.revenue > 0)):
+            _assert_mixed_flavors_refused_or_computed(result, "cust", "revenue", 50)
+        # as_table() is a model again: only its select() reads the result.
+        _assert_mixed_flavors_refused_or_computed(
+            agg.as_table(), "cust", "revenue", 50, mutate=False
+        )
+
+    def test_index_results(self, orders):
+        idx = orders.index("cust")
+        for result in (idx, idx.order_by("fieldValue")):
+            _assert_mixed_flavors_refused_or_computed(result, "fieldValue", "weight", 2)
+
+    def test_joined_results(self, orders):
+        revenue = orders.group_by("cust").aggregate("revenue").as_table()
+        counts = orders.group_by("cust").aggregate("order_count").as_table()
+        joined = revenue.join_one(counts, on="cust")
+        for result in (joined, joined.order_by("cust")):
+            _assert_mixed_flavors_refused_or_computed(result, "cust", "revenue", 50)
+
+    def test_same_flavor_values_still_compute(self, orders):
+        # Only plain-ibis operands are refused: Python values, `_`, and the
+        # table's own flavor keep working on every backend.
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        own = get_ibis_module(q.to_ibis())
+        df = q.select(
+            a=(_.revenue > 50) | (_.cust == "a"),
+            b=lambda t: (t.cust == own.literal("a")).ifelse(1, 0),
+            c=lambda t: t.cust != "a",
+        ).execute()
+        assert df.to_dict("list") == {"a": [True, True], "b": [1, 0], "c": [False, True]}
 
 
 class TestQueryObjectColumns:
