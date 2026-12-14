@@ -213,6 +213,33 @@ def test_all_totals_ungrouped():
     assert pytest.approx(out["mean_ratio"].iloc[0]) == 1.0
 
 
+def test_all_totals_decimal_mean_keeps_mean_dtype():
+    """A grouped decimal Mean total stays decimal and keeps its exact ratio."""
+    con = ibis.duckdb.connect(":memory:")
+    df = pd.DataFrame({"grp": ["A", "A", "B", "B", "B"], "val": [1.00, 2.00, 2.00, 0.01, 5.13]})
+    tbl = con.create_table("decimal_mean", df)
+    tbl = tbl.mutate(val=tbl.val.cast("decimal(10, 2)"))
+
+    model = (
+        to_semantic_table(tbl, "decimal_mean")
+        .with_dimensions(grp=lambda t: t.grp)
+        .with_measures(avg_val=lambda t: t.val.mean())
+        .with_measures(
+            all_avg=lambda t: t.all(t.avg_val),
+            avg_ratio=lambda t: t.avg_val / t.all(t.avg_val),
+        )
+    )
+    grouped = model.group_by("grp").aggregate("all_avg", "avg_ratio").order_by("grp")
+    ungrouped = model.aggregate("all_avg")
+    assert grouped.to_untagged().schema()["all_avg"].is_decimal()
+    assert grouped.to_untagged().schema()["all_avg"] == ungrouped.to_untagged().schema()["all_avg"]
+    out = grouped.execute()
+    expected = ungrouped.execute()["all_avg"].iloc[0]
+    assert out["all_avg"].tolist() == [expected, expected]
+    # Grand mean is 10.14 / 5 = 2.028 (not rounded to the decimal scale).
+    assert pytest.approx(out["avg_ratio"].tolist()) == [1.5 / 2.028, 2.38 / 2.028]
+
+
 def test_all_totals_null_groups_and_filtered_reductions():
     """NULL group keys and filtered reductions (where=...) are included accurately in totals."""
     con = ibis.duckdb.connect(":memory:")

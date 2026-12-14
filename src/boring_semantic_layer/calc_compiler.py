@@ -731,7 +731,8 @@ def prepare_totals_specs(
     Tier 1 covers decomposable base measures in ``_WINDOW_REAGG_METHODS``
     (``Sum``, ``Count``, ``CountStar``, ``Min``, ``Max``, ``Any``, ``All``)
     plus ``Mean`` (decomposed into hidden ``__bsl_mean_sum_<m>`` and
-    ``__bsl_mean_cnt_<m>`` specs in ``regular_specs`` when grouped).
+    ``__bsl_mean_cnt_<m>`` specs in ``regular_specs`` when grouped; a
+    grouped decimal ``Mean`` stays in Tier 2 to keep its decimal type).
     Tier 2 covers remaining non-decomposable measures (``Median``,
     ``Quantile``, ``CountDistinct``, ``StandardDev``, ``Variance``, etc.)
     which use pre-group-by ``attach_windowed_totals``.
@@ -755,7 +756,12 @@ def prepare_totals_specs(
         if reagg_method is not None:
             tier1_reagg[name] = reagg_method if has_group_by else None
         elif mean_cls is not None and type(op) is mean_cls:
-            if has_group_by:
+            if has_group_by and op.dtype.is_decimal():
+                # SUM / COUNT would turn a decimal mean's total into float64
+                # (ibis types the mean as the input decimal); keep it on the
+                # pre-agg window path so the total keeps the mean's type.
+                tier2_names.append(name)
+            elif has_group_by:
                 sum_col = f"{MEAN_SUM_PREFIX}{name}"
                 cnt_col = f"{MEAN_CNT_PREFIX}{name}"
                 regular_specs[sum_col] = _make_mean_sum_spec(regular_specs[name])
