@@ -667,3 +667,26 @@ def test_create_view_sql_refuses_unaggregated_definitions(flights_model, builder
             export()
     with pytest.raises(QueryError, match="definition, not a query"):
         render_create_view_sql(flights_model)
+
+
+def test_cleared_callable_view_keeps_expression_api(flavored_flights_model):
+    """Peeling a callable view's limit returns the peeled op's own expression class."""
+    from boring_semantic_layer.expr import SemanticAggregate
+
+    model = flavored_flights_model.with_views(
+        fn=lambda t: t.group_by("carrier").aggregate("flight_count").limit(1)
+    )
+    bound = model.view("fn").limit(None)
+    query = bound.to_query()
+    direct = model.group_by("carrier").aggregate("flight_count")
+    assert isinstance(query, SemanticAggregate)
+    assert query.get_measures() == direct.get_measures()
+    assert query.get_dimensions() == direct.get_dimensions()
+    # .schema (and .columns) of any aggregate over plain-ibis tables fails while
+    # xorq is installed (it builds a xorq Schema from plain dtypes): not
+    # view-specific, so only checked where a direct query has a schema.
+    if not HAS_XORQ or "xorq" in type(model.op().table).__module__:
+        assert query.columns == ("carrier", "flight_count")
+        assert bound.schema == direct.schema
+        assert list(bound.schema.names) == ["carrier", "flight_count"]
+    assert sorted(bound.execute()["carrier"]) == ["AA", "DL", "UA"]

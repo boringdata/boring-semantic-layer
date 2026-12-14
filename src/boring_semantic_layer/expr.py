@@ -238,8 +238,8 @@ class SemanticTable(ir.Table):
         return getattr(self.op(), "description", None)
 
     def _from_op(self, op) -> SemanticTable:
-        """Wrap a semantic relation op in a SemanticTable."""
-        return SemanticTable(op)
+        """Wrap a semantic relation op in its expression class."""
+        return _wrap_semantic_op(op)
 
     def get_views(self) -> Mapping[str, Any]:
         """Get dictionary of named views on this semantic table."""
@@ -596,6 +596,30 @@ class SemanticTable(ir.Table):
     def to_sql(self, **kwargs):
         _ensure_executable(self)
         return self.to_untagged().to_sql(**kwargs)
+
+
+def _wrap_semantic_op(op) -> SemanticTable:
+    """Wrap an existing semantic op in the expression class that builds it.
+
+    The expression constructors build a new op from their arguments; this
+    wraps one that already exists (e.g. a step peeled off a view's chain), so
+    it keeps the class-specific API (``schema``, ``get_measures()``, ...).
+    """
+    expr_classes = {
+        SemanticTableOp: SemanticModel,
+        SemanticJoinOp: SemanticJoin,
+        SemanticFilterOp: SemanticFilter,
+        SemanticGroupByOp: SemanticGroupBy,
+        SemanticAggregateOp: SemanticAggregate,
+        SemanticOrderByOp: SemanticOrderBy,
+        SemanticLimitOp: SemanticLimit,
+        SemanticUnnestOp: SemanticUnnest,
+        SemanticProjectOp: SemanticProject,
+    }
+    cls = expr_classes.get(type(op), SemanticTable)
+    expr = cls.__new__(cls)
+    ir.Table.__init__(expr, op)
+    return expr
 
 
 def _make_blocked_method(name):
