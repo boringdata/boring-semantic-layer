@@ -241,17 +241,21 @@ class SemanticView:
             )
         )
 
-    def _with_prefix(self, prefix: str) -> SemanticView:
+    def _with_prefix(self, prefix: str | None) -> SemanticView:
         """Re-scope a view that a join inherits from model ``prefix``.
 
         Field names, dict filters and string order keys gain the prefix.
         Callables, Deferreds and string expressions can't be re-scoped: on
         the join they would read unprefixed names from the joined table,
         where another model's column of the same name can win. They are
-        recorded in ``_unscoped``, and binding the view raises.
+        recorded in ``_unscoped``, and binding the view raises. A model
+        without a name (``prefix`` None) gives no prefix at all: the whole
+        view is recorded as ``(None, ())``.
         """
         if self._unscoped:
             return self
+        if prefix is None:
+            return evolve(self, _unscoped=(None, ()))
         unscoped = _unscoped_parts(self)
         view = self
         if self.expr is None:
@@ -432,6 +436,15 @@ class BoundSemanticView:
     def __attrs_post_init__(self) -> None:
         if self.spec._unscoped:
             prefix, parts = self.spec._unscoped
+            if prefix is None:
+                raise QueryError(
+                    f"View {self.name!r} is inherited through a join from a model without "
+                    "a name, so the join can't re-scope it to that model: it would read "
+                    "unprefixed names from the joined table, where another model's column "
+                    "of the same name can win. Name the model (to_semantic_table(table, "
+                    f"name=...)) to inherit it as '<name>.{self.name}', or define the view "
+                    "on the join instead, with prefixed names."
+                )
             raise QueryError(
                 f"View {self.name!r} is inherited from model {prefix!r} through a join, "
                 f"and its {', '.join(parts)} can't be re-scoped to {prefix!r}: a "

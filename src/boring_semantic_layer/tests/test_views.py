@@ -11,6 +11,7 @@ from boring_semantic_layer import (
     Dimension,
     Measure,
     QueryError,
+    SemanticModel,
     SemanticView,
     UnknownFieldError,
     to_semantic_table,
@@ -977,6 +978,37 @@ def test_with_views_on_a_filtered_join_keeps_its_results(colliding_join):
     inherited = [{"rhs.label": "A", "rhs.n": 1}]
     assert filtered.view("rhs.declarative").execute().to_dict("records") == inherited
     assert with_view.view("rhs.declarative").execute().to_dict("records") == inherited
+
+
+@pytest.mark.parametrize("derive", ["select", "filter"])
+def test_join_refuses_views_of_a_model_without_a_name(colliding_join, derive):
+    """A model over a projected or filtered table has no name to re-scope its views to."""
+    lhs, rhs, _ = colliding_join
+    table = rhs.op().table
+    table = table.select("id", "label") if derive == "select" else table.filter(table.id > 0)
+    unnamed = SemanticModel(table, rhs.get_dimensions(), rhs.get_measures()).with_views(
+        fn=lambda t: t.filter(lambda x: x.label == "A").group_by("id").aggregate("n"),
+        decl={
+            "dimensions": ["id"],
+            "measures": ["n"],
+            "filters": [{"field": "label", "operator": "=", "value": "A"}],
+        },
+    )
+    assert unnamed.name is None
+    for name in ("fn", "decl"):
+        assert unnamed.view(name).execute().to_dict("records") == [{"id": 3, "n": 1}]
+
+    # On the join, both would read lhs's ``label`` (id 1): refused instead.
+    joined = lhs.join_one(unnamed, lambda a, b: a.id == b.id)
+    rewrapped = joined.with_views(other={"dimensions": ["lhs.id"]})
+    for model in (joined, joined.filter(lambda t: t.id > 0), rewrapped):
+        for name in ("fn", "decl"):
+            assert name in model.get_views()
+            match = rf"View '{name}' is inherited through a join from a model without a name"
+            with pytest.raises(QueryError, match=match):
+                model.view(name)
+            with pytest.raises(QueryError, match=match):
+                model.to_create_view_sql(name)
 
 
 @pytest.mark.parametrize("dialect", ["sqlite", "postgres", "bigquery"])

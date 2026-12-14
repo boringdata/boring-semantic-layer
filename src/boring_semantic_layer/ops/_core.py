@@ -5413,6 +5413,10 @@ def _merge_fields_with_prefixing(
 
                 merged_fields[prefixed_name] = field_value
             else:
+                if hasattr(field_value, "_with_prefix"):
+                    # A view of a model without a name has nothing to be
+                    # re-scoped to: mark it so binding it on the join raises.
+                    field_value = field_value._with_prefix(None)
                 merged_fields[field_name] = field_value
 
     return FrozenDict(merged_fields)
