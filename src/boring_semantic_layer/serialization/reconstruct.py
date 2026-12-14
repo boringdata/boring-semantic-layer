@@ -76,6 +76,10 @@ def _reconstruct_semantic_table(
         )
 
     def _create_measure(name: str, meas_data: dict) -> ops.Measure:
+        if "unavailable" in meas_data:
+            return ops.Measure.unavailable(
+                meas_data["unavailable"], description=meas_data.get("description")
+            )
         expr = context.deserialize_expr(
             meas_data.get("expr_struct"),
             f"Measure '{name}'",
@@ -211,7 +215,9 @@ def _reconstruct_semantic_table(
             _source_join=join_op,
         )
 
-    marked_leaf = _find_marked_leaf(xorq_expr, metadata.get("name"))
+    marked_leaf = _find_marked_leaf(
+        xorq_expr if context.tagged_expr is None else context.tagged_expr, metadata.get("name")
+    )
     return bsl_expr.SemanticModel(
         table=(
             marked_leaf

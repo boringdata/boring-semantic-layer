@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from attrs import frozen
+from attrs import evolve, field, frozen
 
 from .freeze import list_to_tuple, thaw, thaw_shallow
 
@@ -23,6 +23,13 @@ class BSLSerializationContext:
     """Configuration context threaded through serialization/deserialization."""
 
     version: str = SCHEMA_VERSION
+    #: The whole tagged expression being reconstructed. Leaf markers are
+    #: looked up there, not in the part of the plan a join split off: a
+    #: pre-aggregated plan places a model's table outside its join side.
+    tagged_expr: Any = field(default=None, eq=False, repr=False)
+
+    def reading(self, tagged_expr) -> BSLSerializationContext:
+        return evolve(self, tagged_expr=tagged_expr)
 
     def deserialize_expr(self, struct_data: Any, label: str) -> Any:
         """Deserialize a structured expression.

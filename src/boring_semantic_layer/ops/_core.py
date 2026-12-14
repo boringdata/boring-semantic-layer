@@ -3619,16 +3619,7 @@ class SemanticAggregateOp(Relation):
 
         if plan is not None:
             leaves = _join_leaves(join_op, needed_tables) if needed_tables else None
-            agg_specs = {column: plan.on_join(column, leaves) for column in plan.reductions}
-            result = _compile_aggregation(
-                tbl,
-                list(self.keys),
-                agg_specs,
-                dict(plan.calcs),
-                known_measures=frozenset(agg_specs) | frozenset(plan.calcs),
-                requested_measures=list(dict.fromkeys(plan.outputs.values())),
-            )
-            return plan.finish(result)
+            return plan.finish(plan.aggregate(tbl, self.keys, leaves))
 
         scope = (
             ColumnScope(_tbl=tbl)
@@ -5623,12 +5614,15 @@ def _aggregated_models(node) -> set[str]:
 
 
 def _join_leaves(
-    join_op: SemanticJoinOp, parent_requirements: dict[str, set[str]] | None = None
+    join_op: SemanticJoinOp,
+    parent_requirements: dict[str, set[str]] | None = None,
+    lineage: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, JoinLeaf]:
     """Every named model of ``join_op`` with its columns on the flattened join.
 
     With ``parent_requirements``, the models left by the join's pruning,
-    with their columns on the pruned join. A single model (a join without
+    with their columns on the pruned join. ``lineage`` is the join's column
+    lineage when the caller already has it. A single model (a join without
     its deferred models) is its own only leaf.
     """
     if not isinstance(join_op, SemanticJoinOp):
@@ -5639,7 +5633,8 @@ def _join_leaves(
         dims = _get_field_dict(join_op, "dimensions")
         return {name: JoinLeaf(name, join_op, columns, dims, "root")}
     info = _collect_join_tree_info(join_op)
-    lineage, _columns = _build_join_column_lineage(join_op, parent_requirements)
+    if lineage is None:
+        lineage, _columns = _build_join_column_lineage(join_op, parent_requirements)
     aggregated = _aggregated_models(join_op)
     leaves = {}
     for name, table_op in info.table_ops.items():

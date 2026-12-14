@@ -873,28 +873,27 @@ def _find_join_provenance(op):
 
 
 def _refused_after_limit(name: str) -> Measure:
-    def refuse(_table):
-        raise ValueError(
-            f"Measure {name!r} belongs to a joined model, but limit() kept an "
-            "arbitrary subset of the joined rows, so it can no longer be "
-            "aggregated over its own model's rows. Apply limit() after "
-            "aggregating, or aggregate an explicit expression over the "
-            "limited rows (e.g. aggregate(n=lambda t: t.count()))."
-        )
-
-    return Measure(expr=refuse, description=f"{name} (unavailable after limit)")
+    return Measure.unavailable(
+        f"Measure {name!r} belongs to a joined model, but limit() kept an "
+        "arbitrary subset of the joined rows, so it can no longer be "
+        "aggregated over its own model's rows. Apply limit() after "
+        "aggregating, or aggregate an explicit expression over the "
+        "limited rows (e.g. aggregate(n=lambda t: t.count())).",
+        description=f"{name} (unavailable after limit)",
+    )
 
 
 def _join_query_as_table(op) -> SemanticTable | None:
     """``as_table()`` of an unaggregated query over a joined model.
 
     The flattened model keeps the join as its provenance, so the join's
-    measures keep their owners and aggregate at their own grain. Filters
-    stay in the chain, where aggregation routes each predicate to the model
-    it reads; ordering stays in the table. After a limit the rows are an
-    arbitrary subset of the joined rows that no model's own rows reproduce:
-    the join's measures then raise, while explicit expressions aggregate the
-    limited rows. Returns ``None`` for any other query.
+    measures keep their owners and aggregate at their own grain. Every
+    filter of the query stays in the chain, where aggregation routes each
+    predicate to the model it reads; every ordering stays in the table.
+    After a limit the rows are an arbitrary subset of the joined rows that
+    no model's own rows reproduce: the join's measures then raise, while
+    explicit expressions aggregate the limited rows. Returns ``None`` for
+    any other query.
     """
     join = _find_join_provenance(op)
     if join is None or _has_prior_aggregate(op):
@@ -904,30 +903,18 @@ def _join_query_as_table(op) -> SemanticTable | None:
         _get_merged_fields(roots, kind, source=op)
         for kind in ("dimensions", "measures", "calc_measures")
     )
-    node, limited = op, False
+    node = op
     while node is not join and not isinstance(node, SemanticTableOp):
-        limited = limited or isinstance(node, SemanticLimitOp)
+        if isinstance(node, SemanticLimitOp):
+            return SemanticModel(
+                table=op.to_untagged(),
+                dimensions=dims,
+                measures={name: _refused_after_limit(name) for name in (*measures, *calcs)},
+                calc_measures={},
+            )
         node = node.source
-    if limited:
-        return SemanticModel(
-            table=op.to_untagged(),
-            dimensions=dims,
-            measures={name: _refused_after_limit(name) for name in (*measures, *calcs)},
-            calc_measures={},
-        )
-    top = op
-    while isinstance(top, SemanticOrderByOp) and isinstance(top.source, SemanticFilterOp):
-        top = top.source
-    if isinstance(top, SemanticFilterOp):
-        return _replace_metadata_preserving_filters(
-            top, dimensions=dims, measures=measures, calc_measures=calcs
-        )
-    return SemanticModel(
-        table=op.to_untagged(),
-        dimensions=dims,
-        measures=measures,
-        calc_measures=calcs,
-        _source_join=join,
+    return _replace_metadata_preserving_filters(
+        op, dimensions=dims, measures=measures, calc_measures=calcs
     )
 
 
@@ -943,9 +930,11 @@ def _replace_metadata_preserving_filters(
     Fanout-safe aggregation discovers both joins and the predicates between a
     join and an aggregate from the semantic operation tree.  Materializing a
     ``SemanticFilterOp`` into a new leaf model erases those predicates.  Peel
-    the contiguous filter chain, update the underlying model metadata, and
-    rebuild the same chain so the planner can still route each predicate to
-    its owning source before pre-aggregation.
+    the contiguous chain of filters and orderings, update the underlying
+    model metadata, and rebuild every filter on top so the planner can still
+    route each predicate to its owning source before pre-aggregation. The
+    orderings, which change no row, sort the underlying table in the order
+    they were written; a filter keeps the rows' order.
     """
     predicates: list[
         tuple[
@@ -956,8 +945,13 @@ def _replace_metadata_preserving_filters(
             Callable | None,
         ]
     ] = []
+    orderings: list[tuple] = []
     source = op
-    while isinstance(source, SemanticFilterOp):
+    while isinstance(source, SemanticFilterOp | SemanticOrderByOp):
+        if isinstance(source, SemanticOrderByOp):
+            orderings.append(source.keys)
+            source = source.source
+            continue
         predicate_source = source.source
         get_dimensions = getattr(predicate_source, "get_dimensions", None)
         predicate_dims = dict(get_dimensions()) if get_dimensions else {}
@@ -986,14 +980,12 @@ def _replace_metadata_preserving_filters(
         source = source.source
 
     source_join = _find_join_provenance(source)
-    if isinstance(source, SemanticTableOp):
-        table = source.table
-        name = source.name
-        description = source.description
-    else:
-        table = source.to_untagged()
-        name = getattr(source, "name", None)
-        description = getattr(source, "description", None)
+    name = getattr(source, "name", None)
+    description = getattr(source, "description", None)
+    ordered = source
+    for keys in reversed(orderings):
+        ordered = SemanticOrderByOp(source=ordered, keys=keys)
+    table = ordered.to_untagged()
 
     rebuilt: SemanticTable = SemanticModel(
         table=table,

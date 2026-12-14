@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 from ibis import _
 
+from boring_semantic_layer._xorq import HAS_XORQ
 from boring_semantic_layer.api import to_semantic_table
 
 # a JOIN b USING (id) has three rows: (1, x, 10), (1, x, 10), (2, y, 20).
@@ -191,12 +192,15 @@ def test_grouped_calc_reads_each_model_at_its_grain(sql, case):
     assert _by_g(model.aggregate("w"), "w") == pytest.approx(expected)
 
 
-def test_filtered_reduction_over_two_models_refuses_unrelated_fan_out(sql):
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_filtered_reduction_over_two_models_refuses_unrelated_fan_out(sql, join):
     c = to_semantic_table(ibis.memtable(C), name="c").with_dimensions(z=_.z)
-    joined = _joined().join_many(c, on="id")
+    joined = _joined(join).join_many(c, on="id")
     # c repeats every a-b row three times for x: over the joined rows,
-    # SUM(b.score) WHERE a.score > 5 is 30 instead of 10.
-    assert sql("SELECT SUM(b.score) FROM a JOIN b USING (id) WHERE a.score > 5") == 30
+    # SUM(b.score) WHERE a.score > 5 is 30 for x instead of 10.
+    query = "SELECT a.g, SUM(b.score) FROM a JOIN b USING (id) {} WHERE a.score > 5 GROUP BY a.g"
+    assert sql(query.format("")) == {"x": 10, "y": 20}
+    assert sql(query.format("JOIN c USING (id)")) == {"x": 30, "y": 20}
     query = joined.with_measures(w=lambda t: t.b.score.sum(where=t.a.score > 5) + t.a.ac)
     with pytest.raises(ValueError, match="fan"):
         query.group_by("a.g").aggregate("w").execute()
@@ -278,3 +282,257 @@ def test_with_measures_on_a_joined_model_reads_the_right_model(measure, filtered
     model = joined.filter(lambda t: t.k > 0) if filtered else joined
     rows = model.with_measures(m=measure).group_by("u.k").aggregate("m").execute()
     assert dict(zip(rows["u.k"], rows["m"], strict=True)) == expected
+
+
+# -- flattening keeps every filter and ordering of the chain ---------------
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize(
+    ("name", "query", "expected"),
+    [
+        ("a.ac", "SELECT COUNT(*) FROM a WHERE id > 1", 1),
+        ("b.braw", "SELECT SUM(score) FROM b WHERE id IN (SELECT id FROM a WHERE id > 1)", 20),
+    ],
+)
+def test_repeated_order_by_after_a_filter_keeps_the_filter(sql, join, name, query, expected):
+    assert sql(query) == expected
+    flat = _joined(join).filter(_["a.id"] > 1).order_by("id").order_by("id").as_table()
+    assert _value(flat.aggregate(name), name) == [expected]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_ordering_after_a_filter_survives_a_later_limit(sql, join):
+    query = (
+        "SELECT MAX(id) FROM (SELECT a.id FROM a JOIN b USING (id) WHERE a.id > 0 "
+        "ORDER BY a.id {} LIMIT 1)"
+    )
+    for key, direction in ((_.id.desc(), "DESC"), (_.id.asc(), "ASC")):
+        expected = sql(query.format(direction))
+        assert expected == (2 if direction == "DESC" else 1)
+        flat = _joined(join).filter(_["a.id"] > 0).order_by(key).as_table()
+        top = flat.limit(1).as_table()
+        assert _value(top.aggregate(mx=lambda t: t.id.max()), "mx") == [expected]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_filters_on_both_sides_of_an_order_by_all_apply(sql, join):
+    assert sql("SELECT SUM(score) FROM b WHERE id > 1 AND id IN (SELECT id FROM a)") == 20
+    assert sql("SELECT COUNT(*) FROM a JOIN b USING (id) WHERE a.id > 1") == 1
+    chain = _joined(join).filter(_.id > 1).order_by("id").filter(_.id > 0)
+    flat = chain.as_table()
+    assert _value(flat.aggregate("b.braw"), "b.braw") == [20]
+    assert _value(flat.aggregate(n=lambda t: t.count()), "n") == [1]
+    declared = chain.with_measures(w=lambda t: t["b.score"].sum())
+    assert _value(declared.aggregate("w"), "w") == [20]
+
+
+# -- a query alias never replaces a stored measure's dependency ------------
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["alias_first", "alias_last"])
+def test_short_alias_of_a_stored_measure_keeps_the_stored_calc_dependency(sql, join, reverse):
+    model = _joined(join).with_measures(v=lambda t: t.braw + 1)
+    aliases = {"braw": lambda t: t.count(), "other": lambda t: t.v}
+    if reverse:
+        aliases = dict(reversed(aliases.items()))
+    assert sql(f"SELECT ({_B_SUM}) + 1") == 31
+    assert sql("SELECT COUNT(*) FROM a JOIN b USING (id)") == 3
+    row = model.aggregate(**aliases).execute().to_dict("records")
+    assert row == [{**dict.fromkeys(aliases), "braw": 3, "other": 31, "v": 31}]
+
+
+# -- a compound measure declared on the join lifts each reduction ----------
+
+
+_COMPOUND = {
+    "sum_plus_count": (
+        lambda t: t.b.score.sum() + t.count(),
+        f"SELECT ({_B_SUM}) + (SELECT COUNT(*) FROM a JOIN b USING (id))",
+        "SELECT g, SUM(score) + MAX(n) FROM (SELECT DISTINCT a.g, b.id, b.score FROM a "
+        "JOIN b USING (id)) JOIN (SELECT g, COUNT(*) n FROM a JOIN b USING (id) GROUP BY g) "
+        "USING (g) GROUP BY g",
+        33,
+        {"x": 12, "y": 21},
+    ),
+    "sum_per_count": (
+        lambda t: t.b.score.sum() / t.count(),
+        f"SELECT ({_B_SUM}) / (SELECT COUNT(*) FROM a JOIN b USING (id))",
+        "SELECT g, SUM(score) / MAX(n) FROM (SELECT DISTINCT a.g, b.id, b.score FROM a "
+        "JOIN b USING (id)) JOIN (SELECT g, COUNT(*) n FROM a JOIN b USING (id) GROUP BY g) "
+        "USING (g) GROUP BY g",
+        10,
+        {"x": 5, "y": 20},
+    ),
+}
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("case", sorted(_COMPOUND))
+def test_compound_join_measure_aggregates_each_reduction_at_its_grain(sql, join, case):
+    # b's own SUM(score) is 30; t.count() counts the 3 joined rows.
+    measure, total_sql, grouped_sql, total, grouped = _COMPOUND[case]
+    assert sql(total_sql) == pytest.approx(total)
+    assert sql(grouped_sql) == pytest.approx(grouped)
+    model = _joined(join).with_measures(w=measure)
+    assert _value(model.aggregate("w"), "w") == pytest.approx([total])
+    assert _by_g(model.group_by("a.g").aggregate("w"), "w") == pytest.approx(grouped)
+
+
+# -- positional column access reads the declaring model's columns ----------
+
+
+P = pd.DataFrame({"id": [1, 2], "score": [10, 40], "last": [100, 900]})
+Q = pd.DataFrame({"id": [1, 2], "last": [90, 80], "score": [60, 50]})
+Z = pd.DataFrame({"id": [1, 1, 2], "z": [1, 2, 3]})
+
+
+@pytest.fixture(scope="module")
+def positional_sql():
+    con = duckdb.connect()
+    for name, df in {"p": P, "q": Q, "zt": Z}.items():
+        con.register(name, df)
+    yield lambda query: dict(con.execute(query).fetchall())
+    con.close()
+
+
+def _p(position):
+    def column(t):
+        return t[t.columns[position]]
+
+    return to_semantic_table(ibis.memtable(P), name="p").with_measures(
+        m=lambda t: column(t).sum(),
+        v=lambda t: column(t).sum() / t.all(column(t).sum()),
+    )
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("name", ["p.m", "p.v"])
+def test_positional_column_in_a_right_model_measure_reads_that_model(positional_sql, join, name):
+    # p.columns[1] is score; on the join, position 1 is q's "last".
+    query = {
+        "p.m": "SELECT q.id, SUM(p.score) FROM q JOIN p USING (id) GROUP BY q.id",
+        "p.v": "SELECT q.id, p.score / SUM(p.score) OVER () FROM q JOIN p USING (id)",
+    }[name]
+    expected = positional_sql(query)
+    assert expected == pytest.approx({"m": {1: 10, 2: 40}, "v": {1: 0.2, 2: 0.8}}[name[2:]])
+    q = to_semantic_table(ibis.memtable(Q), name="q").with_dimensions(id=_.id)
+    rows = getattr(q, join)(_p(1), on="id").group_by("q.id").aggregate(name).execute()
+    assert dict(zip(rows["q.id"], rows[name], strict=True)) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("name", ["p.m", "p.v"])
+def test_positional_column_in_a_root_measure_ignores_joined_columns(positional_sql, join, name):
+    # p.columns[-1] is last; on the join, the last column is zt's "z".
+    query = {
+        "p.m": "SELECT id, last FROM p",
+        "p.v": "SELECT id, last / SUM(last) OVER () FROM p",
+    }[name]
+    expected = positional_sql(query)
+    assert expected == pytest.approx({"m": {1: 100, 2: 900}, "v": {1: 0.1, 2: 0.9}}[name[2:]])
+    zt = to_semantic_table(ibis.memtable(Z), name="zt").with_dimensions(z=_.z)
+    p = _p(-1).with_dimensions(id=_.id)
+    rows = getattr(p, join)(zt, on="id").group_by("p.id").aggregate(name).execute()
+    assert dict(zip(rows["p.id"], rows[name], strict=True)) == pytest.approx(expected)
+
+
+# -- a measure's owner is the model that declared it, whatever its name ----
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_right_model_with_a_dotted_name_owns_its_measures(sql, join):
+    right = to_semantic_table(ibis.memtable(B), name="d.foo").with_measures(fee=_.score.sum())
+    joined = getattr(_a(), join)(right, on="id")
+    expected = sql(f"SELECT g, SUM(score) FROM ({_B_ROWS}) GROUP BY g")
+    assert expected == {"x": 10, "y": 20}
+    assert _by_g(joined.group_by("a.g").aggregate("fee"), "fee") == expected
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_output_alias_cannot_collide_with_a_generated_column(sql, join):
+    assert sql("SELECT COUNT(*) FROM a JOIN b USING (id)") == 3
+    assert sql("SELECT SUM(a.score) FROM a JOIN b USING (id)") == 18
+    aliases = {"b.braw": lambda t: t.count(), "__bsl_out_b_braw": lambda t: t.score.sum()}
+    row = _joined(join).aggregate(**aliases).execute().to_dict("records")
+    assert row == [{"b.braw": 3, "__bsl_out_b_braw": 18}]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_limited_flattened_join_serializes_and_still_refuses(sql, join):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    restored = from_tagged(to_tagged(_joined(join).limit(1).as_table()))
+    with pytest.raises(ValueError, match="limit"):
+        restored.aggregate("b.braw").execute()
+    assert sql("SELECT COUNT(*) FROM (SELECT * FROM a JOIN b USING (id) LIMIT 1)") == 1
+    assert _value(restored.aggregate(n=lambda t: t.count()), "n") == [1]
+
+
+_QUERIES = {
+    "stored": (lambda j: j.aggregate("b.braw"), "b.braw", _B_SUM, 30),
+    "declared": (
+        lambda j: j.with_measures(w=lambda t: t["b.score"].sum() * 2).aggregate("w"),
+        "w",
+        f"SELECT 2 * ({_B_SUM})",
+        60,
+    ),
+    "compound": (
+        lambda j: j.with_measures(w=lambda t: t.a.score.sum() + t.count()).aggregate("w"),
+        "w",
+        "SELECT (SELECT SUM(score) FROM a) + (SELECT COUNT(*) FROM a JOIN b USING (id))",
+        21,
+    ),
+}
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("case", sorted(_QUERIES))
+def test_serialized_query_recovers_each_model_table(sql, join, case):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    query, name, expected_sql, expected = _QUERIES[case]
+    assert sql(expected_sql) == expected
+    restored = from_tagged(to_tagged(query(_joined(join))))
+    assert _value(restored, name) == [expected]
+
+
+@pytest.mark.parametrize(("name", "expected"), [("a.ac", 3), ("b.bc", 2)])
+def test_cross_join_aggregates_each_model_on_its_own_rows(sql, name, expected):
+    query = {"a.ac": "SELECT COUNT(*) FROM a", "b.bc": "SELECT COUNT(*) FROM b"}[name]
+    assert sql(query) == expected
+    assert sql("SELECT COUNT(*) FROM a CROSS JOIN b") == 6
+    assert _value(_a().join_cross(_b()).aggregate(name), name) == [expected]
+
+
+_COUNTS = {
+    "a.ac": "SELECT COUNT(*) FROM a",
+    "b.bc": "SELECT COUNT(*) FROM b WHERE id IN (SELECT id FROM a)",
+    "cnt": "SELECT COUNT(*) FROM a JOIN b USING (id)",
+}
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_counts_of_each_model_and_of_the_joined_rows_on_plain_ibis(sql, join):
+    assert {name: sql(query) for name, query in _COUNTS.items()} == {"a.ac": 3, "b.bc": 2, "cnt": 3}
+    con = ibis.duckdb.connect()
+    a = to_semantic_table(con.create_table("a", A), name="a").with_measures(ac=_.count())
+    b = to_semantic_table(con.create_table("b", B), name="b").with_measures(bc=_.count())
+    row = getattr(a, join)(b, on="id").aggregate("a.ac", "b.bc", cnt=lambda t: t.count())
+    assert row.execute().to_dict("records") == [{"a.ac": 3, "b.bc": 2, "cnt": 3}]
+
+
+@pytest.mark.xfail(
+    HAS_XORQ,
+    reason="xorq's DataFusion join_selection rule reports a schema mismatch; pre-existing on main",
+    raises=ValueError,
+    strict=True,
+)
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_counts_of_each_model_and_of_the_joined_rows(sql, join):
+    assert {name: sql(query) for name, query in _COUNTS.items()} == {"a.ac": 3, "b.bc": 2, "cnt": 3}
+    row = _joined(join).aggregate("a.ac", "b.bc", cnt=lambda t: t.count()).execute()
+    assert row.to_dict("records") == [{"a.ac": 3, "b.bc": 2, "cnt": 3}]

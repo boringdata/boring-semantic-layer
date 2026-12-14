@@ -162,6 +162,9 @@ class JoinScope:
 
     @property
     def columns(self):
+        """The columns a positional read sees: ``home``'s own, in its order."""
+        if self._home is not None:
+            return list(self._leaves[self._home].columns)
         return self._tbl.columns
 
     def leaf_scope(self, model: str) -> LeafScope:

@@ -30,12 +30,15 @@ from typing import Any
 from .._xorq import FrozenDict
 from ..calc_analyzer import _walk as _walk_calc_expr
 from ..calc_compiler import _to_op, evaluate_calc_lambda, lift_inline_reductions
+from ..fieldref import suffix_matches
 from ..measure_scope import MeasureScope
 from ._core import (
     CalcMeasure,
     Measure,
     _AggregationPlan,
+    _build_join_column_lineage,
     _classify_measure,
+    _compile_aggregation,
     _detect_bare_name_lambda,
     _get_field_dict,
     _get_merged_fields,
@@ -68,6 +71,11 @@ def _is_field(node, rel) -> bool:
 
 def _is_ibis_value(value) -> bool:
     return hasattr(value, "op") and callable(value.op)
+
+
+def _is_reduction(value) -> bool:
+    """Whether ``value`` is one reduction (of either ibis flavor)."""
+    return any(cls.__name__ == "Reduction" for cls in type(_to_op(value)).__mro__)
 
 
 def _measure_column(scope, name: str):
@@ -117,7 +125,8 @@ def _calc_over_columns(expr, vt, totals_vt, calc: CalcMeasure) -> CalcMeasure:
 
 @dataclass(frozen=True)
 class OwnerPlan:
-    joined: Any
+    joined: Any  # the full flattened join
+    lineage: Mapping[str, Mapping[str, str]]  # model -> raw column -> name on ``joined``
     leaves: Mapping[str, JoinLeaf]
     reductions: Mapping[str, Reduction]
     calcs: Mapping[str, CalcMeasure]
@@ -127,7 +136,7 @@ class OwnerPlan:
     @property
     def needs_preaggregation(self) -> bool:
         """Whether any reduction must not run on the joined rows."""
-        if any(leaf.cardinality == "many" for leaf in self.leaves.values()):
+        if any(leaf.cardinality in ("many", "cross") for leaf in self.leaves.values()):
             return True
         return any(
             r.owner is not None and self.leaves[r.owner].cardinality != "root"
@@ -196,6 +205,18 @@ class OwnerPlan:
             group_by_cols=self.keys,
         )
 
+    def aggregate(self, tbl, keys, leaves: Mapping[str, JoinLeaf] | None = None):
+        """Every column of the plan over ``tbl``, which holds the join's columns (see ``on_join``)."""
+        plan = self.aggregation_plan(lambda column: self.on_join(column, leaves))
+        return _compile_aggregation(
+            tbl,
+            list(keys),
+            dict(plan.agg_specs),
+            dict(plan.calc_specs),
+            known_measures=frozenset(plan.agg_specs) | frozenset(plan.calc_specs),
+            requested_measures=list(plan.requested_measures),
+        )
+
     def finish(self, result):
         """Name the plan's columns as requested."""
         columns = [result[k] for k in self.keys]
@@ -213,10 +234,27 @@ class OwnerPlan:
 _RESERVED_PREFIX = "__bsl_out_"
 
 
+def _declaration(field):
+    """What identifies a stored field: a calculated measure's copies share its expression."""
+    return field.expr if isinstance(field, CalcMeasure) else field
+
+
+def _declarations(leaves: Mapping[str, JoinLeaf]) -> dict[tuple[str, int], list]:
+    """Each measure the join's models declared, to ``(model, name on the join)``."""
+    declared: dict[tuple[str, int], list] = {}
+    for key, leaf in leaves.items():
+        for kind in ("measures", "calc_measures"):
+            for short, field in _get_field_dict(leaf.op, kind).items():
+                entry = (key, f"{leaf.name}.{short}" if leaf.name else short)
+                declared.setdefault((kind, id(_declaration(field))), []).append(entry)
+    return declared
+
+
 class _PlanBuilder:
     def __init__(self, op, join_op, all_roots):
         self.keys = tuple(op.keys)
-        self.leaves = _join_leaves(join_op)
+        self.lineage, _columns = _build_join_column_lineage(join_op)
+        self.leaves = _join_leaves(join_op, lineage=self.lineage)
         self.joined = join_op.to_untagged(parent_requirements=None)
         self.base = dict(_get_merged_fields(all_roots, "measures"))
         self.stored_calcs = dict(_get_merged_fields(all_roots, "calc_measures"))
@@ -226,23 +264,28 @@ class _PlanBuilder:
             for name, leaf in self.leaves.items()
             for physical in leaf.columns.values()
         }
+        self.declared = _declarations(self.leaves)
         self.reductions: dict[str, Reduction] = {}
         self.calcs: dict[str, CalcMeasure] = {}
         self.local: list[str] = []
+        self.requested: frozenset[str] = frozenset()
         self.resolving: set[str] = set()
 
     # -- names ---------------------------------------------------------
 
+    def stored_names(self) -> frozenset[str]:
+        return frozenset(self.base) | frozenset(self.stored_calcs) | frozenset(self.keys)
+
     def known(self) -> frozenset[str]:
-        return (
-            frozenset(self.base)
-            | frozenset(self.stored_calcs)
-            | frozenset(self.local)
-            | frozenset(self.keys)
-        )
+        return self.stored_names() | frozenset(self.local)
 
     def in_use(self) -> frozenset[str]:
-        return self.known() | frozenset(self.reductions) | frozenset(self.calcs)
+        return self.known() | frozenset(self.reductions) | frozenset(self.calcs) | self.requested
+
+    def names_stored(self, name: str) -> bool:
+        """Whether ``name``, qualified or short, names a stored measure."""
+        stored = (*self.base, *self.stored_calcs)
+        return name in stored or bool(suffix_matches(name, stored))
 
     def dtype(self, name: str):
         reduction = self.reductions.get(name)
@@ -258,18 +301,17 @@ class _PlanBuilder:
         return "float64"
 
     def stored_home(self, name: str, kind: str) -> str | None:
-        """The model that declared stored field ``name``, if one of the join's models did."""
-        model, dot, short = name.partition(".")
-        leaf = self.leaves.get(model) if dot else None
-        if leaf is None:
-            return None
+        """The model that declared stored field ``name``, if one of the join's models did.
+
+        A declaration is the same object on its model and on the join (a
+        calculated measure keeps its expression), whatever the names. A
+        declaration shared by several models is theirs under its own name.
+        """
         value = (self.base if kind == "measures" else self.stored_calcs)[name]
-        declared = _get_field_dict(leaf.op, kind).get(short)
-        if declared is value:
-            return model
-        if kind == "calc_measures" and isinstance(declared, CalcMeasure):
-            return model if declared.expr is getattr(value, "expr", None) else None
-        return None
+        homes = self.declared.get((kind, id(_declaration(value))), ())
+        if len(homes) > 1:
+            homes = [(leaf, merged) for leaf, merged in homes if merged == name]
+        return homes[0][0] if len(homes) == 1 else None
 
     # -- reads and owners ------------------------------------------------
 
@@ -313,7 +355,7 @@ class _PlanBuilder:
         if name in self.reductions or name in self.calcs or name in self.resolving:
             return
         if name in self.base:
-            self.reductions[name] = self.stored_reduction(name, self.base[name])
+            self.add_measure(name, self.base[name])
         elif name in self.stored_calcs:
             calc = self.stored_calcs[name]
             if isinstance(calc, CalcMeasure):
@@ -325,16 +367,31 @@ class _PlanBuilder:
                 finally:
                     self.resolving.discard(name)
 
-    def stored_reduction(self, name: str, measure: Measure) -> Reduction:
+    def add_measure(self, name: str, measure: Measure) -> None:
+        """Add stored base measure ``name``.
+
+        A measure one model declared is one reduction over that model's rows.
+        One declared on the join is evaluated in the join's namespace; each
+        reduction it combines aggregates the rows of the one model it reads
+        (the joined rows when it reads none), like a calculation's.
+        """
         owner = self.stored_home(name, "measures")
-        if owner is None:
-            scope = JoinScope(self.joined, self.leaves, self.joined, dims=self.dims)
-            value = measure(scope)
-            if not _is_ibis_value(value):
-                raise ValueError(
-                    f"Measure {name!r} declared on the join must be an ibis reduction."
-                )
-            return self.joined_reduction(name, value, check_fan_out=True)
+        if owner is not None:
+            self.reductions[name] = self.owned_reduction(owner, measure)
+            return
+        fn = in_join_namespace(measure.expr, self.leaves, dims=self.dims)
+        expr, vt, totals_vt = evaluate_calc_lambda(fn, self.joined, frozenset())
+        if not _is_ibis_value(expr):
+            raise ValueError(f"Measure {name!r} declared on the join must be an ibis reduction.")
+        if _is_reduction(expr):
+            self.reductions[name] = self.joined_reduction(name, expr, check_fan_out=True)
+            return
+        calc = CalcMeasure(
+            expr=measure.expr, description=measure.description, metadata=measure.metadata
+        )
+        self.calcs[name] = self.lift_reductions(name, calc, expr, vt, totals_vt, home=None)
+
+    def owned_reduction(self, owner: str, measure: Measure) -> Reduction:
         leaf = self.leaves[owner]
         if getattr(measure, "requires_unnest", ()):
             return Reduction(owner=owner, reads=frozenset({owner}), measure=measure)
@@ -355,8 +412,10 @@ class _PlanBuilder:
         (``joined_rows``), and else the rows of the one model they read.
         """
         fn = in_join_namespace(calc.expr, self.leaves, home=home, dims=self.dims)
-        priority = frozenset(calc.prefer_known) | frozenset(self.local)
-        known = self.known()
+        # A stored calculation reads stored measures, never the query's aliases.
+        local = frozenset(self.local) if joined_rows else frozenset()
+        known = self.stored_names() | local
+        priority = frozenset(calc.prefer_known) | local
         expr, vt, totals_vt = evaluate_calc_lambda(
             fn, self.joined, known, dict.fromkeys(known, "float64"), priority
         )
@@ -364,6 +423,12 @@ class _PlanBuilder:
             self.need(ref)
         schema = {n: self.dtype(n) for n in known}
         expr, vt, totals_vt = evaluate_calc_lambda(fn, self.joined, known, schema, priority)
+        return self.lift_reductions(name, calc, expr, vt, totals_vt, home, joined_rows)
+
+    def lift_reductions(
+        self, name, calc, expr, vt, totals_vt, home: str | None, joined_rows: bool = False
+    ) -> CalcMeasure:
+        """Add each reduction ``expr`` reads from the join as a column; ``calc`` combines them."""
         expr, vt, totals_vt, lifted = lift_inline_reductions(
             expr,
             vt,
@@ -389,7 +454,7 @@ class _PlanBuilder:
     # -- the request -----------------------------------------------------------
 
     def inline_column(self, alias: str) -> str:
-        if alias not in self.base and alias not in self.stored_calcs:
+        if not self.names_stored(alias):
             return alias
         column = _RESERVED_PREFIX + re.sub(r"[^0-9A-Za-z_]", "_", alias)
         while column in self.in_use():
@@ -417,6 +482,7 @@ class _PlanBuilder:
         return column
 
     def build(self, aggs) -> OwnerPlan:
+        self.requested = frozenset(aggs)
         outputs: dict[str, str] = {}
         for alias, wrapped in aggs.items():
             fn = _unwrap(wrapped)
@@ -431,6 +497,7 @@ class _PlanBuilder:
                 outputs[alias] = self.inline(alias, fn)
         return OwnerPlan(
             joined=self.joined,
+            lineage=self.lineage,
             leaves=self.leaves,
             reductions=self.reductions,
             calcs=self.calcs,

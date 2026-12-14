@@ -251,7 +251,7 @@ def from_tagged(tagged_expr, context: BSLSerializationContext | None = None):
         if not metadata:
             raise ValueError("No BSL metadata found in tagged expression")
 
-        return reconstruct_bsl_operation(metadata, tagged_expr, context)
+        return reconstruct_bsl_operation(metadata, tagged_expr, context.reading(tagged_expr))
 
     result = do_convert()
 

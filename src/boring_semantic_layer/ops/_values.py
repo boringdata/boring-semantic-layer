@@ -242,6 +242,22 @@ class Measure:
         _reject_bool_resolution(result, self.expr)
         return result
 
+    @classmethod
+    def unavailable(cls, reason: str, description: str | None = None) -> Measure:
+        """A measure that raises ``reason`` instead of aggregating.
+
+        The reason is the measure's metadata, so a serialized model keeps it.
+        """
+
+        def refuse(_table):
+            raise ValueError(reason)
+
+        return cls(expr=refuse, description=description, metadata={"unavailable": reason})
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        return self.metadata.get("unavailable")
+
     @property
     def locality(self) -> str | None:
         """Derive locality from requires_unnest (most nested level)."""

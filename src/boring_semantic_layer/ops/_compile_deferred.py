@@ -10,7 +10,6 @@ from ._core import (
     SemanticJoinOp,
     SemanticTableOp,
     _augment_dimensions_with_raw_columns,
-    _compile_aggregation,
     _DeferrableJoin,
     _filter_scope,
     _get_merged_fields,
@@ -119,16 +118,7 @@ def to_untagged_with_deferred_joins(
 
     # The plan's reductions read only the core models (deferral requires
     # it); the core join may name their colliding columns differently.
-    agg_specs = {column: plan.on_join(column, core_leaves) for column in plan.reductions}
-    result = _compile_aggregation(
-        core_tbl,
-        core_group_keys,
-        agg_specs,
-        dict(plan.calcs),
-        known_measures=frozenset(agg_specs) | frozenset(plan.calcs),
-        requested_measures=None,
-        is_post_agg=False,
-    )
+    result = plan.aggregate(core_tbl, core_group_keys, core_leaves)
 
     # --- 3. LEFT JOIN deferred dimension tables ---
     for d in deferrable:

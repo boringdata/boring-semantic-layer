@@ -20,7 +20,6 @@ from ._core import (
     _attach_dim_column,
     _augment_dimensions_with_raw_columns,
     _base_rel_key,
-    _build_join_column_lineage,
     _compile_evaluated_measure_table,
     _compile_exact_measure_table,
     _exact_filter_fields,
@@ -103,13 +102,15 @@ def _build_scope(
     join_op,
     join_tree_info,
     filters: list | None,
-    owners,
+    owner_plan,
 ) -> _PreaggScope:
     """Prologue + phase 1: metadata merge, joined-table build, filter application.
 
-    ``owners`` are the models the owner plan's reductions aggregate
-    (``None`` for the joined rows).
+    The owner plan holds the full join and its column lineage, and says
+    which models' rows its reductions aggregate (``None`` for the joined
+    rows).
     """
+    owners = {reduction.owner for reduction in owner_plan.reductions.values()}
     root_names = {
         name
         for name, cardinality in join_tree_info.table_cardinalities.items()
@@ -137,7 +138,7 @@ def _build_scope(
     merged_base_measures = _get_merged_fields(all_roots, "measures")
     merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
     group_by_cols = list(op.keys)
-    join_column_lineage, _joined_column_names = _build_join_column_lineage(join_op)
+    join_column_lineage = owner_plan.lineage
     wrapper_local_dimensions = {
         name: dimension
         for name, dimension in _join_wrapper_local_dimensions(all_roots).items()
@@ -145,49 +146,34 @@ def _build_scope(
     }
     wrapper_dimension_owners: dict[str, str | None] = {}
 
-    # --- 1. Try to build the full joined table (for scope / dim bridge) ---
+    # --- 1. The full joined table (for scope / dim bridge) ---
     # Pre-agg needs all tables for dimension bridges — no pruning here.
-    try:
-        joined_base_tbl = join_op.to_untagged(parent_requirements=None)
-    except Exception:
-        joined_base_tbl = None
-        tbl = None  # chasm / column collision – work without full join
-
-    if joined_base_tbl is not None:
-        if wrapper_local_dimensions:
-            wrapper_dimension_owners, wrapper_dimension_errors = (
-                _infer_join_wrapper_dimension_owners(
-                    wrapper_local_dimensions,
-                    joined_base_tbl,
-                    merged_dimensions,
-                    join_column_lineage,
-                )
-            )
-            if wrapper_dimension_errors:
-                details = "; ".join(
-                    f"{name!r}: {reason}"
-                    for name, reason in sorted(wrapper_dimension_errors.items())
-                )
-                raise ValueError(
-                    "Cannot source-preaggregate by join-wrapper dimension(s) "
-                    f"because their row-level lineage is not reproducible: {details}. "
-                    "Define each dimension on one owning semantic model before "
-                    "joining, or aggregate the joined rows explicitly."
-                )
-        try:
-            tbl = _mutate_dimensions_with_dependencies(
-                joined_base_tbl,
-                [k for k in op.keys if k in merged_dimensions],
-                merged_dimensions,
-            )
-        except Exception:
-            tbl = None  # dimension materialization fallback
-
-    if joined_base_tbl is None and wrapper_local_dimensions:
-        raise ValueError(
-            "Cannot source-preaggregate by a join-wrapper dimension because "
-            "the flattened join is unavailable for source-lineage analysis."
+    joined_base_tbl = owner_plan.joined
+    if wrapper_local_dimensions:
+        wrapper_dimension_owners, wrapper_dimension_errors = _infer_join_wrapper_dimension_owners(
+            wrapper_local_dimensions,
+            joined_base_tbl,
+            merged_dimensions,
+            join_column_lineage,
         )
+        if wrapper_dimension_errors:
+            details = "; ".join(
+                f"{name!r}: {reason}" for name, reason in sorted(wrapper_dimension_errors.items())
+            )
+            raise ValueError(
+                "Cannot source-preaggregate by join-wrapper dimension(s) "
+                f"because their row-level lineage is not reproducible: {details}. "
+                "Define each dimension on one owning semantic model before "
+                "joining, or aggregate the joined rows explicitly."
+            )
+    try:
+        tbl = _mutate_dimensions_with_dependencies(
+            joined_base_tbl,
+            [k for k in op.keys if k in merged_dimensions],
+            merged_dimensions,
+        )
+    except Exception:
+        tbl = None  # dimension materialization fallback
 
     if tbl is not None:
         _reject_unresolvable_group_keys(op.keys, merged_dimensions, tbl, all_roots)
@@ -1011,7 +997,6 @@ def _attach_deferred_count_distincts(scope: _PreaggScope, acc: _PreaggAccumulato
     _deferred_count_distincts = acc.deferred_count_distincts
     group_by_cols = scope.group_by_cols
     tbl = scope.tbl
-    join_op = scope.join_op
     join_tree_info = scope.join_tree_info
     # --- 5b. Compute deferred COUNT DISTINCT measures ---
     # COUNT DISTINCT cannot be re-aggregated from per-key partial counts.
@@ -1022,7 +1007,7 @@ def _attach_deferred_count_distincts(scope: _PreaggScope, acc: _PreaggAccumulato
     # ``id``), and can count an unmatched left key as a right-side value.
     if _deferred_count_distincts:
         cd_parts: list = []
-        join_column_lineage, _joined_columns = _build_join_column_lineage(join_op)
+        join_column_lineage = scope.join_column_lineage
         for mname, (
             src_tbl_name,
             _short,
@@ -1366,8 +1351,7 @@ def to_untagged_with_preagg(
     owner plan's reductions aggregates its owner's rows; one with no owner
     aggregates the joined rows.
     """
-    owners = {reduction.owner for reduction in owner_plan.reductions.values()}
-    scope = _build_scope(op, all_roots, join_op, join_tree_info, filters, owners)
+    scope = _build_scope(op, all_roots, join_op, join_tree_info, filters, owner_plan)
     raw_tables, filter_owners = _resolve_filter_ownership(scope)
     filter_legs = _split_cross_table_legs(scope, raw_tables, filter_owners)
     plan = owner_plan.aggregation_plan(owner_plan.on_join)

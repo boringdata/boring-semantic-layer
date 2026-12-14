@@ -304,18 +304,14 @@ def test_join_one_aggregate_query_round_trips(plain_tables):
     pd.testing.assert_frame_equal(direct, recovered)
 
 
-def test_join_many_aggregate_query_fails_loud_not_silently_wrong(plain_tables):
-    """A fan-out leg under an aggregated, tagged query cannot be recovered today.
+def test_join_many_aggregate_query_round_trips(plain_tables):
+    """A fan-out leg under an aggregated, tagged query is recovered from its marker.
 
     Pre-agg compilation for ``join_many`` rewrites the join into a decomposed
     tree of partial-aggregate/key-bridge joins with no single ``JoinChain``
     corresponding to the original leaves, so ``_split_join_expr`` cannot
-    isolate each leg from the fully-compiled, tagged expression.
-    ``_validate_join_leaf`` catches the resulting mismatch and raises —
-    this pins that the failure stays LOUD (a clear, actionable error) rather
-    than regressing into silently wrong numbers. Tagging the un-aggregated
-    join, or the bare model, is unaffected (see the other tests in this
-    file) and is the supported workaround.
+    isolate each leg. Each leaf's marker is looked up in the whole tagged
+    expression instead, so every model gets back its own authored table.
     """
     accounts, customers, transactions = _build_plain_model(plain_tables)
     joined = accounts.join_one(customers, on=lambda a, c: a.customer_id == c.customer_id).join_many(
@@ -323,10 +319,24 @@ def test_join_many_aggregate_query_fails_loud_not_silently_wrong(plain_tables):
     )
     query = joined.group_by("customers.state").aggregate("transactions.total_amount")
 
-    assert query.to_untagged().execute() is not None  # the direct query itself is fine
-
-    with pytest.raises(ValueError, match="Round-trip could not recover"):
+    direct = query.to_untagged().execute().sort_values("customers.state").reset_index(drop=True)
+    recovered = (
         from_tagged(to_tagged(query))
+        .to_untagged()
+        .execute()
+        .sort_values("customers.state")
+        .reset_index(drop=True)
+    )
+    pd.testing.assert_frame_equal(direct, recovered)
+    expected = (
+        plain_tables["transactions"]
+        .merge(plain_tables["accounts"], on="account_id")
+        .merge(plain_tables["customers"], on="customer_id")
+        .groupby("state")["amount"]
+        .sum()
+    )
+    totals = zip(recovered["customers.state"], recovered["transactions.total_amount"], strict=True)
+    assert dict(totals) == pytest.approx(expected.to_dict())
 
 
 # ---------------------------------------------------------------------------

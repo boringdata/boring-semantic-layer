@@ -357,6 +357,10 @@ def serialize_measures(measures: Mapping[str, Any]) -> Result[dict, Exception]:
                 "description": meas.description,
                 "requires_unnest": list(meas.requires_unnest),
             }
+            unavailable = getattr(meas, "unavailable_reason", None)
+            if unavailable is not None:
+                meas_metadata[name] = {**entry, "unavailable": unavailable}
+                continue
             original = getattr(meas, "original_expr", None)
             struct_result = (
                 expr_to_structured(original)

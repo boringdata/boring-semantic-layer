@@ -81,7 +81,7 @@ def from_tag_node(tag_node):
     ``.query()`` calls against it.
     """
     expr = tag_node.to_expr()
-    ctx = BSLSerializationContext()
+    ctx = BSLSerializationContext(tagged_expr=expr)
     # extract_xorq_metadata returns a shallow dict whose values are still
     # frozen tuple-of-pairs; thaw each value so we can descend via plain
     # dict lookups.
