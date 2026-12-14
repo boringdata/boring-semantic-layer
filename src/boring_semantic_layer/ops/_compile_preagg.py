@@ -665,7 +665,7 @@ def _preaggregate_sources(
         table_calcs = _get_field_dict(table_op, "calc_measures")
         table_dims = _get_field_dict(table_op, "dimensions")
         raw_columns = set(raw_tbl.columns)
-        local_raw_cols = frozenset(raw_columns)
+        local_raw_cols = tuple(raw_tbl.columns)
         local_blocked = frozenset(table_measures) | frozenset(table_calcs)
 
         def _wrap_for_leaf(

@@ -3014,7 +3014,7 @@ def _infer_join_wrapper_measure_owner(
             )
             scoped_tbl = _RootLexicalScope(
                 raw_tbl,
-                frozenset(raw_tbl.columns),
+                tuple(raw_tbl.columns),
                 table_dims,
                 blocked_dims=table_blocked,
                 prefix=table_name,
@@ -4058,7 +4058,7 @@ class SemanticJoinOp(Relation):
                 )
                 scoped_leaf = _RootLexicalScope(
                     table_ibis,
-                    frozenset(table_ibis.columns),
+                    tuple(table_ibis.columns),
                     leaf_dims,
                     blocked_dims=leaf_blocked,
                     prefix=table_name,
@@ -5469,7 +5469,7 @@ def _build_root_column_renames(
 def _wrap_dimension_for_root(
     dimension: Dimension,
     dim_name: str,
-    raw_columns: frozenset[str],
+    raw_columns: tuple[str, ...],
     root_dims: Mapping[str, Any],
     column_renames: Mapping[str, str],
 ) -> Dimension:
@@ -5499,7 +5499,7 @@ def _wrap_dimension_for_root(
 
 def _wrap_measure_for_root(
     measure: Measure,
-    raw_columns: frozenset[str],
+    raw_columns: tuple[str, ...],
     root_dims: Mapping[str, Any],
     column_renames: Mapping[str, str],
     blocked_dims: frozenset[str],
@@ -5578,7 +5578,7 @@ def _qualify_calc_measure_for_root(
     qualified_dependencies = frozenset(qualify(name) for name in calc.depends_on)
     qualified_preferred = frozenset(qualify(name) for name in calc.prefer_known)
     qualified_preferred |= qualified_dependencies
-    raw_columns = frozenset(getattr(getattr(root, "table", None), "columns", ()))
+    raw_columns = tuple(getattr(getattr(root, "table", None), "columns", ()))
     root_dims = _get_field_dict(root, "dimensions")
     renames = dict(column_renames or {})
 
@@ -5595,6 +5595,7 @@ def _qualify_calc_measure_for_root(
             _dims,
             _renames,
             blocked_dims=_blocked,
+            include_dims_in_columns=True,
         )
 
     return CalcMeasure(
@@ -5652,7 +5653,7 @@ def _merge_fields_with_prefixing(
         fields_dict = field_accessor(root)
         is_leaf_root = bool(root_name) and getattr(root, "_source_join", None) is None
         if is_leaf_root:
-            raw_cols = frozenset(getattr(getattr(root, "table", None), "columns", ()))
+            raw_cols = tuple(getattr(getattr(root, "table", None), "columns", ()))
             root_dims = _get_field_dict(root, "dimensions")
             root_meas_names = frozenset(_get_field_dict(root, "measures")) | frozenset(
                 _get_field_dict(root, "calc_measures")
