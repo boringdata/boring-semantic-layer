@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from boring_semantic_layer._xorq import HAS_XORQ
 from boring_semantic_layer.profile import (
     ProfileError,
     get_connection,
@@ -272,3 +273,86 @@ missing_file_db:
         error_msg = str(exc_info.value)
         assert "Failed to load parquet file" in error_msg
         assert "my_table" in error_msg
+
+
+class TestPlainIbisFallback:
+    """Test fallback to plain ibis when xorq does not support a backend (#274)."""
+
+    def test_unknown_xorq_backend_falls_back_to_plain_ibis(self, monkeypatch):
+        """XorqProfile raising ValueError('Unknown backend ...') must fall back to ibis."""
+        import types
+
+        import ibis
+
+        captured = {}
+        fake_con = object()
+
+        def fake_connect(**kwargs):
+            captured.update(kwargs)
+            return fake_con
+
+        monkeypatch.setitem(ibis.__dict__, "bigquery", types.SimpleNamespace(connect=fake_connect))
+        monkeypatch.setenv("BQ_PROJECT", "my-gcp-project")
+
+        con = get_connection(
+            {
+                "type": "bigquery",
+                "project_id": "${BQ_PROJECT}",
+                "dataset_id": "analytics",
+            }
+        )
+        assert con is fake_con
+        assert captured == {"project_id": "my-gcp-project", "dataset_id": "analytics"}
+
+    def test_list_kwargs_reach_plain_ibis_unchanged(self, monkeypatch):
+        """List profile kwargs reach plain ibis connect() unchanged on fallback."""
+        import types
+
+        import ibis
+
+        captured = {}
+        fake_con = object()
+
+        def fake_connect(**kwargs):
+            captured.update(kwargs)
+            return fake_con
+
+        monkeypatch.setitem(ibis.__dict__, "bigquery", types.SimpleNamespace(connect=fake_connect))
+
+        con = get_connection(
+            {
+                "type": "bigquery",
+                "project_id": "proj",
+                "scopes": ["https://www.googleapis.com/auth/bigquery"],
+            }
+        )
+        assert con is fake_con
+        assert captured["scopes"] == ["https://www.googleapis.com/auth/bigquery"]
+
+    @pytest.mark.skipif(not HAS_XORQ, reason="requires xorq")
+    def test_list_kwargs_stay_on_xorq_for_supported_backend(self):
+        """xorq accepts list kwargs for a backend it ships, so there is no fallback."""
+        con = get_connection({"type": "duckdb", "database": ":memory:", "extensions": ["json"]})
+        assert type(con).__module__.startswith("xorq.")
+
+    def test_unknown_backend_in_both_xorq_and_ibis_raises_profile_error(self):
+        """A backend unknown to both xorq and plain ibis still raises ProfileError."""
+        with pytest.raises(ProfileError, match="Unknown backend type"):
+            get_connection({"type": "totally_nonexistent_backend_xyz"})
+
+    def test_value_error_in_get_con_is_not_swallowed(self, monkeypatch):
+        """A ValueError from xorq_profile.get_con() (e.g. bad options) must propagate."""
+        from boring_semantic_layer import profile as profile_mod
+
+        class _FakeXorqProfile:
+            def __init__(self, con_name, kwargs_tuple):
+                pass
+
+            def get_con(self):
+                raise ValueError("Invalid duckdb configuration parameter")
+
+        monkeypatch.setattr(profile_mod, "HAS_XORQ", True)
+        monkeypatch.setattr(profile_mod, "XorqProfile", _FakeXorqProfile)
+
+        with pytest.raises(ValueError, match="Invalid duckdb configuration parameter"):
+            get_connection({"type": "duckdb", "database": ":memory:"})
