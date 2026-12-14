@@ -683,7 +683,7 @@ def test_prepare_totals_specs_partitions_tier1_and_tier2():
 
 @pytest.mark.parametrize(
     "dtype",
-    ["array<int64>", "struct<a: int64>", "map<string, int64>", "json"],
+    ["array<int64>", "struct<a: int64>", "map<string, int64>"],
 )
 def test_carry_constant_total_col_raises_for_non_orderable_types(dtype):
     """Non-orderable, non-boolean types raise TotalsNotAvailableError instead of arbitrary()."""
@@ -695,6 +695,15 @@ def test_carry_constant_total_col_raises_for_non_orderable_types(dtype):
     t = xibis.table({"c": dtype}, "non_orderable")
     with pytest.raises(TotalsNotAvailableError, match="non-orderable"):
         _carry_constant_total_col(t.c)
+
+
+def test_carry_constant_total_col_carries_json_with_min():
+    """JSON is carried with MIN: the value is constant per group, so MIN need not order."""
+    from boring_semantic_layer.calc_compiler import _carry_constant_total_col
+
+    t = xibis.table({"c": "json"}, "json_total")
+    carried = _carry_constant_total_col(t.c)
+    assert type(carried.op()).__name__ == "Min"
 
 
 def test_ibis_calc_scope_nested_all_is_idempotent():
