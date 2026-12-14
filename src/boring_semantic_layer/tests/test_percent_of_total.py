@@ -371,3 +371,40 @@ def test_all_totals_integer_mean_sqlite_does_not_overflow():
     out = model.group_by("g").aggregate("all_big", "all_small").order_by("g").execute()
     assert out["all_big"].tolist() == [avg_big, avg_big]
     assert out["all_small"].tolist() == [avg_small, avg_small]
+
+
+def test_all_totals_resummed_integer_totals_keep_bigint_on_postgres():
+    """Re-summed count / int32-sum / Mean-count totals are cast back to BIGINT on Postgres.
+
+    Postgres types ``SUM(bigint) OVER ()`` as ``numeric``, while ibis keeps
+    typing the total as int64, so ``total & 1`` would fail with
+    ``operator does not exist: numeric & integer``.
+    """
+    import re
+
+    from boring_semantic_layer._xorq import ibis as xibis
+
+    tbl = ibis.table({"g": "string", "v": "int32"}, name="int_totals")
+    model = (
+        to_semantic_table(tbl, "int_totals")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(n=lambda t: t.count(), s=lambda t: t.v.sum(), m=lambda t: t.v.mean())
+        .with_measures(
+            all_n=lambda t: t.all(t.n),
+            all_s=lambda t: t.all(t.s),
+            all_m=lambda t: t.all(t.m),
+        )
+    )
+    expr = model.group_by("g").aggregate("all_n", "all_s", "all_m").to_untagged()
+    schema = expr.schema()
+    assert schema["all_n"].is_int64()
+    assert schema["all_s"].is_int64()
+    assert schema["all_m"].is_float64()
+
+    sql = " ".join(xibis.to_sql(expr, dialect="postgres").split())
+    window = r"OVER \(ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING\)"
+    for col in ("n", "s", "__bsl_mean_cnt_m"):
+        cast = rf'CAST\(SUM\("\w+"\."{col}"\) {window} AS BIGINT\)'
+        assert re.search(cast, sql), f"no BIGINT cast of the re-summed {col!r}: {sql}"
+    # The Mean numerator is summed as DOUBLE PRECISION, never as an integer.
+    assert re.search(r'SUM\(CAST\("\w+"\."v" AS DOUBLE PRECISION\)\) AS "__bsl_mean_sum_m"', sql)

@@ -796,6 +796,15 @@ def prepare_totals_specs(
     return tier1_reagg, tier1_mean, tier2_names
 
 
+def _cast_keeping_sql(expr, dtype):
+    """Cast ``expr`` to ``dtype`` with an explicit SQL ``CAST``.
+
+    ``expr.cast(dtype)`` is a no-op when ibis already types ``expr`` as
+    ``dtype``, so build the ``Cast`` node directly.
+    """
+    return ibis_ops.Cast(_to_op(expr), to=dtype).to_expr()
+
+
 def attach_post_agg_totals(
     real_agg_tbl,
     tier1_reagg: dict[str, str | None],
@@ -803,12 +812,20 @@ def attach_post_agg_totals(
     has_group_by: bool,
     totals_prefix: str = TOTALS_PREFIX,
 ):
-    """Attach ``__bsl_totals__<m>`` columns via post-agg ``OVER ()`` mutate."""
+    """Attach ``__bsl_totals__<m>`` columns via post-agg ``OVER ()`` mutate.
+
+    A re-summed total is cast back to the measure's type: Postgres widens
+    ``SUM(bigint)`` to ``numeric`` (DuckDB to ``HUGEINT``) while ibis
+    still types it as the measure's integer type.
+    """
     mutates: dict[str, Any] = {}
     for name, reagg_method in tier1_reagg.items():
         col = f"{totals_prefix}{name}"
         if has_group_by and reagg_method is not None:
-            mutates[col] = getattr(real_agg_tbl[name], reagg_method)().over(ibis_mod.window())
+            total = getattr(real_agg_tbl[name], reagg_method)().over(ibis_mod.window())
+            if reagg_method == "sum":
+                total = _cast_keeping_sql(total, real_agg_tbl[name].type())
+            mutates[col] = total
         else:
             mutates[col] = real_agg_tbl[name]
 
@@ -816,7 +833,10 @@ def attach_post_agg_totals(
         col = f"{totals_prefix}{name}"
         if has_group_by:
             sum_over = real_agg_tbl[sum_col].sum().over(ibis_mod.window())
-            cnt_over = real_agg_tbl[cnt_col].sum().over(ibis_mod.window()).nullif(0)
+            cnt_over = _cast_keeping_sql(
+                real_agg_tbl[cnt_col].sum().over(ibis_mod.window()),
+                real_agg_tbl[cnt_col].type(),
+            ).nullif(0)
             mutates[col] = sum_over / cnt_over
         else:
             mutates[col] = real_agg_tbl[name]
