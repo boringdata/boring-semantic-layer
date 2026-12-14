@@ -3353,7 +3353,7 @@ def _infer_join_wrapper_measure_owner(
             # A column literally named "b.score" on this leaf does not make
             # ``t.b.score`` this leaf's field: the qualified name means model
             # b, as it does in filters and dimensions.
-            own_columns = frozenset(
+            own_columns = tuple(
                 c for c in raw_tbl.columns if not _names_other_model(c, table_name, table_names)
             )
             scoped_tbl = _RootLexicalScope(
@@ -4415,7 +4415,7 @@ class SemanticJoinOp(Relation):
                 )
                 scoped_leaf = _RootLexicalScope(
                     table_ibis,
-                    frozenset(table_ibis.columns),
+                    tuple(table_ibis.columns),
                     leaf_dims,
                     blocked_dims=leaf_blocked,
                     prefix=table_name,
@@ -5064,7 +5064,7 @@ def _get_weight_measure(
     ``weight`` is the ``by`` measure, or a row count, bound to ``scope``: the
     table to aggregate in place of ``tbl``, keeping its ``keep`` columns.
     """
-    merged_measures = _get_merged_fields(all_roots, "measures") if by_measure else {}
+    merged_measures = _get_merged_fields(all_roots, "measures", source=source) if by_measure else {}
     if by_measure not in merged_measures:
         return lambda tbl, *keep: (tbl, tbl.count())
 
@@ -5918,7 +5918,7 @@ def _build_root_column_renames(
 def _wrap_dimension_for_root(
     dimension: Dimension,
     dim_name: str,
-    raw_columns: frozenset[str],
+    raw_columns: tuple[str, ...],
     root_dims: Mapping[str, Any],
     column_renames: Mapping[str, str],
 ) -> Dimension:
@@ -5948,7 +5948,7 @@ def _wrap_dimension_for_root(
 
 def _wrap_measure_for_root(
     measure: Measure,
-    raw_columns: frozenset[str],
+    raw_columns: tuple[str, ...],
     root_dims: Mapping[str, Any],
     column_renames: Mapping[str, str],
     blocked_dims: frozenset[str],
@@ -6027,7 +6027,7 @@ def _qualify_calc_measure_for_root(
     qualified_dependencies = frozenset(qualify(name) for name in calc.depends_on)
     qualified_preferred = frozenset(qualify(name) for name in calc.prefer_known)
     qualified_preferred |= qualified_dependencies
-    raw_columns = frozenset(getattr(getattr(root, "table", None), "columns", ()))
+    raw_columns = tuple(getattr(getattr(root, "table", None), "columns", ()))
     root_dims = _get_field_dict(root, "dimensions")
     renames = dict(column_renames or {})
 
@@ -6044,6 +6044,7 @@ def _qualify_calc_measure_for_root(
             _dims,
             _renames,
             blocked_dims=_blocked,
+            include_dims_in_columns=True,
         )
 
     return CalcMeasure(
@@ -6101,7 +6102,7 @@ def _merge_fields_with_prefixing(
         fields_dict = field_accessor(root)
         is_leaf_root = bool(root_name) and getattr(root, "_source_join", None) is None
         if is_leaf_root:
-            raw_cols = frozenset(getattr(getattr(root, "table", None), "columns", ()))
+            raw_cols = tuple(getattr(getattr(root, "table", None), "columns", ()))
             root_dims = _get_field_dict(root, "dimensions")
             root_meas_names = frozenset(_get_field_dict(root, "measures")) | frozenset(
                 _get_field_dict(root, "calc_measures")

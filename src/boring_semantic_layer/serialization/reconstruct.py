@@ -447,7 +447,7 @@ def _validate_join_leaf(model, metadata, side: str) -> None:
     except Exception:
         return
     name = metadata.get("name") or side
-    raw_cols = frozenset(getattr(tbl, "columns", ()))
+    raw_cols = tuple(getattr(tbl, "columns", ()))
     dims = op.get_dimensions()
     meas = op.get_measures()
     blocked = frozenset(meas) | frozenset(op.get_calculated_measures())
