@@ -524,6 +524,7 @@ def test_joined_right_side_physical_column_collision():
 
 
 def test_joined_derived_dim_measure_serialization_roundtrip():
+    pytest.importorskip("xorq")
     from boring_semantic_layer.serialization import from_tagged, to_tagged
 
     sales = (
