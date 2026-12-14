@@ -4787,22 +4787,17 @@ class SemanticIndexOp(Relation):
         if not fields_to_index:
             from .._xorq import get_ibis_module
 
-            return get_ibis_module(base_tbl).memtable(
-                {
-                    "fieldName": [],
-                    "fieldPath": [],
-                    "fieldType": [],
-                    "fieldValue": [],
-                    "weight": [],
-                },
-                schema={
-                    "fieldName": "string",
-                    "fieldPath": "string",
-                    "fieldType": "string",
-                    "fieldValue": "string",
-                    "weight": weigh(base_tbl)[1].type(),
-                },
-            )
+            # Typed NULLs over no rows: a memtable of untyped empty lists
+            # cannot be converted to e.g. a decimal weight column.
+            ibis_mod = get_ibis_module(base_tbl)
+            text = ibis_mod.literal(None, type="string")
+            return base_tbl.select(
+                fieldName=text,
+                fieldPath=text,
+                fieldType=text,
+                fieldValue=text,
+                weight=ibis_mod.literal(None, type=weigh(base_tbl)[1].type()),
+            ).limit(0)
 
         def build_fragment(field_name: str) -> Any:
             field_expr = (

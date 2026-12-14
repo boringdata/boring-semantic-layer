@@ -485,6 +485,37 @@ class TestIndexEdgeCases:
         ]
         assert str(result["weight"].dtype) == "int64"
 
+    @pytest.mark.parametrize(
+        ("measure", "dtype"),
+        [
+            (lambda t: t.distance.sum(), "int64"),
+            (lambda t: t.distance.mean(), "float64"),
+            (lambda t: t.distance.cast("decimal(10, 2)").sum(), "decimal(38, 2)"),
+        ],
+        ids=["int", "float", "decimal"],
+    )
+    @pytest.mark.parametrize("selector", [[], lambda t: []], ids=["empty_list", "empty_lambda"])
+    def test_index_empty_selection_keeps_weight_dtype(
+        self, flights_semantic, measure, dtype, selector
+    ):
+        """An empty selection executes to no rows typed like the weight measure."""
+        model = flights_semantic.with_measures(weighted=measure)
+        q = model.index(selector, by="weighted")
+
+        assert str(q.schema["weight"]) == dtype
+        assert str(q.to_untagged().schema()["weight"]) == dtype
+        result = q.execute()
+        assert len(result) == 0
+        assert list(result.columns) == [
+            "fieldName",
+            "fieldPath",
+            "fieldType",
+            "fieldValue",
+            "weight",
+        ]
+        nonempty = model.index("carrier", by="weighted").execute()
+        assert result["weight"].dtype == nonempty["weight"].dtype
+
     def test_index_single_value(self, con):
         """Test index on dimension with single unique value."""
         single_df = pd.DataFrame({"id": [1, 2, 3], "category": ["A", "A", "A"]})
