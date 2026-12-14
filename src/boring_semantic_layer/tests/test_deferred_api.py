@@ -1616,3 +1616,34 @@ def test_dotted_prefix_measure_owner_is_tracked_through_any_access(measure):
     joined = _fanout_join().with_measures(w=measure)
     assert joined.aggregate("w").execute()["w"].tolist() == [30]
 
+
+def test_dotted_prefix_filter_prefers_declared_dimension_over_literal_dotted_column():
+    # The left model has a physical column literally named "b.score"; the
+    # qualified filter still means b's declared ``score`` dimension.
+    left = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "b.score": [99, 0], "score": [1, 2]}), "l"
+    ).with_measures(cnt=_.count())
+    right = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "score": [10, 20], "name": ["b1", "b2"]}), "b"
+    ).with_dimensions(score=_.score, name=_.name)
+    joined = left.join_one(right, on="id")
+    for predicate in (_.b.score > 15, lambda t: t.b.score > 15):
+        df = joined.filter(predicate).group_by("b.name").aggregate("l.cnt").execute()
+        assert df["b.name"].tolist() == ["b2"]
+    df = (
+        joined.with_dimensions(x=lambda t: t.b.score * 2)
+        .group_by("x")
+        .aggregate("l.cnt")
+        .execute()
+        .sort_values("x")
+    )
+    assert df["x"].tolist() == [20, 40]
+
+
+def test_unjoined_model_named_like_its_column_filters_on_the_column():
+    model = to_semantic_table(
+        ibis.memtable({"score": [1, 2], "id": [1, 2]}), name="score"
+    ).with_measures(cnt=_.count())
+    for predicate in (_.score > 1, _["score"] > 1, lambda t: t.score > 1):
+        assert model.filter(predicate).aggregate("cnt").execute()["cnt"].tolist() == [1]
+

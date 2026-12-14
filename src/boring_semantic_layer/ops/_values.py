@@ -109,7 +109,7 @@ def _format_column_error(e: AttributeError, table: ir.Table) -> str:
 
 
 class _DimPrefixProxy:
-    """Resolves ``proxy.column`` to materialized column or ``dims["prefix.column"](table)``."""
+    """Resolves ``proxy.column`` to ``dims["prefix.column"](table)`` or a materialized column."""
 
     __slots__ = ("_tbl", "_dims", "_prefix")
 
@@ -120,10 +120,12 @@ class _DimPrefixProxy:
 
     def _resolve(self, name: str):
         full_name = f"{self._prefix}.{name}"
-        if hasattr(self._tbl, "columns") and full_name in self._tbl.columns:
-            return self._tbl[full_name]
+        # A declared dimension wins over a physical column that another
+        # joined model happens to name literally "prefix.name".
         if full_name in self._dims:
             return self._dims[full_name](self._tbl)
+        if hasattr(self._tbl, "columns") and full_name in self._tbl.columns:
+            return self._tbl[full_name]
         return None
 
     def __getattr__(self, name: str):

@@ -1244,12 +1244,13 @@ class SemanticFilterOp(_SourcePassThroughOp, Relation):
         base_tbl = _to_untagged(self.source)
         pred_fn = _unwrap(self.predicate)
         exact_fields = _exact_filter_fields(pred_fn)
+        # Past an aggregate (also through order_by/limit/mutate) the table
+        # holds result columns; source dimensions no longer apply.
+        post_agg = _has_prior_aggregate(self.source)
         dim_map = (
-            {}
-            if isinstance(self.source, SemanticAggregateOp)
-            else _get_merged_fields(all_roots, "dimensions", source=self.source)
+            {} if post_agg else _get_merged_fields(all_roots, "dimensions", source=self.source)
         )
-        if not isinstance(self.source, SemanticAggregateOp) and exact_fields:
+        if not post_agg and exact_fields:
             dim_map = _augment_dimensions_with_raw_columns(
                 dim_map,
                 exact_fields,
@@ -1269,11 +1270,7 @@ class SemanticFilterOp(_SourcePassThroughOp, Relation):
                     enriched, [dim_name], dim_map, overwrite_existing=False
                 )
 
-        root_renames = (
-            _build_root_column_renames(all_roots, self.source)
-            if not isinstance(self.source, SemanticAggregateOp)
-            else {}
-        )
+        root_renames = {} if post_agg else _build_root_column_renames(all_roots, self.source)
         resolver = _Resolver(enriched, dim_map, root_renames=root_renames)
         pred = _resolve_expr(pred_fn, resolver)
         return enriched.filter(pred)

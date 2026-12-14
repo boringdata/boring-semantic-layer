@@ -36,13 +36,15 @@ class _PrefixProxy:
         full_name = f"{self._prefix}.{name}"
         t = self._resolver._t
 
-        # 1. Materialized prefixed column on the table (e.g., post-agg HAVING)
-        if hasattr(t, "columns") and full_name in t.columns:
-            return t[full_name]
-
-        # 2. Declared dimension in _dims
+        # 1. Declared dimension in _dims. Before aggregation it wins over a
+        #    physical column that is literally named "prefix.name" on another
+        #    joined model; post-aggregation resolvers carry no dimensions.
         if full_name in self._resolver._dims:
             return self._resolver._dims[full_name](t).name(full_name)
+
+        # 2. Materialized prefixed column on the table (e.g., post-agg HAVING)
+        if hasattr(t, "columns") and full_name in t.columns:
+            return t[full_name]
 
         # 3. Undeclared raw column resolved collision-safely via _root_renames
         root_map = self._resolver._root_renames.get(self._prefix)
@@ -88,15 +90,25 @@ class _Resolver:
     _dims: dict[str, Callable] = field(factory=dict)
     _root_renames: dict[str, dict[str, str]] = field(factory=dict)
 
+    def _is_prefix(self, name: str) -> bool:
+        """Whether ``name`` navigates a model prefix (``t.airports.state``)."""
+        prefix_pattern = f"{name}."
+        if any(k.startswith(prefix_pattern) for k in self._dims) or _has_prefixed_columns(
+            self._t, name
+        ):
+            return True
+        if name not in self._root_renames:
+            return False
+        # On an unjoined model, an exact raw column wins over the model name.
+        return len(self._root_renames) > 1 or name not in getattr(self._t, "columns", ())
+
     def __getattr__(self, name: str):
         # Direct match in dims
         if name in self._dims:
             return self._dims[name](self._t).name(name)
 
         # Check if name is a table prefix (e.g., "airports" in "airports.state")
-        prefix_pattern = f"{name}."
-        has_prefixed_dims = any(k.startswith(prefix_pattern) for k in self._dims)
-        if has_prefixed_dims or _has_prefixed_columns(self._t, name) or name in self._root_renames:
+        if self._is_prefix(name):
             return _PrefixProxy(resolver=self, prefix=name)
 
         # Fallback to raw table column
@@ -113,12 +125,7 @@ class _Resolver:
         except AttributeError:
             if name in self._dims:
                 return self._dims[name](self._t).name(name)
-            prefix_pattern = f"{name}."
-            if (
-                any(k.startswith(prefix_pattern) for k in self._dims)
-                or _has_prefixed_columns(self._t, name)
-                or name in self._root_renames
-            ):
+            if self._is_prefix(name):
                 return _PrefixProxy(resolver=self, prefix=name)
             raise
 
