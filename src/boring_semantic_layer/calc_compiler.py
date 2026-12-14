@@ -133,6 +133,20 @@ def _to_op(x):
     return op() if callable(op) else x
 
 
+def free_totals_prefix(names: Iterable[str]) -> str:
+    """Return a totals-column prefix that none of ``names`` starts with.
+
+    ``TOTALS_PREFIX`` unless a name already starts with it, in which case
+    ``__bsl_totals1__``, ``__bsl_totals2__``, and so on.
+    """
+    names = tuple(names)
+    prefix, n = TOTALS_PREFIX, 0
+    while any(name.startswith(prefix) for name in names):
+        n += 1
+        prefix = f"__bsl_totals{n}__"
+    return prefix
+
+
 def _split_base_reductions(op, base_op) -> tuple[list, set]:
     """Split the reductions of ``op`` over ``base_op`` by nesting.
 

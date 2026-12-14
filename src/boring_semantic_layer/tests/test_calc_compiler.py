@@ -863,3 +863,36 @@ def test_all_reads_inline_reductions_over_all_rows(calc, on_all_rows, on_filtere
         model.filter(lambda t: t.x > 15).group_by("k").aggregate("c").execute().sort_values("k")
     )
     assert filtered["c"].tolist() == pytest.approx([on_filtered] * 4)
+
+
+@pytest.mark.parametrize("source", ["column", "measure"])
+def test_totals_columns_keep_clear_of_user_names(source):
+    """A user column or measure named like a totals column keeps its own values.
+
+    The total of ``n`` was attached as ``__bsl_totals__n`` over a physical
+    column of that name, so ``t["__bsl_totals__n"].max()`` read the count
+    instead of the column.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    x = [10, 20, 70, 100, 200]
+    data = {"k": [1, 1, 2, 3, 4], "x": x}
+    if source == "column":
+        data["__bsl_totals__n"] = x
+    model = (
+        to_semantic_table(ibis.memtable(data), name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count())
+    )
+    if source == "column":
+        model = model.with_measures(test=lambda t: t.all(t.n) + t["__bsl_totals__n"].max())
+    else:
+        model = model.with_measures(__bsl_totals__n=lambda t: t.x.max())
+        model = model.with_measures(test=lambda t: t.all(t.n) + t["__bsl_totals__n"])
+
+    # 5 rows in all, plus each group's max(x): 20, 70, 100 and 200.
+    df = model.group_by("k").aggregate("test").execute().sort_values("k")
+    assert df["test"].tolist() == [25, 75, 105, 205]
+    assert model.aggregate("test").execute()["test"].tolist() == [205]

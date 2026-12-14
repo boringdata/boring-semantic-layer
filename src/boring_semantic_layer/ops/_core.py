@@ -45,7 +45,6 @@ from ..calc_analyzer import (
     _walk as _walk_calc_expr,
 )
 from ..calc_compiler import (
-    TOTALS_PREFIX,
     TotalsNotAvailableError,
     UnknownMeasureRefError,
     WindowedBaseReductionError,
@@ -54,6 +53,7 @@ from ..calc_compiler import (
     attach_calc_totals,
     attach_windowed_totals,
     evaluate_calc_lambda,
+    free_totals_prefix,
     lift_inline_reductions,
     topological_order_from_deps,
 )
@@ -1824,6 +1824,12 @@ def _compile_aggregation(
     # value via :func:`attach_calc_totals`.
     totals_arbitrary_specs: dict[str, Callable] = {}
     ungrouped_totals: list[str] = []
+    # Totals columns sit beside the base columns and the aggregates, and
+    # the result drops every column carrying their prefix, so pick a
+    # prefix none of those names starts with: a user column
+    # ``__bsl_totals__n`` would otherwise be overwritten by the total of
+    # ``n`` and read back as it.
+    totals_prefix = free_totals_prefix([*base_tbl.columns, *agg_specs, *calc_specs, *by_cols])
     if needs_totals and regular_specs and not nested_marker_specs:
         totals_for_base: set[str] = set()
         # Transitive expansion: for AllOf-using calcs, follow calc deps
@@ -1859,7 +1865,7 @@ def _compile_aggregation(
             ungrouped_totals = sorted(totals_for_base)
         elif totals_for_base:
             base_tbl, totals_arbitrary_specs = attach_windowed_totals(
-                base_tbl, regular_specs, totals_for_base, TOTALS_PREFIX
+                base_tbl, regular_specs, totals_for_base, totals_prefix
             )
     totals_attached = bool(totals_arbitrary_specs or ungrouped_totals)
 
@@ -1882,7 +1888,7 @@ def _compile_aggregation(
         )
     if ungrouped_totals:
         real_agg_tbl = real_agg_tbl.mutate(
-            **{f"{TOTALS_PREFIX}{n}": real_agg_tbl[n] for n in ungrouped_totals}
+            **{f"{totals_prefix}{n}": real_agg_tbl[n] for n in ungrouped_totals}
         )
 
     # --- Apply dimension-grain specs ---------------------------------
@@ -1911,7 +1917,7 @@ def _compile_aggregation(
             real_agg_tbl,
             calc_specs,
             classifications,
-            TOTALS_PREFIX,
+            totals_prefix,
             lifted_calc_specs=lifted_calc_specs,
         )
 
@@ -2017,6 +2023,7 @@ def _compile_aggregation(
                     real_agg_tbl,
                     totals_virtual_agg_tbl=rewritten_totals_vt,
                     real_with_totals=real_agg_tbl,
+                    totals_prefix=totals_prefix,
                 )
                 real_agg_tbl = real_agg_tbl.mutate(**{name: compiled})
                 real_with_totals = real_agg_tbl
@@ -2029,7 +2036,7 @@ def _compile_aggregation(
     # Drop the synthetic ``__bsl_totals__<name>`` columns so the
     # result schema only carries user-requested measures.
     if calc_specs:
-        real_agg_tbl = _drop_totals_columns(real_agg_tbl, TOTALS_PREFIX)
+        real_agg_tbl = _drop_totals_columns(real_agg_tbl, totals_prefix)
 
     if requested_measures is not None:
         select_cols = list(
