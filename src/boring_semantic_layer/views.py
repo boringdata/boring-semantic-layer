@@ -156,6 +156,9 @@ class SemanticView:
     metadata: FrozenDict[str, Any] = field(
         factory=FrozenDict, converter=_to_frozen_dict, eq=False, hash=False
     )
+    # Set by _with_prefix() when a join inherits this view and parts of it
+    # can't be re-scoped: (originating model name, names of those parts).
+    _unscoped: tuple[Any, ...] = field(default=(), alias="_unscoped", eq=False, repr=False)
 
     def __attrs_post_init__(self) -> None:
         has_declarative = any(
@@ -239,20 +242,41 @@ class SemanticView:
         )
 
     def _with_prefix(self, prefix: str) -> SemanticView:
-        """Return a copy of this declarative view with field references prefixed."""
-        if self.expr is not None:
+        """Re-scope a view that a join inherits from model ``prefix``.
+
+        Field names, dict filters and string order keys gain the prefix.
+        Callables, Deferreds and string expressions can't be re-scoped: on
+        the join they would read unprefixed names from the joined table,
+        where another model's column of the same name can win. They are
+        recorded in ``_unscoped``, and binding the view raises.
+        """
+        if self._unscoped:
             return self
-        return evolve(
-            self,
-            dimensions=tuple(_prefix_field(d, prefix) for d in self.dimensions),
-            measures=tuple(_prefix_field(m, prefix) for m in self.measures),
-            filters=tuple(_prefix_filter_spec(f, prefix) for f in self.filters),
-            having=tuple(_prefix_filter_spec(h, prefix) for h in self.having),
-            order_by=tuple(_prefix_order_item(o, prefix) for o in self.order_by),
-            time_grains=FrozenDict(
-                {_prefix_field(k, prefix): v for k, v in self.time_grains.items()}
-            ),
-        )
+        unscoped = _unscoped_parts(self)
+        view = self
+        if self.expr is None:
+            view = evolve(
+                self,
+                dimensions=tuple(_prefix_field(d, prefix) for d in self.dimensions),
+                measures=tuple(_prefix_field(m, prefix) for m in self.measures),
+                filters=tuple(_prefix_filter_spec(f, prefix) for f in self.filters),
+                having=tuple(_prefix_filter_spec(h, prefix) for h in self.having),
+                order_by=tuple(_prefix_order_item(o, prefix) for o in self.order_by),
+                time_grains=FrozenDict(
+                    {_prefix_field(k, prefix): v for k, v in self.time_grains.items()}
+                ),
+            )
+        return evolve(view, _unscoped=(prefix, unscoped)) if unscoped else view
+
+
+def _unscoped_parts(view: SemanticView) -> tuple[str, ...]:
+    """Name the parts of ``view`` that ``_with_prefix()`` can't re-scope."""
+    if view.expr is not None:
+        return ("expr",)
+    parts = [f"filters[{i}]" for i, f in enumerate(view.filters) if not isinstance(f, Mapping)]
+    parts += [f"having[{i}]" for i, h in enumerate(view.having) if not isinstance(h, Mapping)]
+    parts += [f"order_by[{i}]" for i, o in enumerate(view.order_by) if not _is_simple_order_key(o)]
+    return tuple(parts)
 
 
 def _prefix_field(name: str, prefix: str) -> str:
@@ -313,14 +337,17 @@ def _normalize_order_key_for_op(key: Any) -> Any:
     return key
 
 
-def _all_simple_order_keys(keys: Sequence[Any]) -> bool:
-    return all(
-        isinstance(k, str)
-        or (
-            isinstance(k, tuple) and len(k) == 2 and isinstance(k[0], str) and isinstance(k[1], str)
-        )
-        for k in keys
+def _is_simple_order_key(key: Any) -> bool:
+    return isinstance(key, str) or (
+        isinstance(key, tuple)
+        and len(key) == 2
+        and isinstance(key[0], str)
+        and isinstance(key[1], str)
     )
+
+
+def _all_simple_order_keys(keys: Sequence[Any]) -> bool:
+    return all(_is_simple_order_key(k) for k in keys)
 
 
 def _step_name(op: Any) -> str:
@@ -401,6 +428,19 @@ class BoundSemanticView:
     _time_grain_override: str | None = None
     _time_grains_override: FrozenDict[str, str] | None = None
     _time_range_override: FrozenDict[str, str] | None = None
+
+    def __attrs_post_init__(self) -> None:
+        if self.spec._unscoped:
+            prefix, parts = self.spec._unscoped
+            raise QueryError(
+                f"View {self.name!r} is inherited from model {prefix!r} through a join, "
+                f"and its {', '.join(parts)} can't be re-scoped to {prefix!r}: a "
+                "callable, Deferred or string expression would read unprefixed names "
+                "from the joined table, where another model's column of the same name "
+                "can win. Inherited views re-scope field names, dict filters and string "
+                "order keys only. Define this view on the join instead, with prefixed "
+                f"names ('{prefix}.<field>', or t.{prefix}.<field> in a lambda)."
+            )
 
     @property
     def description(self) -> str | None:

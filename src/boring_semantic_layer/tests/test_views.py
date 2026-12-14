@@ -1,5 +1,7 @@
 """Tests for SemanticView, BoundSemanticView, .with_views(), .view(), and CREATE VIEW DDL."""
 
+import re
+
 import ibis
 import pytest
 
@@ -833,3 +835,104 @@ def test_view_filter_on_a_measure_points_at_having(flights_model):
     with pytest.raises(QueryError, match=r"Use \.having\(\)"):
         bound.refine(filters=[{"operator": "AND", "conditions": [measure_filter]}]).execute()
     assert set(bound.having(measure_filter).execute()["carrier"]) == {"AA", "UA"}
+
+
+def _label_model(con, name, labels):
+    """A model whose ``label`` and ``n`` collide with the other side of the join."""
+    label_a = {"field": "label", "operator": "=", "value": "A"}
+    tbl = con.create_table(name, ibis.memtable({"id": [1, 2, 3], "label": labels}))
+    return (
+        to_semantic_table(tbl, name=name)
+        .with_dimensions(id=Dimension(expr=lambda t: t.id, is_entity=True), label=lambda t: t.label)
+        .with_measures(n=lambda t: t.count())
+        .with_views(
+            # Re-scoped on a join: field names, dict filters, string order keys.
+            declarative=SemanticView(
+                dimensions=["label"],
+                measures=["n"],
+                filters=[label_a],
+                having=[{"field": "n", "operator": ">", "value": 0}],
+                order_by=[("label", "desc")],
+            ),
+            shorthand={"dimensions": ["label"], "measures": ["n"], "filters": [label_a]},
+            # Not re-scopable: refused when bound on a join.
+            lambda_filter=SemanticView(
+                dimensions=["label"], measures=["n"], filters=[lambda t: t.label == "A"]
+            ),
+            string_filter=SemanticView(
+                dimensions=["label"], measures=["n"], filters=["_.label == 'A'"]
+            ),
+            lambda_having=SemanticView(
+                dimensions=["label"], measures=["n"], having=[lambda t: t.n > 0]
+            ),
+            deferred_order=SemanticView(
+                dimensions=["label"], measures=["n"], order_by=[ibis._.label.desc()]
+            ),
+            callable=lambda t: t.group_by("label").aggregate("n"),
+        )
+    )
+
+
+@pytest.fixture
+def colliding_join():
+    """Rows (id, lhs.label, rhs.label): (1, A, C), (2, B, B), (3, C, A)."""
+    con = ibis.duckdb.connect(":memory:")
+    lhs = _label_model(con, "lhs", ["A", "B", "C"])
+    rhs = _label_model(con, "rhs", ["C", "B", "A"])
+    return lhs, rhs, lhs.join_one(rhs, lambda l, r: l.id == r.id)
+
+
+@pytest.mark.parametrize("root", ["lhs", "rhs"])
+@pytest.mark.parametrize("view_name", ["declarative", "shorthand"])
+def test_inherited_view_filters_its_own_model_on_a_join(colliding_join, root, view_name):
+    """Each root's inherited view reads its own ``label``, not the other root's."""
+    *_, joined = colliding_join
+    df = joined.view(f"{root}.{view_name}").execute()
+    assert df.to_dict("records") == [{f"{root}.label": "A", f"{root}.n": 1}]
+
+
+@pytest.mark.parametrize("root", ["lhs", "rhs"])
+@pytest.mark.parametrize(
+    ("view_name", "part"),
+    [
+        ("lambda_filter", "filters[0]"),
+        ("string_filter", "filters[0]"),
+        ("lambda_having", "having[0]"),
+        ("deferred_order", "order_by[0]"),
+        ("callable", "expr"),
+    ],
+)
+def test_inherited_view_refuses_what_it_cannot_rescope(colliding_join, root, view_name, part):
+    """Never resolve an inherited lambda, Deferred or string against the wrong root."""
+    lhs, rhs, joined = colliding_join
+    standalone = {"lhs": lhs, "rhs": rhs}[root].view(view_name).execute()
+    assert "A" in set(standalone["label"])  # fine on its own model
+
+    name = f"{root}.{view_name}"
+    assert name in joined.views
+    match = rf"View '{root}\.{view_name}' is inherited from model '{root}'.*its {re.escape(part)}"
+    with pytest.raises(QueryError, match=match):
+        joined.view(name)
+    with pytest.raises(QueryError, match=match):
+        joined.to_create_view_sql(name)
+    # Still refused after the join is re-wrapped with views of its own.
+    with pytest.raises(QueryError, match=match):
+        joined.with_views(extra={"dimensions": ["lhs.label"]}).view(name)
+
+
+def test_views_defined_on_a_join_use_prefixed_names(colliding_join):
+    """The spelling the refusal points at: define the view on the join itself."""
+    *_, joined = colliding_join
+    model = joined.with_views(
+        flt=SemanticView(
+            dimensions=["rhs.label"],
+            measures=["rhs.n"],
+            filters=[lambda t: t.rhs.label == "A"],
+        ),
+        fn=lambda t: t.filter(lambda t: t.rhs.label == "A")
+        .group_by("rhs.label")
+        .aggregate("rhs.n"),
+    )
+    expected = [{"rhs.label": "A", "rhs.n": 1}]
+    assert model.view("flt").execute().to_dict("records") == expected
+    assert model.view("fn").execute().to_dict("records") == expected
