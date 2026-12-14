@@ -378,6 +378,67 @@ def test_bind_carries_over_every_op_field(unbound_orders, unbound_customers):
 
 
 # ---------------------------------------------------------------------------
+# nest= aggregations: the inner query is rebound too
+# ---------------------------------------------------------------------------
+
+
+def _orders_by_customer(table):
+    return (
+        to_semantic_table(table, name="orders")
+        .with_dimensions(id=lambda t: t.id, cust=lambda t: t.cust)
+        .with_measures(rev=lambda t: t.amt.sum())
+    )
+
+
+_ORDERS_SCHEMA = {"id": "int64", "cust": "string", "amt": "float64"}
+
+
+def _nested_items(t):
+    # HAVING, ordering and limit all ride on the nest spec, not on its inner op.
+    return (
+        t.group_by("cust")
+        .aggregate("rev")
+        .filter(lambda r: r.rev > 1)
+        .order_by(lambda r: r.rev.desc())
+        .limit(2)
+    )
+
+
+def test_bind_rebinds_nested_aggregation_to_a_filtered_table():
+    con = _make_duckdb_with_orders(
+        {"id": [1, 1, 1], "cust": ["a", "b", "c"], "amt": [10.0, 20.0, 5.0]}
+    )
+    target = {"orders": con.table("orders").filter(lambda t: t.cust != "b")}
+    model = _orders_by_customer(ibis.table(_ORDERS_SCHEMA, name="orders"))
+
+    q = model.group_by("id").aggregate("rev", nest={"items": _nested_items})
+    expected = [
+        {"id": 1, "rev": 15.0, "items": [{"cust": "a", "rev": 10.0}, {"cust": "c", "rev": 5.0}]}
+    ]
+    assert q.execute(backend=target).to_dict("records") == expected
+    assert q.bind(target).execute().to_dict("records") == expected
+    built_on_target = (
+        model.bind(target).group_by("id").aggregate("rev", nest={"items": _nested_items})
+    )
+    assert built_on_target.execute().to_dict("records") == expected
+
+
+def test_bind_rebinds_nested_only_aggregation_across_connections():
+    con_a = _make_duckdb_with_orders({"id": [1], "cust": ["a"], "amt": [50.0]})
+    con_b = _make_duckdb_with_orders({"id": [1, 1], "cust": ["a", "b"], "amt": [500.0, 7.0]})
+    model = _orders_by_customer(con_a.table("orders"))
+
+    keyless = model.aggregate(nest={"items": _nested_items})
+    assert keyless.execute(backend=con_b).to_dict("records") == [
+        {"items": [{"cust": "a", "rev": 500.0}, {"cust": "b", "rev": 7.0}]}
+    ]
+    grouped = model.group_by("id").aggregate(nest={"items": _nested_items})
+    assert grouped.execute(backend=con_b).to_dict("records") == [
+        {"id": 1, "items": [{"cust": "a", "rev": 500.0}, {"cust": "b", "rev": 7.0}]}
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Execution sinks with backend=con
 # ---------------------------------------------------------------------------
 

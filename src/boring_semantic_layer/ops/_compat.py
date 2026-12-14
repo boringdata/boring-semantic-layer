@@ -6,6 +6,7 @@ DatabaseTable backends so composed expressions share one connection.
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Mapping
 
@@ -323,7 +324,6 @@ _SOURCE_OPS = frozenset(
         "SemanticFilterOp",
         "SemanticProjectOp",
         "SemanticGroupByOp",
-        "SemanticAggregateOp",
         "SemanticOrderByOp",
         "SemanticLimitOp",
         "SemanticUnnestOp",
@@ -343,6 +343,28 @@ def _recreate(op, **overrides):
     return type(op)(**kwargs)
 
 
+def _bind_nest_specs(aggs, target, seen_names: set[str]):
+    """Rebind the semantic query each ``nest=`` entry compiles on its own.
+
+    A ``NestAggSpec`` keeps its inner aggregation as a plain attribute, not a
+    child link of the op, so rebinding the aggregate's ``source`` alone would
+    leave every nested array reading the original tables.
+    """
+    from ._core import NestAggSpec, _unwrap
+
+    if not any(isinstance(_unwrap(fn), NestAggSpec) for fn in aggs.values()):
+        return aggs
+    bound = {}
+    for name, fn in aggs.items():
+        spec = _unwrap(fn)
+        if isinstance(spec, NestAggSpec):
+            # Copy the spec so struct fields, ordering, limit and HAVING carry over.
+            fn = copy.copy(spec)
+            fn.inner_op = _bind_semantic_op(spec.inner_op, target, seen_names)
+        bound[name] = fn
+    return bound
+
+
 def _bind_semantic_op(op, target, _seen_names: set[str] | None = None):
     """Recursively rebind all underlying table nodes in a Semantic*Op tree."""
     seen_names = _seen_names if _seen_names is not None else set()
@@ -359,6 +381,13 @@ def _bind_semantic_op(op, target, _seen_names: set[str] | None = None):
             op,
             left=_bind_semantic_op(op.left, target, seen_names),
             right=_bind_semantic_op(op.right, target, seen_names),
+        )
+
+    if op_name == "SemanticAggregateOp":
+        return _recreate(
+            op,
+            source=_bind_semantic_op(op.source, target, seen_names),
+            aggs=_bind_nest_specs(op.aggs, target, seen_names),
         )
 
     if op_name in _SOURCE_OPS:
