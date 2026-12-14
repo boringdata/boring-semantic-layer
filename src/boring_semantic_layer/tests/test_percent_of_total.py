@@ -3,6 +3,7 @@ import pandas as pd
 import pytest
 
 from boring_semantic_layer import to_semantic_table
+from boring_semantic_layer._xorq import ibis as xibis
 
 
 def test_percent_of_total_grand_total():
@@ -215,6 +216,30 @@ def test_all_totals_nested_inline_reduction_is_idempotent():
     assert (out["once"] == 4).all()
     assert (out["twice"] == 4).all()
     assert (out["named"] == 4).all()
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(
+            lambda t: t.all(t.v.count().over(xibis.window(rows=(-1, -1)))), id="framed_count"
+        ),
+        pytest.param(lambda t: t.all(t.g.lag().over(xibis.window())), id="lag"),
+    ],
+)
+def test_all_totals_rejects_windows_that_are_not_totals(make):
+    """A framed count or a lag inside t.all() is not a whole-table total.
+
+    Returning it unchanged gave per-row values ([3, 3, 3] for a count over
+    one preceding row, [NULL, 1, 2] for a lag); like main, it must fail.
+    """
+    con = ibis.duckdb.connect(":memory:")
+    tbl = con.create_table("not_totals", pd.DataFrame({"g": [1, 2, 3], "v": [10, 20, 30]}))
+    model = (
+        to_semantic_table(tbl, "not_totals").with_dimensions(g=lambda t: t.g).with_measures(x=make)
+    )
+    with pytest.raises(Exception):  # noqa: B017 - the backend's own error, as on main
+        model.group_by("g").aggregate("x").execute()
 
 
 def test_all_totals_ungrouped():
@@ -617,3 +642,23 @@ def test_all_totals_string_min_max_keep_sqlite_collation():
     out = model.group_by("g").aggregate("low", "high").execute()
     assert out["low"].tolist() == ["a", "a"]
     assert out["high"].tolist() == ["Z", "Z"]
+
+
+def test_all_totals_date_min_max_keep_sqlite_collation():
+    """Date min/max totals follow the column's collation (SQLite stores dates as text)."""
+    con = ibis.sqlite.connect()
+    con.con.create_collation("reverse", lambda a, b: (a < b) - (a > b))
+    con.raw_sql("CREATE TABLE collated_dates (g INTEGER, v DATE COLLATE reverse)")
+    con.raw_sql("INSERT INTO collated_dates VALUES (1, '2024-01-01'), (2, '2024-02-01')")
+    native = con.raw_sql("SELECT MIN(v), MAX(v) FROM collated_dates").fetchall()
+    assert native == [("2024-02-01", "2024-01-01")]
+
+    model = (
+        to_semantic_table(con.table("collated_dates"), "collated_dates")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(lo=lambda t: t.v.min(), hi=lambda t: t.v.max())
+        .with_measures(low=lambda t: t.all(t.lo), high=lambda t: t.all(t.hi))
+    )
+    out = model.group_by("g").aggregate("low", "high").execute()
+    assert [str(v)[:10] for v in out["low"]] == ["2024-02-01", "2024-02-01"]
+    assert [str(v)[:10] for v in out["high"]] == ["2024-01-01", "2024-01-01"]

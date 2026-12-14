@@ -133,6 +133,18 @@ def _to_op(x):
     return op() if callable(op) else x
 
 
+def _is_whole_table_total(op) -> bool:
+    """True if ``op`` is a reduction over an empty, unframed window (``t.all(m)``)."""
+    Reduction = getattr(ibis_ops, "Reduction", None)
+    return (
+        Reduction is not None
+        and _is_empty_window(op)
+        and getattr(op, "start", None) is None
+        and getattr(op, "end", None) is None
+        and isinstance(getattr(op, "func", None), Reduction)
+    )
+
+
 def _drop_totals_columns(tbl, totals_prefix: str = TOTALS_PREFIX):
     """Project ``tbl`` to columns that do not carry the totals prefix.
 
@@ -352,8 +364,9 @@ class IbisCalcScope:
 
                 # Already a whole-table total, e.g. the inner call of
                 # t.all(t.all(t.v.count())): wrapping it in another empty
-                # window would nest window functions.
-                if _is_empty_window(op):
+                # window would nest window functions. Only an unframed
+                # reduction is a total; a framed count or a lag is not.
+                if _is_whole_table_total(op):
                     return x
 
                 Reduction = getattr(ibis_ops, "Reduction", None)
@@ -745,10 +758,14 @@ def prepare_totals_specs(
             tier2_names.append(name)
             continue
         reagg_method = _POST_AGG_TOTALS_METHODS.get(type(op))
-        # A string min/max re-aggregated over the grouped rows loses the
-        # column's collation (SQLite ``COLLATE NOCASE`` then compares the
-        # per-group values in binary order), so it stays on Tier 2.
-        if reagg_method in ("min", "max") and op.dtype.is_string():
+        # A min/max re-aggregated over the grouped rows loses the column's
+        # collation (SQLite ``COLLATE NOCASE`` on TEXT, or any collation on a
+        # text-backed DATE or UUID, then compares the per-group values in
+        # binary order), so those stay on Tier 2. Types Tier 2 cannot carry
+        # (JSON) keep Tier 1: a collated JSON column is the one case left.
+        if reagg_method in ("min", "max") and (
+            op.dtype.is_string() or op.dtype.is_temporal() or op.dtype.is_uuid()
+        ):
             reagg_method = None
         if reagg_method is None:
             tier2_names.append(name)
