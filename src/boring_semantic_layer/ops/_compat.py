@@ -190,6 +190,33 @@ def _leaf_table_op_types() -> tuple[type, ...]:
     return tuple(types)
 
 
+def _refuse_unrebindable(node, target) -> None:
+    """Refuse a relation that reads from its own connection and has no table name.
+
+    A ``con.sql(...)`` result carries the connection it runs on but is not a
+    named table, so bind() cannot look it up in *target*; leaving it in place
+    would silently read the original source. It stays only when *target* is
+    a backend on that same connection.
+    """
+    import ibis as _plain_ibis
+
+    from .._xorq import BaseBackend as XorqBaseBackend
+
+    source = getattr(node, "source", None)
+    if not isinstance(source, (_plain_ibis.backends.BaseBackend, XorqBaseBackend)):
+        return
+    if callable(getattr(target, "table", None)) and _connection_identity(
+        source
+    ) == _connection_identity(target):
+        return
+    raise ValueError(
+        f"Cannot bind {type(node).__name__}: it reads from its own {source.name!r} "
+        "connection and has no table name to look up in the binding target. "
+        "Build the model on the target connection instead (for raw SQL, "
+        "to_semantic_table(target_con.sql(...)))."
+    )
+
+
 def _dtype_family(dtype) -> str:
     # Backends report one logical type with a different width, precision,
     # scale, timezone or nullability (DuckDB's TIMESTAMP is ``timestamp(6)``),
@@ -280,7 +307,8 @@ def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
 
     *target* may be a backend with ``.table()``, a ``Mapping[str, Table]``,
     or a single ``Table`` (when *table* references at most one distinct table
-    name). ``InMemoryTable`` / ``MemTable`` nodes are left untouched.
+    name). ``InMemoryTable`` / ``MemTable`` nodes are left untouched, and a
+    ``con.sql(...)`` result raises unless *target* is its own connection.
     """
     seen_names = _seen_names if _seen_names is not None else set()
     leaf_types = _leaf_table_op_types()
@@ -309,6 +337,7 @@ def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
                     f"table {node.name!r}."
                 )
             return bound_op
+        _refuse_unrebindable(node, target)
         if _kwargs:
             kwargs = dict(zip(node.__argnames__, node.__args__, strict=False))
             kwargs.update(_kwargs)

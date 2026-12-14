@@ -276,6 +276,24 @@ def test_bind_leaves_memtable_untouched():
     assert df["revenue"].tolist() == [5.0, 15.0]
 
 
+def test_bind_refuses_sql_backed_model_on_another_connection():
+    con_a = _make_duckdb_with_orders({"amt": [50.0]})
+    con_b = _make_duckdb_with_orders({"amt": [500.0]})
+    model = to_semantic_table(con_a.sql("SELECT * FROM orders"), name="orders").with_measures(
+        total=lambda t: t.amt.sum()
+    )
+    q = model.aggregate("total")
+    for target in (con_b, {"orders": con_b.table("orders")}, con_b.table("orders")):
+        with pytest.raises(ValueError, match="Cannot bind SQLQueryResult"):
+            q.execute(backend=target)
+        with pytest.raises(ValueError, match="Cannot bind SQLQueryResult"):
+            model.bind(target)
+
+    # Binding to the connection the SQL already runs on is faithful.
+    assert q.execute(backend=con_a)["total"].tolist() == [50.0]
+    assert model.bind(con_a).aggregate("total").execute()["total"].tolist() == [50.0]
+
+
 def test_bind_compound_table_expression():
     tbl = ibis.table({"cust": "string", "amt": "float64"}, name="orders").filter(
         lambda t: t.amt > 15

@@ -26,6 +26,7 @@ try:
     from xorq.expr.relations import CachedNode, Read, RemoteTable, Tag
     from xorq.vendor import ibis
     from xorq.vendor.ibis import _
+    from xorq.vendor.ibis.backends import BaseBackend
     from xorq.vendor.ibis.backends.profiles import Profile
     from xorq.vendor.ibis.common.collections import FrozenDict, FrozenOrderedDict
     from xorq.vendor.ibis.common.deferred import (
@@ -107,6 +108,7 @@ try:
 except ImportError:
     import ibis
     from ibis import selectors
+    from ibis.backends import BaseBackend
     from ibis.common.collections import FrozenDict, FrozenOrderedDict
     from ibis.common.deferred import (
         Attr,
@@ -221,6 +223,7 @@ except ImportError:
 
 __all__ = [
     "Attr",
+    "BaseBackend",
     "BinaryOperator",
     "CachedNode",
     "Call",
