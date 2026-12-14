@@ -107,7 +107,9 @@ def test_semantic_view_hashable_and_to_json():
     assert j1["description"] == "Top carriers"
     assert j1["metadata"] == {"owner": "analytics", "tags": ["core"]}
 
-    v_fn = SemanticView(expr=lambda m: m.group_by("carrier").aggregate("flight_count"), description="Fn")
+    v_fn = SemanticView(
+        expr=lambda m: m.group_by("carrier").aggregate("flight_count"), description="Fn"
+    )
     assert isinstance(hash(v_fn), int)
     assert v_fn.to_json() == {"description": "Fn", "type": "callable"}
 
@@ -130,7 +132,10 @@ def test_with_views_definition_styles_and_introspection(flights_model):
             "measures": ["flight_count"],
             "filters": [{"field": "origin", "operator": "=", "value": "JFK"}],
         },
-        custom_fn=lambda m: m.group_by("origin").aggregate("flight_count").order_by("origin").limit(2),
+        custom_fn=lambda m: m.group_by("origin")
+        .aggregate("flight_count")
+        .order_by("origin")
+        .limit(2),
     )
 
     assert model.views == ("top_carriers", "jfk_summary", "custom_fn")
@@ -245,9 +250,7 @@ def test_declarative_view_refinement_and_limit_clear(flights_model):
     }
 
     df_having = (
-        bound.limit(None)
-        .having({"field": "flight_count", "operator": ">", "value": 1})
-        .execute()
+        bound.limit(None).having({"field": "flight_count", "operator": ">", "value": 1}).execute()
     )
     assert set(df_having["carrier"]) == {"AA", "UA"}
 
@@ -262,18 +265,15 @@ def test_declarative_view_refinement_and_limit_clear(flights_model):
     assert df_having_then_filter["flight_count"].sum() == 3
 
     # refine() with dimensions, measures, add_measures, order_by, and ibis._ Deferred
-    df_refined = (
-        bound.refine(
-            dimensions=["origin"],
-            measures=["flight_count"],
-            add_measures=["total_distance"],
-            order_by=[("origin", "asc")],
-            filters=[ibis._.origin != "ORD"],
-            having=[ibis._.flight_count >= 1],
-            limit=None,
-        )
-        .execute()
-    )
+    df_refined = bound.refine(
+        dimensions=["origin"],
+        measures=["flight_count"],
+        add_measures=["total_distance"],
+        order_by=[("origin", "asc")],
+        filters=[ibis._.origin != "ORD"],
+        having=[ibis._.flight_count >= 1],
+        limit=None,
+    ).execute()
     assert list(df_refined["origin"]) == ["JFK", "LAX"]
     assert "total_distance" in df_refined.columns
 
@@ -289,12 +289,7 @@ def test_declarative_view_refinement_and_limit_clear(flights_model):
     assert len(df_tg) == 3
 
     # group_by / aggregate extends
-    df_ext = (
-        bound.limit(None)
-        .group_by("origin")
-        .aggregate("avg_distance")
-        .execute()
-    )
+    df_ext = bound.limit(None).group_by("origin").aggregate("avg_distance").execute()
     assert "origin" in df_ext.columns
     assert "avg_distance" in df_ext.columns
 
@@ -350,11 +345,7 @@ def test_callable_view_refinement_and_peeling(flights_model):
     assert df_jfk["flight_count"].sum() == 3
 
     # Post-agg having peels limit & order_by, filters, and re-applies order_by
-    df_having = (
-        bound.limit(None)
-        .having(lambda t: t.flight_count > 1)
-        .execute()
-    )
+    df_having = bound.limit(None).having(lambda t: t.flight_count > 1).execute()
     assert set(df_having["carrier"]) == {"AA", "UA"}
 
     # Override order_by
@@ -385,9 +376,18 @@ def test_create_view_sql_multidialect_and_quoting(flights_model):
         "carrier_stats", sql_name="analytics.carrier_stats", dialect="duckdb", or_replace=True
     )
     assert 'CREATE OR REPLACE VIEW "analytics"."carrier_stats" AS' in duck_sql
-    assert "COMMENT ON VIEW \"analytics\".\"carrier_stats\" IS 'O''Hare''s carrier summary';" in duck_sql
-    assert 'COMMENT ON COLUMN "analytics"."carrier_stats"."carrier" IS \'Airline carrier code\';' in duck_sql
-    assert 'COMMENT ON COLUMN "analytics"."carrier_stats"."flight_count" IS \'Total flights\';' in duck_sql
+    assert (
+        "COMMENT ON VIEW \"analytics\".\"carrier_stats\" IS 'O''Hare''s carrier summary';"
+        in duck_sql
+    )
+    assert (
+        'COMMENT ON COLUMN "analytics"."carrier_stats"."carrier" IS \'Airline carrier code\';'
+        in duck_sql
+    )
+    assert (
+        'COMMENT ON COLUMN "analytics"."carrier_stats"."flight_count" IS \'Total flights\';'
+        in duck_sql
+    )
 
     pg_sql = model.view("carrier_stats").to_create_view_sql("carrier_stats", dialect="postgres")
     assert 'CREATE VIEW "carrier_stats" AS' in pg_sql
@@ -439,9 +439,7 @@ def test_create_view_sql_multidialect_and_quoting(flights_model):
     # Multi-line column description in SQLite emits '--' on every line
     ml_model = flights_model.with_dimensions(
         carrier=Dimension(expr=lambda t: t.carrier, description="Line one\nLine two")
-    ).with_views(
-        ml_view=SemanticView(dimensions=["carrier"], measures=["flight_count"])
-    )
+    ).with_views(ml_view=SemanticView(dimensions=["carrier"], measures=["flight_count"]))
     sqlite_ml = ml_model.to_create_view_sql("ml_view", dialect="sqlite")
     assert "-- carrier: Line one\n--   Line two" in sqlite_ml
 

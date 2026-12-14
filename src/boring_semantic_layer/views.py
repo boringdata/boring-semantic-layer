@@ -315,7 +315,9 @@ def _normalize_order_key_for_op(key: Any) -> Any:
 def _all_simple_order_keys(keys: Sequence[Any]) -> bool:
     return all(
         isinstance(k, str)
-        or (isinstance(k, tuple) and len(k) == 2 and isinstance(k[0], str) and isinstance(k[1], str))
+        or (
+            isinstance(k, tuple) and len(k) == 2 and isinstance(k[0], str) and isinstance(k[1], str)
+        )
         for k in keys
     )
 
@@ -501,7 +503,11 @@ class BoundSemanticView:
                 filtered_source = filtered_source.filter(fn)
 
             fn_view = _unwrap(self.spec.expr)
-            res = fn_view.resolve(filtered_source) if _is_deferred(fn_view) else fn_view(filtered_source)
+            res = (
+                fn_view.resolve(filtered_source)
+                if _is_deferred(fn_view)
+                else fn_view(filtered_source)
+            )
 
             need_peel = (
                 bool(self._extra_having)
@@ -538,9 +544,7 @@ class BoundSemanticView:
 
             if self._order_by_override is not _UNSET:
                 if self._order_by_override:
-                    order_keys = [
-                        _normalize_order_key_for_op(k) for k in self._order_by_override
-                    ]
+                    order_keys = [_normalize_order_key_for_op(k) for k in self._order_by_override]
                     base_expr = base_expr.order_by(*order_keys)
             else:
                 for keys in reversed(saved_orders):
@@ -578,13 +582,9 @@ class BoundSemanticView:
             eff_time_grains = dict(self.spec.time_grains) if self.spec.time_grains else None
 
         eff_order_by = (
-            self._order_by_override
-            if self._order_by_override is not _UNSET
-            else self.spec.order_by
+            self._order_by_override if self._order_by_override is not _UNSET else self.spec.order_by
         )
-        eff_limit = (
-            self._limit_override if self._limit_override is not _UNSET else self.spec.limit
-        )
+        eff_limit = self._limit_override if self._limit_override is not _UNSET else self.spec.limit
 
         simple_order = _all_simple_order_keys(eff_order_by)
         query_order_by = (
@@ -713,9 +713,7 @@ def _collect_column_descriptions(
         dims = source.get_dimensions() if hasattr(source, "get_dimensions") else {}
         meas = source.get_measures() if hasattr(source, "get_measures") else {}
         calc = (
-            source.get_calculated_measures()
-            if hasattr(source, "get_calculated_measures")
-            else {}
+            source.get_calculated_measures() if hasattr(source, "get_calculated_measures") else {}
         )
         field_sources = (dims, meas, calc)
         for col in output_columns:
@@ -756,9 +754,7 @@ def render_create_view_sql(
         query_expr = target
         source = target
         eff_name = (
-            (getattr(target, "name", None) or "semantic_view")
-            if view_name is None
-            else view_name
+            (getattr(target, "name", None) or "semantic_view") if view_name is None else view_name
         )
         eff_desc = description if description is not None else getattr(target, "description", None)
 

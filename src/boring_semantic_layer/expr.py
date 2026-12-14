@@ -260,9 +260,7 @@ class SemanticTable(ir.Table):
         if name not in views_map:
             available = sorted(views_map.keys())
             hint = format_suggestions(name, available)
-            raise UnknownFieldError(
-                f"Unknown view {name!r}. Declared views: {available}.{hint}"
-            )
+            raise UnknownFieldError(f"Unknown view {name!r}. Declared views: {available}.{hint}")
         return BoundSemanticView(source=self, name=name, spec=views_map[name])
 
     def to_create_view_sql(
