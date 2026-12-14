@@ -450,11 +450,10 @@ class SemanticTable(ir.Table):
             node = getattr(node, "source", None)
 
         if _is_query_result(op):
+            # Bind every derivation to the input table, as ibis' own
+            # mutate does, so the result equals .to_ibis().mutate(...).
             tbl = self.to_ibis()
-            for name, fn in post.items():
-                resolved = _resolve_expr(fn, tbl)
-                tbl = tbl.mutate(**{name: resolved})
-            return tbl
+            return tbl.mutate(**{name: _resolve_expr(fn, tbl) for name, fn in post.items()})
 
         def contains_join(node) -> bool:
             if isinstance(node, SemanticJoinOp):

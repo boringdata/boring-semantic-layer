@@ -144,6 +144,22 @@ class TestPostAggMutate:
         assert isinstance(idx_res, xo.Table)
         assert idx_res.execute()["one"].unique().tolist() == [1]
 
+    def test_mutate_binds_every_kwarg_to_the_input_table(self, orders):
+        # Like ibis' own mutate: a later kwarg reads the input column, not
+        # the value an earlier kwarg just wrote to the same name.
+        wrapped = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        res = wrapped.mutate(revenue=lambda t: t.revenue * 10, orig=lambda t: t.revenue)
+        expected = wrapped.to_ibis().mutate(
+            revenue=lambda t: t.revenue * 10, orig=lambda t: t.revenue
+        )
+        df = res.execute()
+        assert df["orig"].tolist() == [40, 60]
+        assert df.equals(expected.execute())
+
+        idx = orders.index("cust")
+        idx_df = idx.mutate(weight=_.weight * 10, orig=_.weight).execute()
+        assert (idx_df["weight"] == idx_df["orig"] * 10).all()
+
 
 class TestSemanticIndexOpQueryResult:
     def test_index_select_and_mutate(self, orders):

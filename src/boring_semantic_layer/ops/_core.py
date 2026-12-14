@@ -4843,10 +4843,7 @@ class SemanticIndexOp(Relation):
 
     def mutate(self, **post):
         tbl = self.to_ibis()
-        for name, fn in post.items():
-            resolved = _resolve_expr(fn, tbl)
-            tbl = tbl.mutate(**{name: resolved})
-        return tbl
+        return tbl.mutate(**{name: _resolve_expr(fn, tbl) for name, fn in post.items()})
 
 
 def _find_root_model(node: Any) -> SemanticTableOp | None:
