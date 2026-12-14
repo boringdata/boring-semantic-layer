@@ -654,6 +654,7 @@ def _build_semantic_model_from_roots(
     field_filter: set | None = None,
     materialized_result: bool = False,
     source: Any = None,
+    source_join: Any = None,
 ) -> SemanticModel:
     # A model derived from a materialized query result stays a result model
     # (executable); a model derived from raw sources stays a definition.
@@ -683,6 +684,7 @@ def _build_semantic_model_from_roots(
         dimensions=all_dims,
         measures=all_measures,
         calc_measures=all_calc,
+        _source_join=source_join,
         _materialized_result=materialized,
     )
 
@@ -1473,6 +1475,10 @@ class SemanticJoin(SemanticTable):
             all_roots,
             materialized_result=_has_prior_aggregate(self.op()),
             source=self.op(),
+            # Keep the join as provenance, as with_dimensions() does, so a
+            # leaf measure on the flattened model still pre-aggregates at
+            # its own grain instead of summing fanned-out joined rows.
+            source_join=self.op(),
         )
 
     def with_dimensions(self, **dims) -> SemanticModel:
@@ -1624,20 +1630,29 @@ class SemanticFilter(SemanticTable):
     def calc_measures(self):
         return dict(self.get_calculated_measures())
 
-    def as_table(self) -> SemanticModel:
+    def as_table(self) -> SemanticTable:
+        base = self._metadata_source()
+        if isinstance(base, SemanticJoinOp) or getattr(base, "_source_join", None) is not None:
+            # Flattening a filtered join would erase both the join and its
+            # predicates, so leaf measures would sum fanned-out rows. Keep the
+            # filter chain over a join-backed model instead, as
+            # with_dimensions() does.
+            return self.with_dimensions()
         all_roots = _find_all_root_models(self.op().source)
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
             all_roots,
             materialized_result=_has_prior_aggregate(self.op()),
+            source=self.op(),
         )
 
     def with_dimensions(self, **dims) -> SemanticTable:
         """Add or update dimensions while retaining filter/join lineage."""
         all_roots = _find_all_root_models(self.op().source)
-        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
-        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
-        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_dims, existing_meas, existing_calc = (
+            _get_merged_fields(all_roots, kind, source=self.op())
+            for kind in ("dimensions", "measures", "calc_measures")
+        )
 
         return _replace_metadata_preserving_filters(
             self.op(),
@@ -1649,9 +1664,10 @@ class SemanticFilter(SemanticTable):
     def with_measures(self, **meas) -> SemanticTable:
         """Add or update measures while retaining filter/join lineage."""
         all_roots = _find_all_root_models(self.op().source)
-        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
-        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
-        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_dims, existing_meas, existing_calc = (
+            _get_merged_fields(all_roots, kind, source=self.op())
+            for kind in ("dimensions", "measures", "calc_measures")
+        )
 
         new_base_meas = dict(existing_meas)
         new_calc_meas = dict(existing_calc)
@@ -2125,6 +2141,7 @@ class SemanticOrderBy(SemanticTable):
             self.op().to_untagged(),
             all_roots,
             materialized_result=_has_prior_aggregate(self.op()),
+            source=self.op(),
         )
 
 
@@ -2178,6 +2195,7 @@ class SemanticLimit(SemanticTable):
             self.op().to_untagged(),
             all_roots,
             materialized_result=_has_prior_aggregate(self.op()),
+            source=self.op(),
         )
 
 
@@ -2227,6 +2245,7 @@ class SemanticUnnest(SemanticTable):
             self.op().to_untagged(),
             all_roots,
             materialized_result=_has_prior_aggregate(self.op()),
+            source=self.op(),
         )
 
     def with_dimensions(self, **dims) -> SemanticModel:
@@ -2314,4 +2333,5 @@ class SemanticProject(SemanticTable):
             all_roots,
             field_filter=set(self.fields),
             materialized_result=_has_prior_aggregate(self.op()),
+            source=self.op(),
         )
