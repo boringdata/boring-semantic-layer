@@ -731,11 +731,14 @@ def prepare_totals_specs(
     Tier 1 covers decomposable base measures in ``_WINDOW_REAGG_METHODS``
     (``Sum``, ``Count``, ``CountStar``, ``Min``, ``Max``, ``Any``, ``All``)
     plus ``Mean`` (decomposed into hidden ``__bsl_mean_sum_<m>`` and
-    ``__bsl_mean_cnt_<m>`` specs in ``regular_specs`` when grouped; a
-    grouped decimal ``Mean`` stays in Tier 2 to keep its decimal type).
+    ``__bsl_mean_cnt_<m>`` specs in ``regular_specs`` when grouped).
     Tier 2 covers remaining non-decomposable measures (``Median``,
     ``Quantile``, ``CountDistinct``, ``StandardDev``, ``Variance``, etc.)
-    which use pre-group-by ``attach_windowed_totals``.
+    which use pre-group-by ``attach_windowed_totals``. Grouped
+    floating-point ``Sum`` and non-integer ``Mean`` totals stay in Tier 2
+    too: re-summing per-group float subtotals can cancel catastrophically
+    (``1e16 + 1`` and ``-1e16`` in different groups sum to ``0``), and
+    SUM / COUNT would turn a decimal mean's total into float64.
     """
     tier1_reagg: dict[str, str | None] = {}
     tier1_mean: dict[str, tuple[str, str]] = {}
@@ -754,21 +757,22 @@ def prepare_totals_specs(
 
         reagg_method = _WINDOW_REAGG_METHODS.get(type(op))
         if reagg_method is not None:
-            tier1_reagg[name] = reagg_method if has_group_by else None
-        elif mean_cls is not None and type(op) is mean_cls:
-            if has_group_by and op.dtype.is_decimal():
-                # SUM / COUNT would turn a decimal mean's total into float64
-                # (ibis types the mean as the input decimal); keep it on the
-                # pre-agg window path so the total keeps the mean's type.
+            if has_group_by and reagg_method == "sum" and op.dtype.is_floating():
                 tier2_names.append(name)
-            elif has_group_by:
+            else:
+                tier1_reagg[name] = reagg_method if has_group_by else None
+        elif mean_cls is not None and type(op) is mean_cls:
+            arg_dtype = op.arg.dtype
+            if not has_group_by:
+                tier1_reagg[name] = None
+            elif arg_dtype.is_integer() or arg_dtype.is_boolean():
                 sum_col = f"{MEAN_SUM_PREFIX}{name}"
                 cnt_col = f"{MEAN_CNT_PREFIX}{name}"
                 regular_specs[sum_col] = _make_mean_sum_spec(regular_specs[name])
                 regular_specs[cnt_col] = _make_mean_cnt_spec(regular_specs[name])
                 tier1_mean[name] = (sum_col, cnt_col)
             else:
-                tier1_reagg[name] = None
+                tier2_names.append(name)
         else:
             tier2_names.append(name)
 

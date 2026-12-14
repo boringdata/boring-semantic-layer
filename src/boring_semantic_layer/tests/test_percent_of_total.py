@@ -285,3 +285,35 @@ def test_all_totals_integer_division_dialects():
     for dialect in ("postgres", "datafusion"):
         sql = xibis.to_sql(expr, dialect=dialect)
         assert "DOUBLE PRECISION" in sql.upper(), f"Expected float cast in {dialect}: {sql}"
+
+
+def test_all_totals_float_sum_and_mean_do_not_cancel_across_groups():
+    """Grouped float Sum / Mean totals equal SUM / AVG over the base rows.
+
+    Re-summing per-group float subtotals cancels ``1e16 + 1.0`` against
+    ``-1e16`` (total 0, mean 0, shares +-inf), so float totals stay on
+    the pre-aggregation window path.
+    """
+    con = ibis.duckdb.connect(":memory:")
+    con.raw_sql("CREATE TABLE float_cancel (g INTEGER, v DOUBLE)")
+    con.raw_sql("INSERT INTO float_cancel VALUES (1, 1e16), (2, -1e16), (1, 1.0)")
+    [(base_sum, base_avg)] = con.raw_sql("SELECT SUM(v), AVG(v) FROM float_cancel").fetchall()
+    group_sums = dict(con.raw_sql("SELECT g, SUM(v) FROM float_cancel GROUP BY g").fetchall())
+    assert base_sum == 1.0  # the fixture only bites if the base total is not 0
+
+    model = (
+        to_semantic_table(con.table("float_cancel"), "float_cancel")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(v_sum=lambda t: t.v.sum(), v_mean=lambda t: t.v.mean())
+        .with_measures(
+            all_sum=lambda t: t.all(t.v_sum),
+            all_mean=lambda t: t.all(t.v_mean),
+            share=lambda t: t.v_sum / t.all(t.v_sum),
+        )
+    )
+    out = model.group_by("g").aggregate("all_sum", "all_mean", "share").order_by("g").execute()
+    assert out["all_sum"].tolist() == [base_sum, base_sum]
+    assert out["all_mean"].tolist() == pytest.approx([base_avg, base_avg])
+    assert out["share"].tolist() == pytest.approx(
+        [group_sums[1] / base_sum, group_sums[2] / base_sum]
+    )

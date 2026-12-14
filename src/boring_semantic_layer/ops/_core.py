@@ -1801,12 +1801,14 @@ def _compile_aggregation(
 
     # --- Attach totals (Tier 1 post-agg OVER(), Tier 2 pre-agg) ------
     # Tier 1: decomposable base measures (Sum, Count, CountStar, Min,
-    # Max, Any, All, plus Mean decomposed into hidden sum/count) are
-    # re-aggregated post-GROUP BY via ``OVER ()`` (or read directly when
-    # ungrouped).
+    # Max, Any, All, plus an integer Mean decomposed into hidden
+    # sum/count) are re-aggregated post-GROUP BY via ``OVER ()`` (or read
+    # directly when ungrouped).
     # Tier 2: non-decomposable measures (Median, Quantile, CountDistinct,
-    # StandardDev, Variance, etc.) compute the window function over the
-    # base before GROUP BY and carry it through via ``min()`` / ``any()``.
+    # StandardDev, Variance, etc.), and grouped float Sum / non-integer
+    # Mean (re-summing float subtotals can cancel), compute the window
+    # function over the base before GROUP BY and carry it through via
+    # ``min()`` / ``any()``.
     #
     # Calc-of-calc-AllOf (an AllOf-using calc that references a calc,
     # not a base measure — e.g. ``t.all(t.avg_distance)`` where

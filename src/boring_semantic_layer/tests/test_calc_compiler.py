@@ -725,3 +725,38 @@ def test_ibis_calc_scope_nested_all_is_idempotent():
         virtual_agg_schema={"m": "int64"},
     )
     assert expr_compound_single.op() == expr_compound_nested.op()
+
+
+def test_prepare_totals_specs_keeps_float_sum_and_non_integer_mean_pre_agg():
+    """Grouped float Sum and float/decimal Mean stay in Tier 2; ungrouped they read the column."""
+    from boring_semantic_layer.calc_compiler import prepare_totals_specs
+
+    base = xibis.table(
+        {"g": "string", "i": "int64", "f": "float64", "d": "decimal(10, 2)"}, "tier_float"
+    )
+
+    def specs():
+        return {
+            "i_sum": lambda t: t.i.sum(),
+            "d_sum": lambda t: t.d.sum(),
+            "f_sum": lambda t: t.f.sum(),
+            "f_min": lambda t: t.f.min(),
+            "f_mean": lambda t: t.f.mean(),
+            "d_mean": lambda t: t.d.mean(),
+        }
+
+    grouped_specs = specs()
+    tier1_reagg, tier1_mean, tier2_names = prepare_totals_specs(
+        base, grouped_specs, list(grouped_specs), has_group_by=True
+    )
+    assert tier1_reagg == {"i_sum": "sum", "d_sum": "sum", "f_min": "min"}
+    assert tier1_mean == {}
+    assert set(tier2_names) == {"f_sum", "f_mean", "d_mean"}
+
+    ungrouped_specs = specs()
+    tier1_reagg, tier1_mean, tier2_names = prepare_totals_specs(
+        base, ungrouped_specs, list(ungrouped_specs), has_group_by=False
+    )
+    assert tier1_reagg == dict.fromkeys(ungrouped_specs)
+    assert tier1_mean == {}
+    assert tier2_names == []
