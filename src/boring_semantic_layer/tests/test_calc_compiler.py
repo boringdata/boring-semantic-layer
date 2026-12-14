@@ -752,3 +752,36 @@ def test_calc_of_calc_totals_refuse_group_key_reference():
 
     with pytest.raises(TotalsNotAvailableError, match="weighted"):
         model.group_by("yr").aggregate("share_w").execute()
+
+
+@pytest.mark.parametrize(
+    "order",
+    [("__bsl_inline_sum_0", "r"), ("r", "__bsl_inline_sum_0")],
+    ids=["colliding-calc-first", "colliding-calc-last"],
+)
+def test_lifted_reduction_name_skips_user_calc_names(order):
+    """A lifted reduction must not take the name of a user's calc measure.
+
+    Reserving only the aggregation's measure names let ``x.sum()`` lift to
+    ``__bsl_inline_sum_0`` beside a user calc of that name; whichever was
+    computed last overwrote the other, so ``r`` read ``n * 5``.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count())
+        .with_measures(
+            __bsl_inline_sum_0=lambda t: t.n * 5,
+            r=lambda t: t.x.sum() / t.n,
+        )
+    )
+
+    df = model.group_by("k").aggregate(*order).execute().sort_values("k")
+    # k=1: x=10+20 over 2 rows; k=2,3,4: one row each.
+    assert df["r"].tolist() == pytest.approx([15.0, 70.0, 100.0, 200.0])
+    assert df["__bsl_inline_sum_0"].tolist() == [10, 5, 5, 5]

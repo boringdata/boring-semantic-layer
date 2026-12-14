@@ -1735,7 +1735,14 @@ def _compile_aggregation(
                     base_tbl,
                     totals_virtual_agg_tbl=totals_vt,
                     group_keys=by_cols,
-                    reserved_names=agg_specs,
+                    # Every column name the aggregation already uses: a
+                    # lifted name equal to a calc, measure or group key
+                    # would be overwritten by (or overwrite) that column.
+                    reserved_names=(
+                        frozenset(virtual_schema_real)
+                        | frozenset(calc_specs)
+                        | frozenset(agg_specs)
+                    ),
                 )
                 analysis = analyze_calc_expr(
                     new_expr,

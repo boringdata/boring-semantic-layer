@@ -1057,10 +1057,11 @@ def lift_inline_reductions(
     ``group_keys`` is the set of group-by column names of the enclosing
     aggregation; it gates the non-empty-window rewrite above.
 
-    ``reserved_names`` holds column names already taken in the enclosing
-    aggregation (e.g. anonymous names lifted from an earlier calc). Lifted
-    names skip them, so two calcs lifting different reductions of the same
-    kind never share an anonymous column.
+    ``reserved_names`` holds every column name already taken in the
+    enclosing aggregation: measures, calc measures, group keys and names
+    lifted from an earlier calc. Lifted names skip them, so a lifted column
+    never shares a name with another column (which would silently read or
+    overwrite the wrong value).
 
     Returns ``(rewritten_expr, new_vt, new_totals_vt, lifted)`` where
     ``lifted`` maps anonymous names to the original scalar reduction
