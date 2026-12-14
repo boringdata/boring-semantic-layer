@@ -30,12 +30,16 @@ def orders():
         },
     )
     t = t.mutate(order_date=t.order_date.cast("date"))
-    return to_semantic_table(t, name="orders").with_dimensions(
-        cust=lambda x: x.cust,
-        order_date={"expr": lambda x: x.order_date, "is_time_dimension": True},
-    ).with_measures(
-        revenue=lambda x: x.amt.sum(),
-        order_count=lambda x: x.id.count(),
+    return (
+        to_semantic_table(t, name="orders")
+        .with_dimensions(
+            cust=lambda x: x.cust,
+            order_date={"expr": lambda x: x.order_date, "is_time_dimension": True},
+        )
+        .with_measures(
+            revenue=lambda x: x.amt.sum(),
+            order_count=lambda x: x.id.count(),
+        )
     )
 
 
