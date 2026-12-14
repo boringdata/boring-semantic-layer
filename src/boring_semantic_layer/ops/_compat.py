@@ -14,7 +14,19 @@ from contextvars import ContextVar
 
 logger = logging.getLogger(__name__)
 
-_refusing_mixed_flavors: ContextVar[bool] = ContextVar("bsl_refusing_mixed_flavors", default=False)
+
+class _MixedFlavorGuard:
+    """One evaluation's switch; a copied context (an asyncio task) shares it."""
+
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = True
+
+
+_refusing_mixed_flavors: ContextVar[_MixedFlavorGuard | None] = ContextVar(
+    "bsl_refusing_mixed_flavors", default=None
+)
 
 _MIXED_FLAVOR_ERROR = (
     "`{left} {op} {right}` mixes a xorq-backed column with a plain-ibis "
@@ -59,7 +71,8 @@ def _install_mixed_flavor_guard() -> None:
             if (
                 result is NotImplemented
                 and isinstance(other, PlainExpr)
-                and _refusing_mixed_flavors.get()
+                and (guard := _refusing_mixed_flavors.get()) is not None
+                and guard.active
             ):
                 raise TypeError(
                     _MIXED_FLAVOR_ERROR.format(
@@ -81,13 +94,17 @@ def _refuse_mixed_flavor_comparisons():
     """Make mixed-flavor ``==``/``!=`` raise ``TypeError`` inside the block.
 
     Scoped to the current context (thread or task), so BSL turns the guard
-    on only while it evaluates a user's lambda or deferred.
+    on only while it evaluates a user's lambda or deferred. A task created
+    inside the block copies the context, so the guard is switched off as
+    well as unset on exit: the task must not keep refusing afterwards.
     """
     _install_mixed_flavor_guard()
-    token = _refusing_mixed_flavors.set(True)
+    guard = _MixedFlavorGuard()
+    token = _refusing_mixed_flavors.set(guard)
     try:
         yield
     finally:
+        guard.active = False
         _refusing_mixed_flavors.reset(token)
 
 

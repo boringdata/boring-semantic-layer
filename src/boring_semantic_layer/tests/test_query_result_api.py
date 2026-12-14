@@ -349,6 +349,27 @@ class TestMixedFlavorExpressions:
             assert q.select(flag=ifelse).execute()["flag"].tolist() == [1, 0]
             assert q.mutate(flag=ifelse).execute()["flag"].tolist() == [1, 0]
 
+    def test_task_started_in_a_lambda_is_unguarded_after_select(self, orders):
+        """A task created inside a select() lambda copies the context, not the guard's lifetime."""
+        import asyncio
+
+        q = orders.group_by("cust").aggregate("revenue")
+        tasks = []
+
+        async def compare_later(col):
+            return col == ibis.literal("a")
+
+        def flag(t):
+            tasks.append(asyncio.get_running_loop().create_task(compare_later(t.cust)))
+            return t.cust == "a"
+
+        async def run():
+            q.select(flag=flag)
+            return await tasks[0]
+
+        # Runs after select() returned: xorq's own result, not the guard's TypeError.
+        asyncio.run(run())
+
     def test_aggregate_results(self, orders):
         agg = orders.group_by("cust").aggregate("revenue")
         for result in (agg.order_by("cust"), agg.filter(lambda t: t.revenue > 0)):
