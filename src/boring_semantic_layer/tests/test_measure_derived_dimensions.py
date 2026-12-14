@@ -740,3 +740,76 @@ def test_joined_dot_prefix_calc_with_all_and_bracket_derived_dim():
     assert res[1]["share_of_all"] == pytest.approx(1 / 3)
     assert res[1]["bracket_top_sum"] == 1
     assert res[1]["bracket_top_sum_lambda"] == 1
+
+
+def _left_and_doubling_right(left_cols):
+    left = to_semantic_table(ibis.memtable(left_cols), name="l").with_dimensions(id=_.id)
+    right = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "score": [10, 20]}), name="b")
+        .with_dimensions(tw=_.score * 2)
+        .with_measures(bsum=_.tw.sum(), braw=_.score.sum())
+    )
+    return left.join_one(right, on="id")
+
+
+@pytest.mark.parametrize(
+    "left_cols",
+    [
+        {"id": [1, 2], "score": [5, 6]},
+        # An existing ``score_right`` pushes b's ``score`` to ``score_right2``.
+        {"id": [1, 2], "score": [5, 6], "score_right": [99, 88]},
+    ],
+    ids=["right", "right2"],
+)
+def test_joined_filter_before_as_table_keeps_measure_owner(left_cols):
+    joined = _left_and_doubling_right(left_cols)
+    kept = joined.filter(_["l.id"] > 0)
+    # SELECT SUM(score * 2) FROM b = 60; never the left scores (22).
+    assert joined.as_table().aggregate("b.bsum").execute()["b.bsum"].tolist() == [60]
+    assert kept.as_table().aggregate("b.bsum").execute()["b.bsum"].tolist() == [60]
+    by_tw = _records(kept.as_table().group_by("b.tw").aggregate("b.bsum"), "b.tw")
+    assert by_tw == [{"b.tw": 20, "b.bsum": 20}, {"b.tw": 40, "b.bsum": 40}]
+    tmp = _records(
+        kept.with_dimensions(tmp=lambda t: t["b.tw"]).group_by("tmp").aggregate("b.bsum"),
+        "tmp",
+    )
+    assert tmp == [{"tmp": 20, "b.bsum": 20}, {"tmp": 40, "b.bsum": 40}]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_joined_aliased_aggregate_is_not_replaced_by_same_named_leaf_measure(join):
+    left = to_semantic_table(ibis.memtable({"id": [1, 1, 2]}), name="a")
+    right = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "score": [10, 20]}), name="b")
+        .with_dimensions(score=_.score)
+        .with_measures(braw=_.score.sum())
+    )
+    joined = getattr(left, join)(right, on="id")
+
+    def scalar(expr, name):
+        return expr.execute()[name].tolist()
+
+    # Joined rows: (1,10), (1,10), (2,20) -> COUNT(*) = 3, MAX(score) = 20.
+    assert scalar(joined.aggregate(braw=lambda t: t.count()), "braw") == [3]
+    assert scalar(joined.aggregate(braw=lambda t: t["b.score"].max()), "braw") == [20]
+    # A bare reference still means the leaf measure at its own grain (30).
+    assert scalar(joined.aggregate("braw"), "braw") == [30]
+
+
+def test_joined_as_table_keeps_fan_out_protection():
+    # a.id = [1, 1, 2] fans each b row out: the flattened join holds b's
+    # (1, 10) twice, so a flat SUM(score * 2) would be 80, not 60.
+    joined = _left_and_doubling_right({"id": [1, 1, 2]})
+
+    def scalar(expr, name):
+        return expr.execute()[name].tolist()
+
+    assert scalar(joined.aggregate("b.bsum"), "b.bsum") == [60]
+    flat = joined.as_table()
+    assert scalar(flat.aggregate("b.bsum"), "b.bsum") == [60]
+    assert scalar(flat.aggregate("b.braw"), "b.braw") == [30]
+    wrapper = flat.with_measures(w=lambda t: t["b.tw"].sum())
+    assert scalar(wrapper.aggregate("w"), "w") == [60]
+    filtered = joined.filter(_["l.id"] > 1).as_table()
+    assert scalar(filtered.aggregate("b.bsum"), "b.bsum") == [40]
+    assert scalar(joined.filter(_["l.id"] > 0).as_table().aggregate("b.bsum"), "b.bsum") == [60]

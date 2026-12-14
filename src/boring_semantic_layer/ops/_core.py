@@ -3404,7 +3404,11 @@ class SemanticAggregateOp(Relation):
                 for name, fn_wrapped in self.aggs.items():
                     if "." in name:
                         continue
-                    ref = _detect_bare_name_lambda(_unwrap(fn_wrapped)) or name
+                    # Only a bare reference names a stored measure; an
+                    # explicit expression merely shares its output name.
+                    ref = _detect_bare_name_lambda(_unwrap(fn_wrapped))
+                    if ref is None:
+                        continue
                     resolved = _resolve_short_name(
                         ref, merged_base_for_routing, merged_calc_for_routing
                     )
@@ -3481,9 +3485,11 @@ class SemanticAggregateOp(Relation):
                         needed_tables.setdefault(tbl_prefix, set()).add(name)
                         cm = merged_calc_for_prune.get(name)
                     else:
-                        ref = _detect_bare_name_lambda(_unwrap(self.aggs[name])) or name
-                        resolved = _resolve_short_name(
-                            ref, merged_base_for_prune, merged_calc_for_prune
+                        ref = _detect_bare_name_lambda(_unwrap(self.aggs[name]))
+                        resolved = (
+                            _resolve_short_name(ref, merged_base_for_prune, merged_calc_for_prune)
+                            if ref is not None
+                            else None
                         )
                         if resolved and "." in resolved:
                             tbl_prefix = resolved.split(".", 1)[0]
