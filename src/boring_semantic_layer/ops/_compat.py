@@ -304,6 +304,31 @@ def _mapping_key(parts: tuple[str, ...], target: Mapping, seen: _Seen) -> str:
     return key
 
 
+def _catalog_on_target(node, target) -> str | None:
+    """The catalog to look *node* up under on backend *target*.
+
+    A bound table whose catalog is its own connection's default (a DuckDB
+    file stem, ``memory``) keeps that catalog only where *target* has it, so
+    the lookup lands in *target*'s default catalog instead. Any other catalog
+    is kept, and *target* resolves the table or refuses it.
+    """
+    catalog = getattr(getattr(node, "namespace", None), "catalog", None)
+    source = getattr(node, "source", None)
+    if catalog is None or source is None:
+        return catalog
+    try:
+        source_default = source.current_catalog
+    except Exception:
+        source_default = None  # unknown, so keep the catalog
+    if catalog != source_default:
+        return catalog
+    try:
+        on_target = catalog in target.list_catalogs()
+    except Exception:
+        on_target = False
+    return catalog if on_target else None
+
+
 def _resolve_table_node(
     node,
     target,
@@ -316,12 +341,11 @@ def _resolve_table_node(
     seen.setdefault(parts, key)
 
     if callable(getattr(target, "table", None)):
-        # Only forward namespace (catalog/database) from UnboundTable; rebinding an
-        # already-bound DatabaseTable across backends must not leak the old backend's
-        # catalog (e.g. a SQLite/DuckDB filename stem) into the new backend.
-        ns = getattr(node, "namespace", None) if type(node).__name__ == "UnboundTable" else None
-        catalog = getattr(ns, "catalog", None)
-        database = getattr(ns, "database", None)
+        # Keep the database (schema): a.orders and b.orders are different
+        # tables on any connection, so dropping it would read whichever
+        # orders the target's default schema holds.
+        catalog = _catalog_on_target(node, target)
+        database = getattr(getattr(node, "namespace", None), "database", None)
         if catalog is not None and database is not None:
             tbl = target.table(node.name, database=(catalog, database))
         elif catalog is not None:

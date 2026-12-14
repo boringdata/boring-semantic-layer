@@ -264,6 +264,81 @@ def test_bind_self_join_of_one_table_to_a_single_table_or_bare_key():
         assert df["left_orders.total"].tolist() == df["right_orders.total"].tolist() == [10.0]
 
 
+def _orders_in_three_schemas(scale):
+    """A connection holding a.orders, b.orders and main.orders, with distinct amounts."""
+    con = ibis.duckdb.connect(":memory:")
+    for schema, amt in (("a", 10), ("b", 90), ("main", 777)):
+        con.raw_sql(
+            f"CREATE SCHEMA IF NOT EXISTS {schema};"
+            f"CREATE TABLE {schema}.orders AS SELECT 1::BIGINT AS id, {amt * scale}::BIGINT AS amt"
+        )
+    return con
+
+
+def _total_by_id(tbl, name):
+    return (
+        to_semantic_table(tbl, name=name)
+        .with_dimensions(id=lambda t: t.id)
+        .with_measures(total=lambda t: t.amt.sum())
+    )
+
+
+def test_rebind_keeps_the_schema_of_bound_tables():
+    con1, con2 = _orders_in_three_schemas(1), _orders_in_three_schemas(2)
+
+    def joined(a_tbl, b_tbl):
+        a, b = _total_by_id(a_tbl, "a"), _total_by_id(b_tbl, "b")
+        return a.join_one(b, on="id").group_by("a.id").aggregate("a.total", "b.total")
+
+    def totals(df):
+        return df["a.total"].tolist() + df["b.total"].tolist()
+
+    bound = joined(con1.table("orders", database="a"), con1.table("orders", database="b"))
+    assert totals(bound.execute()) == [10, 90]
+    # Its own connection, another one, or a bind() chain: never the default schema's orders.
+    assert totals(bound.execute(backend=con1)) == [10, 90]
+    assert totals(bound.execute(backend=con2)) == [20, 180]
+    single = _total_by_id(con1.table("orders", database="a"), "a").aggregate("total")
+    assert single.execute(backend=con1)["total"].tolist() == [10]
+
+    unbound = joined(
+        *(ibis.table({"id": "int64", "amt": "int64"}, name="orders", database=s) for s in "ab")
+    )
+    assert totals(unbound.execute(backend=con2)) == [20, 180]
+    assert totals(unbound.bind(con1).execute(backend=con2)) == [20, 180]
+
+    # A target without the schema refuses the table instead of reading its bare name.
+    only_main = ibis.duckdb.connect(":memory:")
+    only_main.raw_sql("CREATE TABLE orders AS SELECT 1::BIGINT AS id, 5::BIGINT AS amt")
+    with pytest.raises(Exception, match="orders"):
+        single.execute(backend=only_main)
+
+
+def test_rebind_drops_only_the_source_connection_default_catalog(tmp_path):
+    source = ibis.duckdb.connect(str(tmp_path / "source_db.duckdb"))
+    source.raw_sql("CREATE SCHEMA s; CREATE TABLE s.orders AS SELECT 1 AS id, 5 AS amt")
+    ext = ibis.duckdb.connect(str(tmp_path / "ext.duckdb"))
+    ext.raw_sql("CREATE TABLE orders AS SELECT 1 AS id, 3 AS amt")
+    ext.disconnect()
+    source.raw_sql(f"ATTACH '{tmp_path / 'ext.duckdb'}' AS ext")
+    target = ibis.duckdb.connect(":memory:")
+    target.raw_sql(
+        "CREATE SCHEMA s; CREATE TABLE s.orders AS SELECT 1 AS id, 6 AS amt;"
+        "CREATE TABLE orders AS SELECT 1 AS id, 999 AS amt"
+    )
+
+    # The file stem is the source's own default catalog: the target's default stands in.
+    stem = _total_by_id(source.table("orders", database=("source_db", "s")), "o")
+    assert stem.aggregate("total").execute(backend=source)["total"].tolist() == [5]
+    assert stem.aggregate("total").execute(backend=target)["total"].tolist() == [6]
+
+    # Any other catalog is the table's own: a target without it refuses the table.
+    attached = _total_by_id(source.table("orders", database=("ext", "main")), "o")
+    assert attached.aggregate("total").execute(backend=source)["total"].tolist() == [3]
+    with pytest.raises(Exception, match="ext"):
+        attached.aggregate("total").execute(backend=target)
+
+
 def test_rebind_con1_to_con2():
     con1 = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]})
     con2 = _make_duckdb_with_orders(
