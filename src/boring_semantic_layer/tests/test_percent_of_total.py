@@ -662,3 +662,23 @@ def test_all_totals_date_min_max_keep_sqlite_collation():
     out = model.group_by("g").aggregate("low", "high").execute()
     assert [str(v)[:10] for v in out["low"]] == ["2024-02-01", "2024-02-01"]
     assert [str(v)[:10] for v in out["high"]] == ["2024-01-01", "2024-01-01"]
+
+
+def test_all_totals_json_min_max_keep_sqlite_collation():
+    """JSON min/max totals follow the column's collation, like native SQLite."""
+    con = ibis.sqlite.connect()
+    con.raw_sql("CREATE TABLE collated_json (g INTEGER, v JSON COLLATE NOCASE)")
+    con.raw_sql("""INSERT INTO collated_json VALUES (1, '"a"'), (2, '"Z"')""")
+    native = con.raw_sql("SELECT MIN(v), MAX(v) FROM collated_json").fetchall()
+    assert native == [('"a"', '"Z"')]
+
+    model = (
+        to_semantic_table(con.table("collated_json"), "collated_json")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(lo=lambda t: t.v.min(), hi=lambda t: t.v.max())
+        .with_measures(low=lambda t: t.all(t.lo), high=lambda t: t.all(t.hi))
+    )
+    out = model.group_by("g").aggregate("low", "high").execute()
+    # Plain ibis decodes the JSON strings; xorq returns them as JSON text.
+    assert [str(v).strip('"') for v in out["low"]] == ["a", "a"]
+    assert [str(v).strip('"') for v in out["high"]] == ["Z", "Z"]

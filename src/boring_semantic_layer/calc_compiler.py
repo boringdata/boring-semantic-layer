@@ -682,6 +682,9 @@ def _carry_constant_total_col(col_expr):
     if dt is not None:
         if dt.is_boolean():
             return col_expr.any()
+        # The carried value is one constant per group, so MIN only has to
+        # exist for the type: JSON qualifies (SQLite, DuckDB) though ibis
+        # does not call it orderable.
         is_orderable = (
             dt.is_numeric()
             or dt.is_string()
@@ -689,6 +692,7 @@ def _carry_constant_total_col(col_expr):
             or dt.is_binary()
             or dt.is_uuid()
             or dt.is_interval()
+            or dt.is_json()
         )
         if not is_orderable:
             raise TotalsNotAvailableError(
@@ -760,11 +764,11 @@ def prepare_totals_specs(
         reagg_method = _POST_AGG_TOTALS_METHODS.get(type(op))
         # A min/max re-aggregated over the grouped rows loses the column's
         # collation (SQLite ``COLLATE NOCASE`` on TEXT, or any collation on a
-        # text-backed DATE or UUID, then compares the per-group values in
-        # binary order), so those stay on Tier 2. Types Tier 2 cannot carry
-        # (JSON) keep Tier 1: a collated JSON column is the one case left.
+        # text-backed DATE, UUID or JSON, then compares the per-group values
+        # in binary order), so those stay on Tier 2.
+        dtype = op.dtype
         if reagg_method in ("min", "max") and (
-            op.dtype.is_string() or op.dtype.is_temporal() or op.dtype.is_uuid()
+            dtype.is_string() or dtype.is_temporal() or dtype.is_uuid() or dtype.is_json()
         ):
             reagg_method = None
         if reagg_method is None:
