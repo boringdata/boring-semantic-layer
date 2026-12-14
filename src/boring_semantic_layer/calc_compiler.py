@@ -350,6 +350,12 @@ class IbisCalcScope:
                 if any(isinstance(n, Field) and id(n.rel) == id(totals_op) for n in _walk(op)):
                     return x
 
+                # Already a whole-table total, e.g. the inner call of
+                # t.all(t.all(t.v.count())): wrapping it in another empty
+                # window would nest window functions.
+                if _is_empty_window(op):
+                    return x
+
                 Reduction = getattr(ibis_ops, "Reduction", None)
                 if Reduction is not None:
                     if isinstance(op, Reduction):
@@ -719,7 +725,9 @@ def prepare_totals_specs(
 
     Tier 1 maps each measure whose reduction is in
     ``_POST_AGG_TOTALS_METHODS`` (``Count``, ``CountStar``, ``Min``,
-    ``Max``, ``Any``, ``All``) to its re-aggregation method, or to
+    ``Max``, ``Any``, ``All``; string ``Min``/``Max`` excepted, since
+    re-aggregating them drops the column's collation) to its
+    re-aggregation method, or to
     ``None`` when ungrouped (the single aggregated row is the total);
     :func:`attach_post_agg_totals` attaches those. Tier 2 lists every
     other measure (``Sum``, ``Mean``, ``Median``, ``CountDistinct``, ...),
@@ -737,6 +745,11 @@ def prepare_totals_specs(
             tier2_names.append(name)
             continue
         reagg_method = _POST_AGG_TOTALS_METHODS.get(type(op))
+        # A string min/max re-aggregated over the grouped rows loses the
+        # column's collation (SQLite ``COLLATE NOCASE`` then compares the
+        # per-group values in binary order), so it stays on Tier 2.
+        if reagg_method in ("min", "max") and op.dtype.is_string():
+            reagg_method = None
         if reagg_method is None:
             tier2_names.append(name)
         else:

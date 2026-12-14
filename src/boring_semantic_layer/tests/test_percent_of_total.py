@@ -195,6 +195,28 @@ def test_all_totals_nested_idempotent():
     assert (out["nested_expr"] == 120).all()
 
 
+def test_all_totals_nested_inline_reduction_is_idempotent():
+    """t.all(t.all(<inline reduction>)) is the same total, not a nested window."""
+    con = ibis.duckdb.connect(":memory:")
+    df = pd.DataFrame({"grp": [1, 1, 2, 3, None], "val": [10, 20, None, 5, 30]})
+    tbl = con.create_table("nested_inline_all", df)
+
+    model = (
+        to_semantic_table(tbl, "nested_inline_all")
+        .with_dimensions(grp=lambda t: t.grp)
+        .with_measures(n=lambda t: t.val.count())
+        .with_measures(
+            once=lambda t: t.all(t.val.count()),
+            twice=lambda t: t.all(t.all(t.val.count())),
+            named=lambda t: t.all(t.all(t.n)),
+        )
+    )
+    out = model.group_by("grp").aggregate("once", "twice", "named").execute()
+    assert (out["once"] == 4).all()
+    assert (out["twice"] == 4).all()
+    assert (out["named"] == 4).all()
+
+
 def test_all_totals_ungrouped():
     """Ungrouped t.all(t.m) equals the measure itself for Sum, Mean and Count."""
     con = ibis.duckdb.connect(":memory:")
@@ -560,3 +582,38 @@ def test_all_totals_sum_and_mean_together_compile_without_duplicate_aggregates(d
     expected_sum, expected_mean = (2, 2 / 3) if dtype == "boolean" else (9, 3.0)
     assert [r["all_s"] for r in result] == [expected_sum] * 3
     assert [r["all_a"] for r in result] == pytest.approx([expected_mean] * 3)
+
+
+@pytest.mark.parametrize("backend", ["duckdb", "sqlite"])
+def test_all_totals_count_of_empty_ungrouped_input_is_zero(backend):
+    """An ungrouped count total over no rows is 0, like COUNT itself."""
+    con = _connect(backend)
+    tbl = con.create_table("empty_count_all", pd.DataFrame({"k": [1, 2], "val": [10, None]}))
+
+    model = (
+        to_semantic_table(tbl, "empty_count_all")
+        .with_measures(n=lambda t: t.val.count(), rows=lambda t: t.count())
+        .with_measures(all_n=lambda t: t.all(t.n), all_rows=lambda t: t.all(t.rows))
+    )
+    out = model.filter(lambda t: t.k < 0).aggregate("all_n", "all_rows").execute()
+    assert out["all_n"].tolist() == [0]
+    assert out["all_rows"].tolist() == [0]
+
+
+def test_all_totals_string_min_max_keep_sqlite_collation():
+    """String min/max totals follow the column's collation (SQLite NOCASE)."""
+    con = ibis.sqlite.connect()
+    con.raw_sql("CREATE TABLE collated (g INTEGER, v TEXT COLLATE NOCASE)")
+    con.raw_sql("INSERT INTO collated VALUES (1, 'a'), (2, 'Z')")
+    native = con.raw_sql("SELECT MIN(v), MAX(v) FROM collated").fetchall()
+    assert native == [("a", "Z")]
+
+    model = (
+        to_semantic_table(con.table("collated"), "collated")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(lo=lambda t: t.v.min(), hi=lambda t: t.v.max())
+        .with_measures(low=lambda t: t.all(t.lo), high=lambda t: t.all(t.hi))
+    )
+    out = model.group_by("g").aggregate("low", "high").execute()
+    assert out["low"].tolist() == ["a", "a"]
+    assert out["high"].tolist() == ["Z", "Z"]
