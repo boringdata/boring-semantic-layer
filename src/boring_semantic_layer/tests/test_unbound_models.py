@@ -549,6 +549,24 @@ def test_sinks_accept_backend_kwarg(unbound_orders, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _refuse_xorq_conversion(monkeypatch):
+    """Make every xorq conversion fail, as for a backend xorq does not support."""
+    calls = []
+
+    def unsupported_backend(tbl):
+        calls.append(tbl)
+        raise TypeError("simulated unsupported backend")
+
+    monkeypatch.setattr("boring_semantic_layer._xorq.from_ibis", unsupported_backend)
+    return calls
+
+
+def _assert_plain_ibis_table(model):
+    table = model.op().table
+    assert isinstance(table, ibis.expr.types.Table), type(table)
+    assert type(table.op()) is ibis.expr.operations.DatabaseTable
+
+
 def test_bind_plain_ibis_fallback_backend(unbound_orders, monkeypatch):
     """When xorq conversion fails for a backend, direct UnboundTable bind still works."""
     con = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [99.0], "tags": [["x"]]})
@@ -557,17 +575,12 @@ def test_bind_plain_ibis_fallback_backend(unbound_orders, monkeypatch):
         def table(self, name):
             return con.table(name)
 
-    from boring_semantic_layer._xorq import from_ibis as real_from_ibis
+    calls = _refuse_xorq_conversion(monkeypatch)  # after the fixture is built
+    bound = unbound_orders.bind(PlainOnlyBackend())
+    assert calls, "the bound table never went through the xorq conversion"
+    _assert_plain_ibis_table(bound)
 
-    def fail_on_plain_backend(tbl):
-        if "duckdb" in type(getattr(tbl.op(), "source", None)).__name__.lower():
-            raise TypeError("simulated unsupported backend")
-        return real_from_ibis(tbl)
-
-    monkeypatch.setattr("boring_semantic_layer._xorq.from_ibis", fail_on_plain_backend)
-
-    q = unbound_orders.group_by("cust").aggregate("revenue")
-    df = q.bind(PlainOnlyBackend()).execute()
+    df = bound.group_by("cust").aggregate("revenue").execute()
     assert df["revenue"].tolist() == [99.0]
 
 
@@ -783,15 +796,10 @@ def test_index_to_sql_and_plain_ibis_fallback_sql(unbound_orders, monkeypatch):
         def table(self, name):
             return con.table(name)
 
-    from boring_semantic_layer._xorq import from_ibis as real_from_ibis
-
-    def fail_on_duckdb(tbl):
-        if "duckdb" in type(getattr(tbl.op(), "source", None)).__name__.lower():
-            raise TypeError("simulated unsupported backend")
-        return real_from_ibis(tbl)
-
-    monkeypatch.setattr("boring_semantic_layer._xorq.from_ibis", fail_on_duckdb)
-
+    calls = _refuse_xorq_conversion(monkeypatch)  # after the fixture is built
     bound = unbound_orders.bind(PlainOnlyBackend())
+    assert calls, "the bound table never went through the xorq conversion"
+    _assert_plain_ibis_table(bound)
+
     sql_str = str(bound.group_by("cust").aggregate("revenue").sql(dialect="postgres"))
     assert '"orders"' in sql_str
