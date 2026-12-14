@@ -272,6 +272,35 @@ class TestIndexOnJoin:
 
         assert len(result) > 0
 
+    @pytest.mark.parametrize("a_on_left", [True, False], ids=["a_join_b", "b_join_a"])
+    def test_index_weighted_by_joined_measure_on_colliding_column(self, con, a_on_left):
+        """A joined weight measure reads its own root's column, never a same-named one."""
+        a_tbl = con.create_table(
+            "idx_cost_a",
+            pd.DataFrame({"id": [1, 2], "cost": [1, 2], "n": [5, 7], "cat": ["x", "y"]}),
+            overwrite=True,
+        )
+        b_tbl = con.create_table(
+            "idx_cost_b", pd.DataFrame({"id": [1, 2], "cost": [100, 200]}), overwrite=True
+        )
+        a = (
+            to_semantic_table(a_tbl, name="a")
+            .with_dimensions(n=lambda t: t.n, cat=lambda t: t.cat)
+            .with_measures(total=lambda t: t.cost.sum())
+        )
+        b = to_semantic_table(b_tbl, name="b").with_measures(total=lambda t: t.cost.sum())
+        joined = (
+            a.join_one(b, on=lambda l, r: l.id == r.id)
+            if a_on_left
+            else b.join_one(a, on=lambda l, r: l.id == r.id)
+        )
+
+        for by, expected in (("a.total", {"x": 1, "y": 2}), ("b.total", {"x": 100, "y": 200})):
+            numeric = joined.index("a.n", by=by).execute()
+            assert numeric["weight"].tolist() == [sum(expected.values())], by
+            string = joined.index("a.cat", by=by).execute()
+            assert dict(zip(string["fieldValue"], string["weight"], strict=True)) == expected, by
+
     def test_index_join_with_order_and_limit(self, flights_semantic, airports_semantic):
         """Test index on join with order_by and limit."""
         joined = flights_semantic.join_one(airports_semantic, lambda f, a: f.origin == a.code)

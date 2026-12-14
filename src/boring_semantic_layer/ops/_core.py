@@ -4552,19 +4552,27 @@ def _allocate_index_value_alias(base_tbl: Any) -> str:
     return candidate
 
 
-def _get_weight_expr(
-    base_tbl: Any,
+def _get_weight_measure(
     by_measure: str | None,
     all_roots: list,
-    is_string: bool,
-) -> Any:
-    if not by_measure:
-        return base_tbl.count()
+    source: Relation | None = None,
+) -> Callable[[Any], Any]:
+    """Return the index() weight as a function of the table it aggregates."""
+    merged_measures = _get_merged_fields(all_roots, "measures") if by_measure else {}
+    if by_measure not in merged_measures:
+        return lambda tbl: tbl.count()
 
-    merged_measures = _get_merged_fields(all_roots, "measures")
-    return (
-        merged_measures[by_measure](base_tbl) if by_measure in merged_measures else base_tbl.count()
-    )
+    measure = merged_measures[by_measure]
+    if len(all_roots) < 2:
+        return measure
+    # A joined measure reads its owning root's columns, which the flattened
+    # join may have suffixed (``cost`` -> ``cost_right``). Remap them the same
+    # way joined dimensions are, or the weight silently reads another root.
+    renames = _build_column_rename_map(all_roots, lambda r: _get_field_dict(r, "measures"), source)
+    column_renames = renames.get(by_measure)
+    if not column_renames:
+        return measure
+    return lambda tbl: measure(_RenamedResolver(tbl, column_renames))
 
 
 def _build_string_index_fragment(
@@ -4595,18 +4603,16 @@ def _build_numeric_index_fragment(
     field_name: str,
     field_path: str,
     type_str: str,
-    by_measure: str | None,
-    all_roots: list,
+    weight_of: Callable[[Any], Any],
 ) -> Any:
     from .._xorq import get_ibis_module
 
     val_col = _allocate_index_value_alias(base_tbl)
     values = base_tbl.mutate(**{val_col: field_expr}).filter(lambda t, _c=val_col: t[_c].notnull())
-    weight_expr = _get_weight_expr(values, by_measure, all_roots, is_string=False)
     aggregated = values.aggregate(
         min_val=values[val_col].min(),
         max_val=values[val_col].max(),
-        weight=weight_expr,
+        weight=weight_of(values),
     )
     ibis_mod = get_ibis_module(aggregated)
     return aggregated.select(
@@ -4777,6 +4783,8 @@ class SemanticIndexOp(Relation):
                 },
             )
 
+        weight_of = _get_weight_measure(self.by, all_roots, self.source)
+
         def build_fragment(field_name: str) -> Any:
             field_expr = (
                 merged_dimensions[field_name](base_tbl)
@@ -4786,19 +4794,13 @@ class SemanticIndexOp(Relation):
             field_type = field_expr.type()
             type_str = _get_field_type_str(field_type)
             if field_type.is_string() or not field_type.is_numeric():
-                weight_expr = _get_weight_expr(
-                    base_tbl,
-                    self.by,
-                    all_roots,
-                    field_type.is_string(),
-                )
                 return _build_string_index_fragment(
                     base_tbl,
                     field_expr,
                     field_name,
                     field_name,
                     type_str,
-                    weight_expr,
+                    weight_of(base_tbl),
                 )
             return _build_numeric_index_fragment(
                 base_tbl,
@@ -4806,8 +4808,7 @@ class SemanticIndexOp(Relation):
                 field_name,
                 field_name,
                 type_str,
-                self.by,
-                all_roots,
+                weight_of,
             )
 
         fragments = [build_fragment(f) for f in fields_to_index]

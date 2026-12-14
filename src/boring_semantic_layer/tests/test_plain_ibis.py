@@ -490,3 +490,37 @@ class TestPlainIbisIndex:
         score_idx = val_model.index("score", by="value_sum").execute()
         assert score_idx["fieldValue"].iloc[0] == "1 to 3"
         assert score_idx["weight"].iloc[0] == 60
+
+    @pytest.mark.parametrize("a_on_left", [True, False], ids=["a_join_b", "b_join_a"])
+    def test_index_weighted_by_joined_measure_on_plain_ibis(
+        self, plain_ibis_con, monkeypatch, a_on_left
+    ):
+        from boring_semantic_layer import ops
+
+        monkeypatch.setattr(ops, "_ensure_xorq_table", lambda table: table)
+
+        a_tbl = plain_ibis_con.create_table(
+            "idx_cost_a_275",
+            pd.DataFrame({"id": [1, 2], "cost": [1, 2], "n": [5, 7], "cat": ["x", "y"]}),
+            overwrite=True,
+        )
+        b_tbl = plain_ibis_con.create_table(
+            "idx_cost_b_275", pd.DataFrame({"id": [1, 2], "cost": [100, 200]}), overwrite=True
+        )
+        a = (
+            to_semantic_table(a_tbl, name="a")
+            .with_dimensions(n=lambda t: t.n, cat=lambda t: t.cat)
+            .with_measures(total=lambda t: t.cost.sum())
+        )
+        b = to_semantic_table(b_tbl, name="b").with_measures(total=lambda t: t.cost.sum())
+        joined = (
+            a.join_one(b, on=lambda l, r: l.id == r.id)
+            if a_on_left
+            else b.join_one(a, on=lambda l, r: l.id == r.id)
+        )
+
+        for by, expected in (("a.total", {"x": 1, "y": 2}), ("b.total", {"x": 100, "y": 200})):
+            numeric = joined.index("a.n", by=by).execute()
+            assert numeric["weight"].tolist() == [sum(expected.values())], by
+            string = joined.index("a.cat", by=by).execute()
+            assert dict(zip(string["fieldValue"], string["weight"], strict=True)) == expected, by
