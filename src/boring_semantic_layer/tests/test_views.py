@@ -692,6 +692,19 @@ def test_create_view_sql_refuses_unaggregated_definitions(flights_model, builder
         render_create_view_sql(flights_model)
 
 
+@pytest.mark.parametrize(
+    "make_op",
+    [lambda t: t.op(), lambda t: t.filter(lambda x: x.origin == "JFK").op()],
+    ids=["model_op", "filter_op"],
+)
+def test_render_create_view_sql_refuses_definition_ops(flavored_flights_model, make_op):
+    """A bare semantic op meets the same guard as its expression: no raw-table DDL."""
+    with pytest.raises(QueryError, match="definition, not a query"):
+        render_create_view_sql(make_op(flavored_flights_model), view_name="published")
+    query_op = flavored_flights_model.group_by("carrier").aggregate("flight_count").op()
+    assert "CREATE VIEW" in render_create_view_sql(query_op, view_name="published")
+
+
 def test_cleared_callable_view_keeps_expression_api(flavored_flights_model):
     """Peeling a callable view's limit returns the peeled op's own expression class."""
     from boring_semantic_layer.expr import SemanticAggregate

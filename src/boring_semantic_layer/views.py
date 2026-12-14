@@ -956,6 +956,9 @@ def render_create_view_sql(
         eff_name = target.name if view_name is None else view_name
         eff_desc = description if description is not None else target.description
     else:
+        if isinstance(target, _SEMANTIC_OPS):
+            # A bare op (``model.op()``) must meet the same guard as its expression.
+            target = importlib.import_module("boring_semantic_layer.expr")._wrap_semantic_op(target)
         query_expr = target
         source = target
         eff_name = (
