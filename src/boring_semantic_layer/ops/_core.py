@@ -2508,6 +2508,72 @@ def _group_keys_pin_column(left, left_tbl, group_by_keys, column: str) -> bool:
     return False
 
 
+def _aggregation_needs_table(
+    left_tbl,
+    right_name: str,
+    agg_names: dict,
+    all_roots: list,
+    join_op,
+    group_by_keys: tuple[str, ...],
+) -> bool:
+    """Whether the requested aggregations need table ``right_name``.
+
+    Walks the request transitively: each inline expression, and each
+    measure reached through calc dependencies, must evaluate against
+    ``left_tbl`` alone and must not be a measure of ``right_name``.
+    Returns True whenever independence can't be established, so the
+    caller keeps the right table.
+    """
+    from ..graph_utils import graph_bfs
+
+    prefix = f"{right_name}."
+    merged_base_measures = _get_merged_fields(all_roots, "measures")
+    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
+    known = (
+        frozenset(merged_base_measures) | frozenset(merged_calc_measures) | frozenset(group_by_keys)
+    )
+
+    def measure_refs(fn, prefer_known=frozenset()):
+        # Raises when ``fn`` reads a column ``left_tbl`` doesn't have.
+        expr, vt, totals_vt = evaluate_calc_lambda(
+            fn, left_tbl, known, priority_measures=prefer_known
+        )
+        virtual = (_to_op(vt), _to_op(totals_vt))
+        return [
+            n.name
+            for n in _walk_calc_expr(_to_op(expr))
+            if type(n).__name__ == "Field" and any(n.rel is v for v in virtual)
+        ]
+
+    graph = {
+        name: {"deps": dict.fromkeys(cm.depends_on)}
+        for name, cm in merged_calc_measures.items()
+        if isinstance(cm, CalcMeasure)
+    }
+    try:
+        requested: list[str] = []
+        for fn in agg_names.values():
+            fn = _unwrap(fn)
+            ref = _detect_bare_name_lambda(fn)
+            if ref is None:
+                requested.extend(measure_refs(fn))
+            else:
+                requested.append(
+                    _resolve_short_name(ref, merged_base_measures, merged_calc_measures) or ref
+                )
+        for name in graph_bfs(graph, requested):
+            if name.startswith(prefix):
+                return True
+            cm = merged_calc_measures.get(name)
+            if isinstance(cm, CalcMeasure):
+                measure_refs(cm.expr, cm.prefer_known)
+            elif name in merged_base_measures:
+                _make_agg_callable(merged_base_measures[name])(left_tbl)
+    except Exception:
+        return True
+    return False
+
+
 def _find_deferrable_joins(
     join_op,
     group_by_keys: tuple[str, ...],
@@ -2522,7 +2588,7 @@ def _find_deferrable_joins(
     - cardinality == "one"
     - Right table has is_entity dims matching the join key
     - The request groups by the left join key itself
-    - No measures from right table are used in the aggregation
+    - Nothing the aggregation computes reads the right table
     - No filters reference the right table's columns
     """
     filters = filters or []
@@ -2580,27 +2646,6 @@ def _find_deferrable_joins(
         if not entity_dims:
             return
 
-        # Check: no measures (or calc measure deps) from right table are used in aggregation
-        merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
-        for agg_name, agg_fn in agg_names.items():
-            if agg_name.startswith(f"{right_name}."):
-                return  # Right table has measures in agg → can't defer
-            cm = merged_calc_measures.get(agg_name)
-            if isinstance(cm, CalcMeasure) and any(
-                dep.startswith(f"{right_name}.") for dep in cm.depends_on
-            ):
-                return
-            unwrapped = _unwrap(agg_fn)
-            if _detect_bare_name_lambda(unwrapped) is None and callable(unwrapped):
-                # Inline agg/calc expression: check if it references right_name
-                try:
-                    right_tbl_check = _to_untagged(right)
-                    ext = _extract_columns_from_callable(unwrapped, right_tbl_check)
-                    if ext.is_success() and ext.columns:
-                        return
-                except Exception:
-                    pass
-
         # Get join keys for the right table
         right_join_keys = join_tree_info.table_join_keys.get(right_name, set())
         if not right_join_keys:
@@ -2641,6 +2686,13 @@ def _find_deferrable_joins(
         # keys apart where the join merges them into one NULL group.
         if not all(
             _group_keys_pin_column(node.left, left_tbl, group_by_keys, c) for c in left_cols
+        ):
+            return
+
+        # Check: deferral drops the right table before aggregating, so
+        # nothing the aggregation computes may read it.
+        if _aggregation_needs_table(
+            left_tbl, right_name, agg_names, all_roots, join_op, group_by_keys
         ):
             return
 

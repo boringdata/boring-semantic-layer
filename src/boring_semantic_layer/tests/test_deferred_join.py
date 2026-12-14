@@ -483,6 +483,9 @@ class TestPrefixedFilterOnDeferredTable:
         assert list(result["users.login_count"]) == [2, 1]
 
 
+NAN = float("nan")
+
+
 class TestDeferredJoinTotalsAndInlineReductions:
     """t.all(...) totals and mixed inline reductions work on the deferred-join path (#314)."""
 
@@ -627,32 +630,62 @@ class TestDeferredJoinTotalsAndInlineReductions:
         )
         pd.testing.assert_frame_equal(entity_df, standard_df)
 
-    def test_calc_on_dimension_table_measure_is_not_deferred(self, tables_314, deferred_calls):
-        """A joined-model calc that depends on a dimension-table measure can't defer."""
+    @pytest.mark.parametrize(
+        ("aggs", "inline", "expected", "defers"),
+        [
+            pytest.param(("users.total",), {}, [80, 70, 60, 90], True, id="left-only"),
+            pytest.param(("per_budget",), {}, [0.08, 0.014, NAN, NAN], False, id="calc"),
+            # Reads the dimension table only through ``per_budget``.
+            pytest.param(
+                ("twice_per_budget",), {}, [0.16, 0.028, NAN, NAN], False, id="calc-of-calc"
+            ),
+            # Mixes a measure with an inline reduction of a dimension column.
+            pytest.param(
+                ("inline_budget",), {}, [0.08, 0.014, NAN, NAN], False, id="calc-inline-column"
+            ),
+            pytest.param(
+                (),
+                {"ratio": lambda t: t.amount.sum() / t.budget.max()},
+                [0.08, 0.014, NAN, NAN],
+                False,
+                id="inline-mixed",
+            ),
+        ],
+    )
+    def test_aggregation_reading_dimension_table_is_not_deferred(
+        self, tables_314, deferred_calls, aggs, inline, expected, defers
+    ):
+        """Anything that reads the dimension table, however indirectly, can't defer."""
         users_tbl, cc_tbl = tables_314
+        # No entity dim on users: with entity dims and measures on both
+        # sides the join is upgraded to join_many and never considered for
+        # deferral.
+        users = (
+            to_semantic_table(users_tbl, name="users")
+            .with_dimensions(cost_center_id=lambda t: t.cost_center_id)
+            .with_measures(total=lambda t: t.amount.sum())
+        )
+        cc = (
+            to_semantic_table(cc_tbl, name="cost_centers")
+            .with_dimensions(
+                cc_id=Dimension(expr=lambda t: t.cc_id, is_entity=True),
+                cc_name=lambda t: t.cc_name,
+            )
+            # max, not sum: the join repeats the budget on every user row.
+            .with_measures(budget_max=lambda t: t.budget.max())
+        )
+        model = (
+            users.join_one(cc, on=lambda u, c: u.cost_center_id == c.cc_id)
+            .with_measures(
+                per_budget=lambda t: t["users.total"] / t["cost_centers.budget_max"],
+                inline_budget=lambda t: t["users.total"] / t.budget.max(),
+            )
+            .with_measures(twice_per_budget=lambda t: t.per_budget * 2)
+        )
 
-        def make(with_entity: bool):
-            # No entity dim on users: with entity dims and measures on both
-            # sides the join is upgraded to join_many and never considered
-            # for deferral.
-            users = (
-                to_semantic_table(users_tbl, name="users")
-                .with_dimensions(cost_center_id=lambda t: t.cost_center_id)
-                .with_measures(total=lambda t: t.amount.sum())
-            )
-            cc = (
-                to_semantic_table(cc_tbl, name="cost_centers")
-                .with_dimensions(
-                    cc_id=Dimension(expr=lambda t: t.cc_id, is_entity=with_entity),
-                    cc_name=lambda t: t.cc_name,
-                )
-                .with_measures(budget_sum=lambda t: t.budget.sum())
-            )
-            return users.join_one(cc, on=lambda u, c: u.cost_center_id == c.cc_id).with_measures(
-                per_budget=lambda t: t["users.total"] / t["cost_centers.budget_sum"]
-            )
-
-        entity_df = self.run(make(with_entity=True), "per_budget")
-        assert not deferred_calls
-        standard_df = self.run(make(with_entity=False), "per_budget")
-        pd.testing.assert_frame_equal(entity_df, standard_df)
+        df = self.run(model, *aggs, **inline)
+        assert bool(deferred_calls) == defers
+        # Totals 80, 70, 60, 90 against budgets 1000 and 5000; cost
+        # centers 103 and 104 don't exist, so they have no budget.
+        name = aggs[0] if aggs else next(iter(inline))
+        assert df[name].tolist() == pytest.approx(expected, nan_ok=True)
