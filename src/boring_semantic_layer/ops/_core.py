@@ -2610,8 +2610,8 @@ def _find_deferrable_joins(
     - The join predicate is a conjunction of direct field equalities
     - Right table has is_entity dims matching the join key
     - The request groups by the left join key itself
-    - Every requested right-side key is a declared dimension that is
-      exactly a column of the right table
+    - Every requested right-side key is a declared dimension computed
+      from one row of the right table
     - Nothing the aggregation computes reads the right table, and no
       measure or requested aggregate is named like a left join key column
     - No filters reference the right table's columns, and every filter
@@ -2662,14 +2662,37 @@ def _find_deferrable_joins(
             return False
         return True
 
-    def _is_column_dimension(dims, name: str, tbl) -> bool:
-        """Whether ``name`` is a declared dimension that is exactly a column of ``tbl``."""
+    def _is_row_wise_dimension(dims, name: str, tbl) -> bool:
+        """Whether ``name`` is a declared dimension computed from one row of ``tbl``.
+
+        It may read only ``tbl``'s columns, with no reduction, window,
+        analytic function or subquery: such a value depends on the matched
+        row alone, so it is the same computed on the joined rows or after
+        joining ``tbl`` onto the aggregated rows.
+        """
         dim = dims.get(name)
         if dim is None:
             return False
         try:
-            expr = dim(tbl)
-            return _is_direct_physical_field(expr, tbl, _to_op(expr).name)
+            tbl_op = _to_op(tbl)
+            relation_types = tuple(
+                t for t in (Relation, getattr(xorq_ops.relations, "Relation", None)) if t
+            )
+            # ``lag()`` or ``row_number()`` is a bare analytic op until a
+            # projection wraps it in a window.
+            analytic_types = tuple(
+                t for t in (ibis_ops.Analytic, getattr(xorq_ops, "Analytic", None)) if t
+            )
+            for node in _walk_calc_expr(_to_op(dim(tbl))):
+                if _is_reduction(node) or _is_window(node) or isinstance(node, analytic_types):
+                    return False
+                # The walk skips relations, so check each one a node reads.
+                if any(
+                    isinstance(arg, relation_types) and arg is not tbl_op
+                    for arg in getattr(node, "__args__", ())
+                ):
+                    return False
+            return True
         except Exception:
             return False
 
@@ -2779,13 +2802,15 @@ def _find_deferrable_joins(
         if not deferred_dims:
             return
 
-        # The deferred compiler joins the right table's rows back and reads
-        # each key as one of its columns. A derived dimension (e.g.
-        # ``label.fill_null("unknown")``) would be computed before that left
-        # join and read NULL for unmatched keys, and an undeclared raw column
-        # has no dimension to read, so both take the standard path.
+        # The deferred compiler computes each right key on the rows of its
+        # LEFT JOIN, as the joined rows would (``label.fill_null("unknown")``
+        # reads NULL for an unmatched key). That holds only for a dimension
+        # computed from the matched row alone: one that reads the whole
+        # column (``budget / budget.sum()``, a window) would read the
+        # aggregated rows instead. An undeclared raw column has no dimension
+        # to compute, so it takes the standard path too.
         if not all(
-            _is_column_dimension(right_dims, k.split(".", 1)[1], right_tbl) for k in deferred_dims
+            _is_row_wise_dimension(right_dims, k.split(".", 1)[1], right_tbl) for k in deferred_dims
         ):
             return
 

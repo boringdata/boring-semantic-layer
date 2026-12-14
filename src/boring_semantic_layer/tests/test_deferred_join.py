@@ -740,7 +740,7 @@ class TestDeferralFallsBackWhenUnsound:
         return calls
 
     @staticmethod
-    def make_joined(tables, on=lambda u, v: u.k == v.id):
+    def make_joined(tables, on=lambda u, v: u.k == v.id, entity=True):
         facts, dims = tables
         u = (
             to_semantic_table(facts, name="u")
@@ -750,9 +750,18 @@ class TestDeferralFallsBackWhenUnsound:
             .with_measures(p=lambda t: t.n / t.all(t.n))
         )
         v = to_semantic_table(dims, name="v").with_dimensions(
-            id=Dimension(expr=lambda t: t.id, is_entity=True),
+            # Without an entity dimension the join never defers.
+            id=Dimension(expr=lambda t: t.id, is_entity=entity),
             label=lambda t: t.label,
             lab=lambda t: t.label.fill_null("unknown"),
+            upper=lambda t: t.label.upper(),
+            size=lambda t: (t.budget > 2000).ifelse("big", "small"),
+            # Read the whole column, not just the matched row.
+            budget_share=lambda t: t.budget / t.budget.sum(),
+            budget_rank=lambda t: t.budget.rank(),
+            # An analytic function with no window around it; constant, so
+            # the expected values don't depend on row order.
+            budget_lag=lambda t: (t.budget.lag() * 0).fill_null(0),
         )
         return u.join_one(v, on=on)
 
@@ -772,20 +781,53 @@ class TestDeferralFallsBackWhenUnsound:
     @pytest.mark.parametrize(
         ("right_key", "expected"),
         [
-            # Computed on the joined rows, so unmatched facts read "unknown".
+            ("v.upper", ["A", "B", None, None]),
+            # Computed on the joined rows: unmatched facts read a NULL label,
+            # so fill_null gives "unknown" and the comparison gives "small".
             ("v.lab", ["a", "b", "unknown", "unknown"]),
+            ("v.size", ["small", "big", "small", "small"]),
+        ],
+        ids=["upper", "fill-null", "if-else"],
+    )
+    def test_row_wise_right_dimension_defers(
+        self, tables, deferred_calls, left_key, right_key, expected
+    ):
+        """A dimension computed from the matched row alone is computed after the join."""
+        df = self.run(self.make_joined(tables), (left_key, right_key), "u.n", "u.p")
+        assert deferred_calls
+        assert df[left_key].tolist() == [1, 2, 3, 4]
+        assert df[right_key].tolist() == expected
+        assert df["u.n"].tolist() == [2, 1, 1, 1]
+        assert df["u.p"].tolist() == pytest.approx([2 / 5, 1 / 5, 1 / 5, 1 / 5])
+
+        deferred_calls.clear()
+        standard = self.run(
+            self.make_joined(tables, entity=False), (left_key, right_key), "u.n", "u.p"
+        )
+        assert not deferred_calls
+        pd.testing.assert_frame_equal(df.reset_index(drop=True), standard.reset_index(drop=True))
+
+    @pytest.mark.parametrize("left_key", ["u.k", "u.fk"])
+    @pytest.mark.parametrize(
+        ("right_key", "expected"),
+        [
             # A raw column with no declared dimension.
             ("v.raw", ["aa", "bb", None, None]),
+            # Over the joined rows, whose budgets are 1000, 1000, 5000, NULL
+            # and NULL: they sum to 7000 and rank 0, 0, 2, 3, 3.
+            ("v.budget_share", [1 / 7, 5 / 7, NAN, NAN]),
+            ("v.budget_rank", [0, 2, 3, 3]),
+            ("v.budget_lag", [0, 0, 0, 0]),
         ],
-        ids=["derived", "raw-column"],
+        ids=["raw-column", "reduction", "window", "analytic"],
     )
-    def test_right_key_that_is_not_a_column_dimension_is_not_deferred(
+    def test_right_key_that_is_not_row_wise_is_not_deferred(
         self, tables, deferred_calls, left_key, right_key, expected
     ):
         df = self.run(self.make_joined(tables), (left_key, right_key), "u.n")
         assert not deferred_calls
         assert df[left_key].tolist() == [1, 2, 3, 4]
-        assert df[right_key].tolist() == expected
+        assert df[right_key].tolist() == pytest.approx(expected, nan_ok=True)
         assert df["u.n"].tolist() == [2, 1, 1, 1]
 
     @pytest.mark.parametrize("name", ["k", "K"], ids=["same-case", "other-case"])

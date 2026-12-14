@@ -161,24 +161,20 @@ def to_untagged_with_deferred_joins(
         # (avoids mismatch from independently sorting left/right keys)
         join_preds = d.on_predicate(result, dim_tbl)
 
-        # _find_deferrable_joins defers only declared dimensions that are
-        # exactly a column of the dimension table, so each one reads that
-        # column after the LEFT JOIN (NULL for unmatched keys, as in the
-        # joined rows).
+        # _find_deferrable_joins defers only dimensions computed from one
+        # row of the dimension table. Each is selected from the LEFT JOIN,
+        # which rebinds its columns to the joined rows, so it is computed
+        # after the join: an unmatched key reads NULL inputs, as in the
+        # joined rows (``label.fill_null("unknown")`` gives "unknown").
         right_dims = d.table_op.get_dimensions()
-        dim_cols_to_add = [
-            (dim_name, right_dims[dim_name.split(".", 1)[1]](dim_tbl).get_name())
+        dim_exprs = [
+            right_dims[dim_name.split(".", 1)[1]](dim_tbl).name(dim_name)
             for dim_name in d.deferred_dims
         ]
 
-        if dim_cols_to_add:
-            # Perform the LEFT JOIN
+        if dim_exprs:
             joined = result.left_join(dim_tbl, join_preds)
-            # Select: all from result + deferred dim columns renamed to prefixed names
-            select_exprs = [result]
-            for prefixed_name, raw_col in dim_cols_to_add:
-                select_exprs.append(dim_tbl[raw_col].name(prefixed_name))
-            result = joined.select(select_exprs)
+            result = joined.select([result, *dim_exprs])
 
     # --- 4. Select only originally requested columns ---
     original_cols = list(op.keys) + list(op.aggs.keys())
