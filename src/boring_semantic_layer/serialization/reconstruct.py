@@ -205,25 +205,40 @@ def _reconstruct_semantic_table(
             for name in inherited.get(kind, ()):
                 if name in from_join:
                     fields[name] = from_join[name]
-        return bsl_expr.SemanticModel(
-            table=join_op.to_untagged(),
-            dimensions=dimensions,
-            measures=measures,
-            calc_measures=calc_measures,
-            name=metadata.get("name"),
-            description=metadata.get("description"),
-            _source_join=join_op,
-        )
 
-    marked_leaf = _find_marked_leaf(
-        xorq_expr if context.tagged_expr is None else context.tagged_expr, metadata.get("name")
-    )
+        def joined_model(table, orderings=()):
+            return bsl_expr.SemanticModel(
+                table=table,
+                dimensions=dimensions,
+                measures=measures,
+                calc_measures=calc_measures,
+                name=metadata.get("name"),
+                description=metadata.get("description"),
+                _source_join=join_op,
+                _orderings=orderings,
+            )
+
+        model = joined_model(join_op.to_untagged())
+        orderings_meta = context.parse_field(metadata, "orderings") or ()
+        if not orderings_meta:
+            return model
+        # The table is the join sorted by the model's orderings, each read
+        # in the model's namespace as order_by() read it.
+        ordered, orderings = model.op(), []
+        for keys_meta in orderings_meta:
+            keys = _deserialize_order_keys(keys_meta, context)
+            ordered = ops.SemanticOrderByOp(source=ordered, keys=keys)
+            orderings.append(ordered.keys)
+        return joined_model(ordered.to_untagged(), tuple(orderings))
+
+    whole_expr = xorq_expr if context.tagged_expr is None else context.tagged_expr
+    name = metadata.get("name")
+    table = _find_marked_leaf(whole_expr, name)
+    if table is None:
+        _reject_other_models_table(xorq_expr, whole_expr, name)
+        table = _strip_internal_join_temps(_reconstruct_table())
     return bsl_expr.SemanticModel(
-        table=(
-            marked_leaf
-            if marked_leaf is not None
-            else _strip_internal_join_temps(_reconstruct_table())
-        ),
+        table=table,
         dimensions=dimensions,
         measures=measures,
         calc_measures=calc_measures,
@@ -350,11 +365,7 @@ def _reconstruct_project(metadata: dict, xorq_expr, source, context: BSLSerializ
     return source.select(*fields) if fields else source
 
 
-@register_reconstructor("SemanticOrderByOp")
-def _reconstruct_order_by(metadata: dict, xorq_expr, source, context: BSLSerializationContext):
-    if source is None:
-        raise ValueError("SemanticOrderByOp requires source")
-
+def _deserialize_order_keys(keys_meta, context: BSLSerializationContext) -> list:
     def _deserialize_key(key_meta: dict):
         match key_meta.get("type"):
             case "string":
@@ -367,10 +378,14 @@ def _reconstruct_order_by(metadata: dict, xorq_expr, source, context: BSLSeriali
             case _:
                 raise ValueError(f"Unknown order-by key type: {key_meta.get('type')}")
 
-    order_keys_meta = context.parse_field(metadata, "order_keys")
-    if not order_keys_meta:
-        return source
-    keys = [_deserialize_key(key_meta) for key_meta in order_keys_meta]
+    return [_deserialize_key(key_meta) for key_meta in keys_meta or ()]
+
+
+@register_reconstructor("SemanticOrderByOp")
+def _reconstruct_order_by(metadata: dict, xorq_expr, source, context: BSLSerializationContext):
+    if source is None:
+        raise ValueError("SemanticOrderByOp requires source")
+    keys = _deserialize_order_keys(context.parse_field(metadata, "order_keys"), context)
     return source.order_by(*keys) if keys else source
 
 
@@ -397,12 +412,72 @@ def _find_marked_leaf(xorq_expr, name):
     try:
         for tag_op in walk_nodes((Tag,), xorq_expr):
             metadata = getattr(tag_op, "metadata", None) or {}
-            if metadata.get("tag") == "__bsl_leaf__" and metadata.get("leaf") == name:
+            if metadata.get("tag") == "__bsl_leaf__" and (
+                metadata.get("leaf") == name or name in (metadata.get("leaves") or ())
+            ):
                 parent = tag_op.parent
                 return parent.to_expr() if hasattr(parent, "to_expr") else parent
     except Exception:
         return None
     return None
+
+
+def _leaf_markers(xorq_expr) -> list[tuple[frozenset, Any]]:
+    """Each leaf marker of ``xorq_expr``: the model names it marks, and its table."""
+    from .._xorq import Tag, walk_nodes
+
+    markers = []
+    with suppress(Exception):
+        for tag_op in walk_nodes((Tag,), xorq_expr):
+            metadata = getattr(tag_op, "metadata", None) or {}
+            if metadata.get("tag") != "__bsl_leaf__":
+                continue
+            names = {metadata.get("leaf"), *(metadata.get("leaves") or ())}
+            markers.append((frozenset(n for n in names if n), tag_op.parent))
+    return markers
+
+
+def _base_relations(expr) -> set:
+    from .._xorq import Read, walk_nodes
+    from .._xorq import relations as xorq_rel
+
+    kinds = (
+        Read,
+        xorq_rel.InMemoryTable,
+        xorq_rel.DatabaseTable,
+        xorq_rel.UnboundTable,
+    )
+    try:
+        return set(walk_nodes(kinds, expr))
+    except Exception:
+        return set()
+
+
+def _reject_other_models_table(plan, xorq_expr, name) -> None:
+    """Refuse to recover model ``name`` from relations marked as other models' tables.
+
+    A model without a marker (its table op was rewritten, or the plan does
+    not hold it) is recovered from the relations of ``plan``, its part of
+    the serialized plan. When every one of them is marked as the table of
+    other models, recovery would give it another model's table: say so
+    instead of guessing.
+    """
+    if not name:
+        return
+    claimed: dict = {}
+    for names, marked in _leaf_markers(xorq_expr):
+        for relation in _base_relations(marked):
+            claimed.setdefault(relation, set()).update(names)
+    relations = _base_relations(plan)
+    if not relations or any(name in claimed.get(r, {name}) for r in relations):
+        return
+    others = sorted(set().union(*(claimed[r] for r in relations)))
+    raise ValueError(
+        f"Round-trip could not recover the table of model {name!r}: the "
+        "serialized plan does not hold it, and recovering it from the plan's "
+        f"shape would give it the table of {', '.join(map(repr, others))}. "
+        "Serialize the model (or the un-aggregated join) instead."
+    )
 
 
 def _strip_internal_join_temps(expr):

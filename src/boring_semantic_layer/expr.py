@@ -996,6 +996,11 @@ def _replace_metadata_preserving_filters(
         description=description,
         _source_join=source_join,
         _materialized_result=getattr(source, "_materialized_result", False),
+        _orderings=(
+            (*getattr(source, "_orderings", ()), *reversed(orderings))
+            if source_join is not None
+            else ()
+        ),
     )
     for (
         predicate,
@@ -1122,6 +1127,7 @@ class SemanticModel(SemanticTable):
         description: str | None = None,
         _source_join: Any | None = None,
         _materialized_result: bool = False,
+        _orderings: tuple = (),
     ) -> None:
         # Convert ibis → xorq once at the boundary; internal code paths can
         # then assume xorq-vendored tables when the backend is supported.
@@ -1154,6 +1160,7 @@ class SemanticModel(SemanticTable):
             description=description,
             _source_join=_source_join,
             _materialized_result=_materialized_result,
+            _orderings=_orderings,
         )
 
         super().__init__(op)
@@ -1221,6 +1228,7 @@ class SemanticModel(SemanticTable):
             description=self.description,
             _source_join=self.op()._source_join,
             _materialized_result=self.op()._materialized_result,
+            _orderings=self.op()._orderings,
         )
 
     def with_measures(self, **meas) -> SemanticModel:
@@ -1250,6 +1258,7 @@ class SemanticModel(SemanticTable):
             description=self.description,
             _source_join=self.op()._source_join,
             _materialized_result=self.op()._materialized_result,
+            _orderings=self.op()._orderings,
         )
 
     def join_one(

@@ -536,3 +536,315 @@ def test_counts_of_each_model_and_of_the_joined_rows(sql, join):
     assert {name: sql(query) for name, query in _COUNTS.items()} == {"a.ac": 3, "b.bc": 2, "cnt": 3}
     row = _joined(join).aggregate("a.ac", "b.bc", cnt=lambda t: t.count()).execute()
     assert row.to_dict("records") == [{"a.ac": 3, "b.bc": 2, "cnt": 3}]
+
+
+# -- a keyless join keeps each side's participation (#329 review, round 2) --
+
+
+def _cross(right=None):
+    return _a().join_cross(_b() if right is None else right)
+
+
+def _is_null(value):
+    return value is None or pd.isna(value)
+
+
+_CROSS_FILTERS = {
+    # Filtering one side of a cross join empties or keeps the other side.
+    "b_empties_a": (
+        lambda t: t["b.score"] > 25,
+        "a.ac",
+        "SELECT COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE score > 25)",
+        0,
+    ),
+    "a_empties_b": (
+        lambda t: t["a.id"] > 5,
+        "b.braw",
+        "SELECT SUM(score) FROM b WHERE EXISTS (SELECT 1 FROM a WHERE id > 5)",
+        None,
+    ),
+    "b_keeps_a": (
+        lambda t: t["b.score"] > 15,
+        "a.ac",
+        "SELECT COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE score > 15)",
+        3,
+    ),
+    "a_keeps_b": (
+        lambda t: t["a.id"] > 1,
+        "b.braw",
+        "SELECT SUM(score) FROM b WHERE EXISTS (SELECT 1 FROM a WHERE id > 1)",
+        30,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_CROSS_FILTERS))
+def test_cross_join_filter_on_one_side_restricts_the_other(sql, case):
+    predicate, name, query, expected = _CROSS_FILTERS[case]
+    if expected is None:
+        assert _is_null(sql(query))
+        assert [_is_null(v) for v in _value(_cross().filter(predicate).aggregate(name), name)] == [
+            True
+        ]
+        return
+    assert sql(query) == expected
+    assert _value(_cross().filter(predicate).aggregate(name), name) == [expected]
+
+
+def test_cross_join_without_filter_aggregates_each_model_on_its_own_rows(sql):
+    assert sql("SELECT COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM b)") == 3
+    assert sql("SELECT SUM(score) FROM b WHERE EXISTS (SELECT 1 FROM a)") == 30
+    row = _cross().aggregate("a.ac", "b.braw").execute().to_dict("records")
+    assert row == [{"a.ac": 3, "b.braw": 30}]
+
+
+@pytest.mark.parametrize("backend", ["memtable", "plain_ibis"])
+def test_cross_join_with_an_empty_side_has_no_participating_rows(sql, backend):
+    assert sql("SELECT COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE id < 0)") == 0
+    if backend == "memtable":
+        # DataFusion cannot plan a join against a pandas frame with no rows.
+        table = ibis.memtable(B).filter(_.id < 0)
+    else:
+        table = ibis.duckdb.connect().create_table("b", B.iloc[:0])
+    empty = to_semantic_table(table, name="b").with_measures(bc=_.count())
+    row = _cross(empty).aggregate("a.ac", "b.bc").execute().to_dict("records")
+    assert row == [{"a.ac": 0, "b.bc": 0}]
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param(
+            "memtable",
+            marks=pytest.mark.xfail(
+                HAS_XORQ,
+                reason="DataFusion's schema-metadata check fails on any grouping over a "
+                "cross join of two pandas frames; pre-existing on main",
+                raises=ValueError,
+                strict=True,
+            ),
+        ),
+        "plain_ibis",
+    ],
+)
+def test_grouped_cross_join_attaches_the_other_side_to_every_group(sql, backend):
+    expected_a = sql(
+        "SELECT g, COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE score > 15) GROUP BY g"
+    )
+    expected_b = sql(
+        "SELECT g, (SELECT SUM(score) FROM b WHERE score > 15) FROM (SELECT DISTINCT g FROM a)"
+    )
+    assert (expected_a, expected_b) == ({"x": 2, "y": 1}, {"x": 20, "y": 20})
+    a, b = (_a(), _b()) if backend == "memtable" else _plain_models()
+    query = (
+        a.join_cross(b)
+        .filter(lambda t: t["b.score"] > 15)
+        .group_by("a.g")
+        .aggregate("a.ac", "b.braw")
+    )
+    assert _by_g(query, "a.ac") == expected_a
+    assert _by_g(query, "b.braw") == expected_b
+
+
+# -- generated columns never collide with requested names, whatever the case --
+
+
+def _plain_models():
+    """``a`` and ``b`` on a plain ibis DuckDB connection (never xorq)."""
+    con = ibis.duckdb.connect()
+    a = (
+        to_semantic_table(con.create_table("a", A), name="a")
+        .with_dimensions(id=_.id, score=_.score, g=_.g)
+        .with_measures(ac=_.count())
+    )
+    b = (
+        to_semantic_table(con.create_table("b", B), name="b")
+        .with_dimensions(score=_.score)
+        .with_measures(braw=_.score.sum())
+    )
+    return a, b
+
+
+def _plain_joined(join):
+    a, b = _plain_models()
+    return getattr(a, join)(b, on="id")
+
+
+@pytest.mark.parametrize("backend", ["memtable", "plain_ibis"])
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_output_alias_differing_only_in_case_from_a_generated_column(sql, join, backend):
+    assert sql("SELECT COUNT(*) FROM a JOIN b USING (id)") == 3
+    assert sql("SELECT SUM(a.score) FROM a JOIN b USING (id)") == 18
+    joined = _joined(join) if backend == "memtable" else _plain_joined(join)
+    aliases = {"b.braw": lambda t: t.count(), "__BSL_OUT_B_BRAW": lambda t: t.score.sum()}
+    row = joined.aggregate(**aliases).execute().to_dict("records")
+    assert row == [{"b.braw": 3, "__BSL_OUT_B_BRAW": 18}]
+
+
+# -- index() weights by the model that declared the measure ------------------
+
+L = pd.DataFrame({"id": [1, 2], "score": [77, 88], "g": ["x", "y"]})
+
+
+@pytest.fixture(scope="module")
+def fee_sql():
+    con = duckdb.connect()
+    con.register("l", L)
+    con.register("d", B)
+    yield lambda query: dict(con.execute(query).fetchall())
+    con.close()
+
+
+def _l():
+    return to_semantic_table(ibis.memtable(L), name="l").with_dimensions(id=_.id, g=_.g)
+
+
+def _by_column(expr, key, name):
+    rows = expr.execute()
+    return dict(zip(rows[key], rows[name], strict=True))
+
+
+def _weights(index):
+    rows = index.execute()
+    return dict(zip(rows["fieldValue"], rows["weight"], strict=True))
+
+
+_FEE_BY_G = "SELECT l.g, SUM(d.score) FROM l JOIN d USING (id) GROUP BY l.g"
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_index_weight_of_a_dotted_model_name_reads_that_model(fee_sql, join):
+    right = to_semantic_table(ibis.memtable(B), name="d.foo").with_measures(fee=_.score.sum())
+    joined = getattr(_l(), join)(right, on="id")
+    expected = fee_sql(_FEE_BY_G)
+    assert expected == {"x": 10, "y": 20}
+    assert _by_column(joined.group_by("l.g").aggregate("d.foo.fee"), "l.g", "d.foo.fee") == expected
+    assert _weights(joined.index("l.g", by="d.foo.fee")) == expected
+
+
+# -- a right model without a name ----------------------------------------------
+
+
+def _unnamed(columns=("id", "score")):
+    # A projection has no table name, so the model has none either.
+    return (
+        to_semantic_table(ibis.memtable(B).select(*columns))
+        .with_measures(fee=_.score.sum(), n=_.count())
+        .with_measures(share=lambda t: t.score.sum() / t.all(t.score.sum()))
+    )
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("name", ["fee", "share"])
+def test_unnamed_right_measure_reading_a_shared_column_refuses(fee_sql, join, name):
+    # On the flattened join, "score" is l's column: summing it gives 77/88.
+    assert fee_sql(_FEE_BY_G) == {"x": 10, "y": 20}
+    assert fee_sql("SELECT l.g, SUM(l.score) FROM l JOIN d USING (id) GROUP BY l.g") == {
+        "x": 77,
+        "y": 88,
+    }
+    joined = getattr(_l(), join)(_unnamed(), on="id")
+    assert _unnamed().name is None
+    with pytest.raises(ValueError, match=rf"(?s)'{name}'.*no name.*'score'"):
+        joined.group_by("l.g").aggregate(name).execute()
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_unnamed_right_index_weight_reads_that_model(fee_sql, join):
+    expected = fee_sql(_FEE_BY_G)
+    assert expected == {"x": 10, "y": 20}
+    joined = getattr(_l(), join)(_unnamed(), on="id")
+    assert _weights(joined.index("l.g", by="fee")) == expected
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_unnamed_right_measure_reading_its_own_column_still_aggregates(join):
+    # Only "fee" is read, and only the unnamed model has it.
+    con = duckdb.connect()
+    con.register("l", L)
+    con.register("d", B.rename(columns={"score": "fee"}))
+    expected = dict(
+        con.execute("SELECT l.g, SUM(d.fee) FROM l JOIN d USING (id) GROUP BY l.g").fetchall()
+    )
+    assert expected == {"x": 10, "y": 20}
+    right = to_semantic_table(
+        ibis.memtable(B.rename(columns={"score": "fee"})).select("id", "fee")
+    ).with_measures(total=_.fee.sum(), n=_.count())
+    joined = getattr(_l(), join)(right, on="id")
+    assert _by_column(joined.group_by("l.g").aggregate("total"), "l.g", "total") == expected
+    assert con.execute("SELECT COUNT(*) FROM l JOIN d USING (id)").fetchone()[0] == 2
+    assert _value(joined.aggregate("n"), "n") == [2]
+
+
+# -- a query round trip keeps every model's own table -------------------------
+
+P2 = pd.DataFrame({"id": [1, 2], "score": [10.0, 20.0]})
+Q2 = pd.DataFrame({"id": [1, 1, 2], "score": [5.0, 6.0, 7.0]})
+
+
+@pytest.fixture(scope="module")
+def shared_sql():
+    con = duckdb.connect()
+    con.register("p", P2)
+    con.register("q", Q2)
+    yield lambda query: con.execute(query).fetchone()[0]
+    con.close()
+
+
+def _shared_table_join():
+    # yy and zz are two models over the same table; q repeats id 1, so only
+    # join_many describes these joins.
+    p, q = ibis.memtable(P2), ibis.memtable(Q2)
+    x = to_semantic_table(p, name="xx").with_measures(xs=_.score.sum())
+    y = to_semantic_table(q, name="yy").with_measures(ys=_.score.sum())
+    z = to_semantic_table(q, name="zz").with_measures(zs=_.count())
+    return x.join_many(y, on="id").join_many(z, on="id")
+
+
+_SHARED = {
+    "xx.xs": ("SELECT SUM(score) FROM p", 30),
+    "yy.ys": ("SELECT SUM(score) FROM q WHERE id IN (SELECT id FROM p)", 18),
+    "zz.zs": ("SELECT COUNT(*) FROM q WHERE id IN (SELECT id FROM p)", 3),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_SHARED))
+def test_round_trip_keeps_models_that_share_one_table(shared_sql, name):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    query, expected = _SHARED[name]
+    assert shared_sql(query) == expected
+    joined = _shared_table_join()
+    assert _value(joined.aggregate(name), name) == [expected]
+    assert _value(from_tagged(to_tagged(joined)).aggregate(name), name) == [expected]
+    if name != "xx.xs":
+        assert _value(from_tagged(to_tagged(joined.aggregate(name))), name) == [expected]
+
+
+def test_query_round_trip_refuses_a_model_table_its_plan_lacks(shared_sql):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    # Only xx's table is aggregated: the plan holds no table for yy or zz,
+    # and recovering one from the plan would hand them xx's table.
+    assert shared_sql(_SHARED["xx.xs"][0]) == 30
+    query = _shared_table_join().aggregate("xx.xs")
+    assert _value(query, "xx.xs") == [30]
+    with pytest.raises(ValueError, match="could not recover the table of model 'yy'"):
+        from_tagged(to_tagged(query))
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_round_trip_keeps_the_ordering_of_a_flattened_model(sql, join):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    query = "SELECT MAX(id) FROM (SELECT a.id FROM a JOIN b USING (id) ORDER BY a.id {} LIMIT 1)"
+    for key, direction, expected in ((_.id.desc(), "DESC", 2), (_.id.asc(), "ASC", 1)):
+        assert sql(query.format(direction)) == expected
+        for chain in (_joined(join), _joined(join).filter(lambda t: t["a.id"] > 0)):
+            ordered = chain.order_by(key).as_table()
+            for model in (ordered, from_tagged(to_tagged(ordered))):
+                top = model.limit(1).as_table().aggregate(mx=lambda t: t.id.max())
+                assert _value(top, "mx") == [expected]

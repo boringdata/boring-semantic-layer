@@ -325,6 +325,22 @@ def _split_cross_table_legs(scope: _PreaggScope, raw_tables: dict, filter_owners
     return filter_legs
 
 
+def _restrict_to_joined_rows(raw_tbl, tbl):
+    """``raw_tbl``'s rows when the joined rows ``tbl`` exist, else none.
+
+    A model joined without keys meets every row of the other side, so each
+    of its rows takes part in the join exactly when the join has a row.
+    """
+    from .._xorq import get_ibis_module
+
+    one = get_ibis_module(raw_tbl).literal(1)
+    marker = _allocate_local_group_alias("joined_rows", raw_tbl.columns)
+    # ``1 IN (SELECT 1 FROM joined LIMIT 1)``: aggregating the joined rows
+    # instead trips DataFusion's schema check on some cross joins.
+    any_row = tbl.select(**{marker: one}).limit(1)
+    return raw_tbl.filter(one.isin(any_row[marker]))
+
+
 def _preaggregate_sources(
     scope: _PreaggScope,
     plan,
@@ -430,20 +446,22 @@ def _preaggregate_sources(
                     "calls, or restate it against a single table."
                 )
 
-        # Rows of every non-root/right table whose join keys are NULL or
-        # match no left-side row never appear in a LEFT JOIN. Restrict
-        # both join_many and join_one measure legs to actual participants;
-        # otherwise scalar right measures include orphan source rows and
-        # flattened CountStar reductions count unmatched left rows.
-        needs_participation = join_tree_info.table_cardinalities.get(table_name) not in (
-            "root",
-            "cross",
-        ) and bool(measures)
-
-        # Filters not pushed here (cross-table, ambiguous, or owned
-        # by another table) restrict via join keys from the filtered
-        # full joined table, or from the owning table's raw table.
-        if needs_bridge or needs_participation:
+        # A model's measures aggregate only its rows that take part in the
+        # filtered join:
+        # - a right model's rows whose join keys are NULL or match no left
+        #   row never appear in a LEFT JOIN;
+        # - filters not pushed here (cross-table, ambiguous, or owned by
+        #   another model) keep only the rows that survive them;
+        # - a model joined without keys (join_cross) meets every row of the
+        #   other side, so its rows take part exactly when the joined rows
+        #   exist: an empty or filtered-out side removes all of them.
+        # Keyed restrictions go through a join-key bridge from the filtered
+        # joined table, keyless ones through whether that table has a row.
+        keyless = table_name in join_tree_info.keyless_tables
+        needs_participation = join_tree_info.table_cardinalities.get(table_name) != "root" and bool(
+            measures
+        )
+        if needs_bridge or needs_participation or keyless:
             jk = join_tree_info.table_join_keys.get(table_name, set())
             if tbl is not None:
                 shared = _source_join_key_pairs(
@@ -453,22 +471,31 @@ def _preaggregate_sources(
                     tbl.columns,
                     join_column_lineage,
                 )
-                if shared:
+                if shared and (needs_bridge or needs_participation):
                     key_bridge = tbl.select(
                         [tbl[joined].name(raw) for raw, joined in shared]
                     ).distinct()
                     preds = [raw_tbl[raw] == key_bridge[raw] for raw, _joined in shared]
                     raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
-                elif needs_participation:
+                elif not shared and not keyless:
                     raise ValueError(
                         f"Measures on {table_name!r} cannot be restricted "
                         "to rows that participate in its join: no "
                         "join-key column is available on both the raw "
                         "table and the joined table. Computing them on "
                         "the raw table would silently count rows the "
-                        "join can never produce."
+                        "join (or its filters) can never produce."
                     )
+                if keyless:
+                    raw_tbl = _restrict_to_joined_rows(raw_tbl, tbl)
             else:
+                if keyless:
+                    raise ValueError(
+                        f"Measures on {table_name!r} cannot be restricted "
+                        "to rows that participate in its join: it is joined "
+                        "without keys and the full joined table is "
+                        "unavailable (chasm fallback)."
+                    )
                 # Chasm fallback: restrict participation via the raw
                 # keys of root-side tables that share join-key columns.
                 participation_bridged = not needs_participation
@@ -1182,7 +1209,11 @@ def _join_preagg_with_dim_bridge(
             )
 
         if not pt_grain:
-            return pt
+            # No grain: a model joined without keys, aggregated over its
+            # participating rows. Each of them meets every group of the
+            # joined rows, so every group gets the same value.
+            group_spine = tbl.select([tbl[c] for c in group_by_cols]).distinct()
+            return group_spine.cross_join(pt)
 
         # Build a per-table dim bridge with ONLY this table's grain cols
         bridge_cols = tuple(

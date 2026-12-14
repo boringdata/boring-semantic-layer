@@ -36,14 +36,15 @@ from ._core import (
     CalcMeasure,
     Measure,
     _AggregationPlan,
-    _build_join_column_lineage,
     _classify_measure,
     _compile_aggregation,
     _detect_bare_name_lambda,
-    _get_field_dict,
+    _FieldHomes,
     _get_merged_fields,
+    _join_leaf_lineage,
     _join_leaves,
     _resolve_short_name,
+    _unnamed_join_leaves,
     _unwrap,
 )
 from ._namespace import JoinLeaf, JoinScope, LeafScope, in_join_namespace
@@ -234,27 +235,14 @@ class OwnerPlan:
 _RESERVED_PREFIX = "__bsl_out_"
 
 
-def _declaration(field):
-    """What identifies a stored field: a calculated measure's copies share its expression."""
-    return field.expr if isinstance(field, CalcMeasure) else field
-
-
-def _declarations(leaves: Mapping[str, JoinLeaf]) -> dict[tuple[str, int], list]:
-    """Each measure the join's models declared, to ``(model, name on the join)``."""
-    declared: dict[tuple[str, int], list] = {}
-    for key, leaf in leaves.items():
-        for kind in ("measures", "calc_measures"):
-            for short, field in _get_field_dict(leaf.op, kind).items():
-                entry = (key, f"{leaf.name}.{short}" if leaf.name else short)
-                declared.setdefault((kind, id(_declaration(field))), []).append(entry)
-    return declared
-
-
 class _PlanBuilder:
     def __init__(self, op, join_op, all_roots):
         self.keys = tuple(op.keys)
-        self.lineage, _columns = _build_join_column_lineage(join_op)
+        leaf_lineage, _columns = _join_leaf_lineage(join_op)
+        self.lineage = {leaf.name: columns for leaf, columns in leaf_lineage if leaf.name}
         self.leaves = _join_leaves(join_op, lineage=self.lineage)
+        unnamed = _unnamed_join_leaves(join_op, leaf_lineage)
+        self.homes = _FieldHomes([*self.leaves.values(), *unnamed])
         self.joined = join_op.to_untagged(parent_requirements=None)
         self.base = dict(_get_merged_fields(all_roots, "measures"))
         self.stored_calcs = dict(_get_merged_fields(all_roots, "calc_measures"))
@@ -264,7 +252,6 @@ class _PlanBuilder:
             for name, leaf in self.leaves.items()
             for physical in leaf.columns.values()
         }
-        self.declared = _declarations(self.leaves)
         self.reductions: dict[str, Reduction] = {}
         self.calcs: dict[str, CalcMeasure] = {}
         self.local: list[str] = []
@@ -300,18 +287,19 @@ class _PlanBuilder:
                 return "string"
         return "float64"
 
-    def stored_home(self, name: str, kind: str) -> str | None:
-        """The model that declared stored field ``name``, if one of the join's models did.
-
-        A declaration is the same object on its model and on the join (a
-        calculated measure keeps its expression), whatever the names. A
-        declaration shared by several models is theirs under its own name.
-        """
+    def declared_home(self, name: str, kind: str) -> JoinLeaf | None:
+        """The model that declared stored field ``name``, if one of the join's models did."""
         value = (self.base if kind == "measures" else self.stored_calcs)[name]
-        homes = self.declared.get((kind, id(_declaration(value))), ())
-        if len(homes) > 1:
-            homes = [(leaf, merged) for leaf, merged in homes if merged == name]
-        return homes[0][0] if len(homes) == 1 else None
+        return self.homes.home(kind, name, value)
+
+    def stored_home(self, name: str, kind: str) -> str | None:
+        """The named model whose rows stored field ``name`` aggregates, if any.
+
+        A model without a name has no key to aggregate its own rows: its
+        fields read the joined rows, like a field declared on the join.
+        """
+        home = self.declared_home(name, kind)
+        return None if home is None else home.name
 
     # -- reads and owners ------------------------------------------------
 
@@ -322,6 +310,34 @@ class _PlanBuilder:
             for node in _walk_calc_expr(_to_op(expr))
             if _is_field(node, joined_op)
         )
+
+    def check_unnamed_reads(self, name: str, kind: str, expr) -> None:
+        """Refuse a field of a model without a name that reads another model's column.
+
+        Such a field is evaluated over the flattened join, where a bare
+        column name reads whichever model kept that name: a column the
+        model shares with another model was renamed on its side.
+        """
+        home = self.declared_home(name, kind)
+        if home is None or home.name is not None:
+            return
+        own = frozenset(home.columns.values())
+        joined_op = _to_op(self.joined)
+        foreign = sorted(
+            {
+                node.name
+                for node in _walk_calc_expr(_to_op(expr))
+                if _is_field(node, joined_op) and node.name not in own
+            }
+        )
+        if foreign:
+            raise ValueError(
+                f"Measure {name!r} belongs to a joined model with no name and reads "
+                f"{', '.join(map(repr, foreign))}, which another joined model also has: "
+                "on the joined rows that name reads the other model's column. Name the "
+                "model (to_semantic_table(table, name=...)) so its measures read its "
+                "own columns."
+            )
 
     def joined_reduction(self, name: str, expr, check_fan_out: bool) -> Reduction:
         reads = self.reads(expr)
@@ -383,6 +399,7 @@ class _PlanBuilder:
         expr, vt, totals_vt = evaluate_calc_lambda(fn, self.joined, frozenset())
         if not _is_ibis_value(expr):
             raise ValueError(f"Measure {name!r} declared on the join must be an ibis reduction.")
+        self.check_unnamed_reads(name, "measures", expr)
         if _is_reduction(expr):
             self.reductions[name] = self.joined_reduction(name, expr, check_fan_out=True)
             return
@@ -423,6 +440,8 @@ class _PlanBuilder:
             self.need(ref)
         schema = {n: self.dtype(n) for n in known}
         expr, vt, totals_vt = evaluate_calc_lambda(fn, self.joined, known, schema, priority)
+        if not joined_rows:
+            self.check_unnamed_reads(name, "calc_measures", expr)
         return self.lift_reductions(name, calc, expr, vt, totals_vt, home, joined_rows)
 
     def lift_reductions(
@@ -454,10 +473,18 @@ class _PlanBuilder:
     # -- the request -----------------------------------------------------------
 
     def inline_column(self, alias: str) -> str:
-        if not self.names_stored(alias):
+        """The column of an inline expression: its alias, unless that names a stored measure.
+
+        Names compare without case: backends such as DuckDB resolve quoted
+        names regardless of case, so ``__BSL_OUT_X`` would clash with
+        ``__bsl_out_x``.
+        """
+        stored = {name.casefold() for name in (*self.base, *self.stored_calcs)}
+        if not self.names_stored(alias) and alias.casefold() not in stored:
             return alias
+        taken = {name.casefold() for name in self.in_use()}
         column = _RESERVED_PREFIX + re.sub(r"[^0-9A-Za-z_]", "_", alias)
-        while column in self.in_use():
+        while column.casefold() in taken:
             column += "_"
         return column
 

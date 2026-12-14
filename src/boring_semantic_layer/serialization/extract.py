@@ -131,6 +131,11 @@ def _extract_semantic_table(op, context: BSLSerializationContext) -> dict[str, A
         inherited = _inherited_fields(op, source_join)
         if inherited:
             metadata["inherited"] = inherited
+        # The table is the join sorted by these keys: rebuilding it from
+        # the join alone would lose the order a later limit() reads.
+        orderings = getattr(op, "_orderings", ())
+        if orderings:
+            metadata["orderings"] = [_serialize_order_keys(keys) for keys in orderings]
     return metadata
 
 
@@ -229,17 +234,20 @@ def _extract_project(op, context: BSLSerializationContext) -> dict[str, Any]:
     return {"fields": list(op.fields)} if op.fields else {}
 
 
-@_register_lazy("SemanticOrderByOp")
-def _extract_order_by(op, context: BSLSerializationContext) -> dict[str, Any]:
+def _serialize_order_keys(keys) -> list[dict[str, Any]]:
     from .codec import expr_to_structured
 
-    order_keys = [
+    return [
         {"type": "string", "value": key}
         if isinstance(key, str)
         else {"type": "callable", "value_struct": expr_to_structured(key).value_or(None)}
-        for key in op.keys
+        for key in keys
     ]
-    return {"order_keys": order_keys}
+
+
+@_register_lazy("SemanticOrderByOp")
+def _extract_order_by(op, context: BSLSerializationContext) -> dict[str, Any]:
+    return {"order_keys": _serialize_order_keys(op.keys)}
 
 
 @_register_lazy("SemanticLimitOp")

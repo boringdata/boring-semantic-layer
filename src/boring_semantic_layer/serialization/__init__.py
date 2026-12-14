@@ -57,7 +57,8 @@ def try_import_xorq() -> Result[XorqModule, ImportError]:
 #: instead of re-deriving the leaf from the lowered plan (base-relation
 #: walking / join splitting), which discarded authored shaping and could not
 #: see through aggregation lowering at all. metadata: {"tag": BSL_LEAF_TAG,
-#: "leaf": <model name>}.
+#: "leaf": <model name>}, plus "leaves": <every model name> when several
+#: models share the table.
 BSL_LEAF_TAG = "__bsl_leaf__"
 
 
@@ -101,12 +102,16 @@ def _mark_leaf_tables(xorq_table, leaf_tables):
     rename projections, under pre-aggregation legs, under a query's
     Aggregate. A leaf whose table was itself rewritten by lowering (so no
     node matches) is simply left unmarked and recovers via the heuristics.
+
+    Several models may share one table (``yy`` and ``zz`` over the same
+    expression): its marker names every one of them (``leaves``), so each
+    recovers that table instead of guessing from the plan.
     """
     from .._xorq import replace_nodes
 
-    by_op = {}
+    by_op: dict = {}
     for name, table in leaf_tables.items():
-        by_op.setdefault(table, name)
+        by_op.setdefault(table, []).append(name)
     if not by_op:
         return xorq_table
 
@@ -116,10 +121,11 @@ def _mark_leaf_tables(xorq_table, leaf_tables):
         # (see ibis graph._coerce_replacer; Pattern/Mapping replacers get
         # this for free, callables do not).
         rebuilt = node.__recreate__(_kwargs) if _kwargs else node
-        name = by_op.get(node)
-        if name is None:
+        names = by_op.get(node)
+        if names is None:
             return rebuilt
-        return rebuilt.to_expr().hashing_tag(tag=BSL_LEAF_TAG, leaf=name).op()
+        shared = {"leaves": tuple(names)} if len(names) > 1 else {}
+        return rebuilt.to_expr().hashing_tag(tag=BSL_LEAF_TAG, leaf=names[0], **shared).op()
 
     return replace_nodes(replacer, xorq_table).to_expr()
 
