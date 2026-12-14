@@ -4573,8 +4573,17 @@ def _get_weight_measure(
         if owner is not None and source is not None
         else {}
     )
+
+    def bind(scope, keep):
+        # The measure must not see the ``keep`` columns (a measure may read
+        # ``t.columns``): evaluate it without them, then rebind to ``scope``.
+        if not keep:
+            return measure(scope)
+        view = scope.drop(*keep)
+        return measure(view).op().replace({view.op(): scope.op()}).to_expr()
+
     if all(joined == name for name, joined in columns.items()):
-        return lambda tbl, *keep: (tbl, measure(tbl))
+        return lambda tbl, *keep: (tbl, bind(tbl, keep))
 
     # A joined measure reads its owning root's columns, which the flattened
     # join may have suffixed (``cost`` -> ``cost_right``). Evaluate the whole
@@ -4586,7 +4595,7 @@ def _get_weight_measure(
             *keep,
             **{name: tbl[joined] for name, joined in columns.items() if joined in tbl.columns},
         )
-        return scope, measure(scope)
+        return scope, bind(scope, keep)
 
     return weigh
 

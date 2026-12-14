@@ -535,3 +535,32 @@ class TestPlainIbisIndex:
             assert numeric["weight"].tolist() == [sum(expected.values())], by
             string = joined.index("a.cat", by=by).execute()
             assert dict(zip(string["fieldValue"], string["weight"], strict=True)) == expected, by
+
+    def test_index_weight_measure_sees_only_model_columns_on_plain_ibis(
+        self, plain_ibis_con, monkeypatch
+    ):
+        from boring_semantic_layer import ops
+
+        monkeypatch.setattr(ops, "_ensure_xorq_table", lambda table: table)
+
+        tbl = plain_ibis_con.create_table(
+            "idx_columns_275",
+            pd.DataFrame({"cat": ["x", "y"], "n": [5, 7], "cost": [1, 2]}),
+            overwrite=True,
+        )
+        model = (
+            to_semantic_table(tbl, name="m")
+            .with_dimensions(cat=lambda t: t.cat, n=lambda t: t.n)
+            .with_measures(
+                last=lambda t: t[t.columns[-1]].max(),
+                numeric_total=lambda t: sum(
+                    t[c].sum() for c in t.columns if t[c].type().is_numeric()
+                ),
+            )
+        )
+
+        # ``last`` reads ``cost``; ``numeric_total`` sums ``n`` and ``cost``.
+        last = model.index("cat", by="last").execute()
+        assert dict(zip(last["fieldValue"], last["weight"], strict=True)) == {"x": 1, "y": 2}
+        assert model.index("n", by="last").execute()["weight"].tolist() == [2]
+        assert model.index("n", by="numeric_total").execute()["weight"].tolist() == [15]

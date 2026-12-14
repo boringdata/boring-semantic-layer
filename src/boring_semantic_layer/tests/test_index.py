@@ -18,6 +18,22 @@ import pytest
 from boring_semantic_layer import to_semantic_table
 from boring_semantic_layer._xorq import get_ibis_module
 
+# Weight measures that read the table's column list rather than a named column.
+COLUMN_SENSITIVE_MEASURES = {
+    "last": lambda t: t[t.columns[-1]].max(),
+    "numeric_total": lambda t: sum(t[c].sum() for c in t.columns if t[c].type().is_numeric()),
+    "width": lambda t: t.count() * 0 + len(t.columns),
+}
+
+
+def column_sensitive_weights(frame: pd.DataFrame) -> dict:
+    """The pandas value of each ``COLUMN_SENSITIVE_MEASURES`` entry on ``frame``."""
+    return {
+        "last": frame[frame.columns[-1]].max(),
+        "numeric_total": frame.select_dtypes("number").to_numpy().sum(),
+        "width": len(frame.columns),
+    }
+
 
 @pytest.fixture(scope="module")
 def con():
@@ -213,6 +229,24 @@ class TestIndexWithCustomWeights:
         if by == "avg_distance" and selector == "carrier":
             assert dict(zip(result["fieldValue"], result["weight"], strict=True))["DL"] == 910.5
 
+    @pytest.mark.parametrize("by", list(COLUMN_SENSITIVE_MEASURES))
+    def test_index_weight_measure_sees_only_model_columns(self, con, by):
+        """A weight measure reading ``t.columns`` never sees index()'s value column."""
+        df = pd.DataFrame({"cat": ["x", "y", "x"], "n": [5, 7, 9], "cost": [1, 2, 4]})
+        model = (
+            to_semantic_table(con.create_table("idx_columns", df, overwrite=True), name="m")
+            .with_dimensions(cat=lambda t: t.cat, n=lambda t: t.n)
+            .with_measures(**COLUMN_SENSITIVE_MEASURES)
+        )
+
+        q = model.index("cat", by=by)
+        string = q.execute()
+        expected = {cat: column_sensitive_weights(rows)[by] for cat, rows in df.groupby("cat")}
+        assert dict(zip(string["fieldValue"], string["weight"], strict=True)) == expected
+        assert str(string["weight"].dtype) == str(q.schema["weight"]) == "int64"
+        numeric = model.index("n", by=by).execute()
+        assert numeric["weight"].tolist() == [column_sensitive_weights(df)[by]]
+
 
 class TestIndexWithSampling:
     """Tests for index() with sampling."""
@@ -377,6 +411,32 @@ class TestIndexOnJoin:
             string = joined.index("a.cat", by=by).execute()
             weights = dict(zip(string["fieldValue"], string["weight"], strict=True))
             assert weights == per_cat.to_dict(), by
+
+    def test_index_joined_weight_measure_sees_only_its_root_columns(self, con):
+        """A renamed joined root's measure sees its own columns, not the value column."""
+        a_df = pd.DataFrame(
+            {"id": [1, 2, 3], "cost": [1, 2, 3], "n": [5, 7, 9], "cat": ["x", "y", "x"]}
+        )
+        b_df = pd.DataFrame({"id": [1, 2, 3], "cost": [100, 200, 300], "units": [4, 8, 16]})
+        a = to_semantic_table(
+            con.create_table("idx_columns_a", a_df, overwrite=True), name="a"
+        ).with_dimensions(n=lambda t: t.n, cat=lambda t: t.cat)
+        b = to_semantic_table(
+            con.create_table("idx_columns_b", b_df, overwrite=True), name="b"
+        ).with_measures(**COLUMN_SENSITIVE_MEASURES)
+        joined = a.join_one(b, on=lambda l, r: l.id == r.id)
+
+        rows = a_df[["id", "cat"]].merge(b_df, on="id")
+        for by in COLUMN_SENSITIVE_MEASURES:
+            string = joined.index("a.cat", by=f"b.{by}").execute()
+            expected = {
+                cat: column_sensitive_weights(group[list(b_df.columns)])[by]
+                for cat, group in rows.groupby("cat")
+            }
+            assert dict(zip(string["fieldValue"], string["weight"], strict=True)) == expected, by
+            numeric = joined.index("a.n", by=f"b.{by}").execute()
+            expected_all = column_sensitive_weights(rows[list(b_df.columns)])[by]
+            assert numeric["weight"].tolist() == [expected_all], by
 
     def test_index_join_with_order_and_limit(self, flights_semantic, airports_semantic):
         """Test index on join with order_by and limit."""
