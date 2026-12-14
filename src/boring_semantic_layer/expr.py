@@ -242,15 +242,14 @@ class SemanticTable(ir.Table):
         return _wrap_semantic_op(op)
 
     def get_views(self) -> Mapping[str, Any]:
-        """Get dictionary of named views on this semantic table."""
+        """Get dictionary of named views on this semantic table.
+
+        There is no ``.views`` property: it would shadow a column or
+        dimension named ``views`` (``t.views``).
+        """
         op = self.op()
         getter = getattr(op, "get_views", None)
         return getter() if getter is not None else {}
-
-    @property
-    def views(self) -> tuple[str, ...]:
-        """Return view names as a tuple."""
-        return tuple(self.get_views().keys())
 
     def view(self, name: str):
         """Return a BoundSemanticView for the named view."""

@@ -164,7 +164,7 @@ def test_semantic_view_hashable_and_to_json():
 def test_with_views_definition_styles_and_introspection(flights_model):
     # Empty json_definition omits views
     assert "views" not in flights_model.json_definition
-    assert flights_model.views == ()
+    assert tuple(flights_model.get_views()) == ()
 
     model = flights_model.with_views(
         top_carriers=SemanticView(
@@ -185,8 +185,7 @@ def test_with_views_definition_styles_and_introspection(flights_model):
         .limit(2),
     )
 
-    assert model.views == ("top_carriers", "jfk_summary", "custom_fn")
-    assert set(model.get_views().keys()) == {"top_carriers", "jfk_summary", "custom_fn"}
+    assert tuple(model.get_views()) == ("top_carriers", "jfk_summary", "custom_fn")
     assert "views" in model.json_definition
     assert model.json_definition["views"]["top_carriers"]["limit"] == 2
     assert model.json_definition["views"]["custom_fn"]["type"] == "callable"
@@ -211,20 +210,20 @@ def test_view_preserved_across_chaining(flights_model):
     )
     # Preserved across with_dimensions / with_measures / filter / mutate
     m2 = model.with_dimensions(carrier_upper=lambda t: t.carrier.upper())
-    assert m2.views == ("by_carrier",)
+    assert tuple(m2.get_views()) == ("by_carrier",)
 
     m3 = m2.with_measures(min_dist=lambda t: t.distance.min())
-    assert m3.views == ("by_carrier",)
+    assert tuple(m3.get_views()) == ("by_carrier",)
 
     filtered = m3.filter(lambda t: t.origin == "JFK")
-    assert filtered.views == ("by_carrier",)
+    assert tuple(filtered.get_views()) == ("by_carrier",)
     filtered_plus = filtered.with_views(
         by_origin=SemanticView(dimensions=["origin"], measures=["flight_count"])
     )
-    assert filtered_plus.views == ("by_carrier", "by_origin")
+    assert tuple(filtered_plus.get_views()) == ("by_carrier", "by_origin")
 
     mutated = m3.mutate(double_dist=lambda t: t.distance * 2)
-    assert mutated.views == ("by_carrier",)
+    assert tuple(mutated.get_views()) == ("by_carrier",)
 
 
 def test_view_preserved_on_join():
@@ -248,7 +247,7 @@ def test_view_preserved_on_join():
         full_name=lambda t: t.full_name,
     )
     joined = m.join_one(carriers, lambda f, c: f.carrier == c.code)
-    assert "flights.by_carrier" in joined.views
+    assert "flights.by_carrier" in joined.get_views()
 
     # Execute inherited prefixed view on the join
     inherited_df = joined.view("flights.by_carrier").execute()
@@ -261,7 +260,7 @@ def test_view_preserved_on_join():
             "measures": ["flights.flight_count"],
         }
     )
-    assert "carrier_names" in joined_with_view.views
+    assert "carrier_names" in joined_with_view.get_views()
     df = joined_with_view.view("carrier_names").execute()
     assert set(df["carriers.full_name"]) == {"American", "United", "Delta"}
 
@@ -513,7 +512,7 @@ def test_unnest_with_views():
     u = m.unnest("tags").with_views(
         by_tag=SemanticView(dimensions=["tag"], measures=["event_count"])
     )
-    assert "by_tag" in u.views
+    assert "by_tag" in u.get_views()
     df = u.view("by_tag").execute()
     assert set(df["tag"]) == {"a", "b"}
 
@@ -662,7 +661,7 @@ def test_semantic_model_positional_signature_unchanged(flights_model):
 
     table = flights_model.op().table
     model = SemanticModel(table, {}, {}, {}, "air", "desc")
-    assert (model.name, model.description, model.views) == ("air", "desc", ())
+    assert (model.name, model.description, tuple(model.get_views())) == ("air", "desc", ())
 
     op = SemanticTableOp(table, {}, {}, {}, "air", "desc")
     assert (op.name, op.description) == ("air", "desc")
@@ -931,7 +930,7 @@ def test_inherited_view_refuses_what_it_cannot_rescope(colliding_join, root, vie
     assert "A" in set(standalone["label"])  # fine on its own model
 
     name = f"{root}.{view_name}"
-    assert name in joined.views
+    assert name in joined.get_views()
     match = rf"View '{root}\.{view_name}' is inherited from model '{root}'.*its {re.escape(part)}"
     with pytest.raises(QueryError, match=match):
         joined.view(name)
@@ -1092,3 +1091,23 @@ def test_callable_view_must_return_a_semantic_table(flavored_flights_model, fn):
     for run in (view.to_create_view_sql, view.execute, lambda: view.limit(None).execute()):
         with pytest.raises(QueryError, match=match):
             run()
+
+
+def test_a_views_column_is_not_shadowed():
+    """No ``.views`` property: ``t.views`` still reads a column named ``views``."""
+    con = ibis.duckdb.connect(":memory:")
+    tbl = con.create_table("stats", ibis.memtable({"views": [1, 2, 2], "k": ["a", "b", "a"]}))
+    model = (
+        to_semantic_table(tbl, name="stats")
+        .with_dimensions(views=lambda t: t.views, k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count())
+        .with_views(by_views={"dimensions": ["views"], "measures": ["n"]})
+    )
+    agg = model.group_by("views").aggregate("n")
+    assert model.views.get_name() == agg.views.get_name() == "views"
+    with pytest.raises(TypeError, match="Expected a string name"):
+        model.group_by(model.views)  # as on a model without views, not a grand total
+    assert agg.filter(lambda t: t.views > 1).execute().to_dict("records") == [{"views": 2, "n": 2}]
+    assert tuple(model.get_views()) == ("by_views",)
+    by_views = model.view("by_views").execute().sort_values("views")
+    assert by_views.to_dict("records") == [{"views": 1, "n": 1}, {"views": 2, "n": 2}]
