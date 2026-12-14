@@ -435,6 +435,7 @@ class TestPlainIbisIndex:
             .with_measures(
                 flight_count=lambda t: t.count(),
                 total_distance=lambda t: t.distance.sum(),
+                avg_distance=lambda t: t.distance.mean(),
             )
         )
 
@@ -457,6 +458,11 @@ class TestPlainIbisIndex:
             empty_idx = model.index(empty_selection).execute()
             assert len(empty_idx) == 0
             assert str(empty_idx["weight"].dtype) == "int64"
+
+        for selection in ("carrier", []):
+            avg_q = model.index(selection, by="avg_distance")
+            assert str(avg_q.schema["weight"]) == "float64"
+            assert str(avg_q.execute()["weight"].dtype) == "float64"
 
     def test_index_join_and_value_column_collision_on_plain_ibis(
         self, plain_ibis_con, flights_table, carriers_table, monkeypatch

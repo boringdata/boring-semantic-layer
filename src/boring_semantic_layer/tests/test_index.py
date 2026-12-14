@@ -195,6 +195,23 @@ class TestIndexWithCustomWeights:
         assert result["fieldValue"].tolist() == ["1 to 30"]
         assert result["weight"].tolist() == [16391 * 3]
 
+    @pytest.mark.parametrize(
+        ("by", "dtype"),
+        [(None, "int64"), ("flight_count", "int64"), ("avg_distance", "float64")],
+    )
+    @pytest.mark.parametrize("selector", ["carrier", "flight_id", []], ids=str)
+    def test_index_weight_dtype_follows_measure(self, flights_semantic, by, dtype, selector):
+        """The declared and executed weight dtype is the weight measure's own."""
+        model = flights_semantic.with_dimensions(flight_id=lambda t: t.flight_id)
+        q = model.index(selector, by=by)
+
+        assert str(q.schema["weight"]) == dtype
+        assert str(q.to_untagged().schema()["weight"]) == dtype
+        result = q.execute()
+        assert str(result["weight"].dtype) == dtype
+        if by == "avg_distance" and selector == "carrier":
+            assert dict(zip(result["fieldValue"], result["weight"], strict=True))["DL"] == 910.5
+
 
 class TestIndexWithSampling:
     """Tests for index() with sampling."""

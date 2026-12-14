@@ -4725,13 +4725,20 @@ class SemanticIndexOp(Relation):
 
     @property
     def schema(self) -> Schema:
+        # Row counts are int64; a ``by`` measure keeps its own dtype (e.g. a
+        # mean is float64). str(): an xorq-backed source has xorq dtypes.
+        weight_dtype = "int64"
+        if self.by is not None:
+            all_roots = _find_all_root_models(self.source)
+            weight_of = _get_weight_measure(self.by, all_roots, self.source)
+            weight_dtype = str(weight_of(_to_untagged(self.source)).type())
         return Schema(
             {
                 "fieldName": "string",
                 "fieldPath": "string",
                 "fieldType": "string",
                 "fieldValue": "string",
-                "weight": "int64",
+                "weight": weight_dtype,
             },
         )
 
@@ -4757,6 +4764,7 @@ class SemanticIndexOp(Relation):
             merged_dimensions,
             base_tbl,
         )
+        weight_of = _get_weight_measure(self.by, all_roots, self.source)
 
         if not fields_to_index:
             from .._xorq import get_ibis_module
@@ -4774,11 +4782,9 @@ class SemanticIndexOp(Relation):
                     "fieldPath": "string",
                     "fieldType": "string",
                     "fieldValue": "string",
-                    "weight": "int64",
+                    "weight": weight_of(base_tbl).type(),
                 },
             )
-
-        weight_of = _get_weight_measure(self.by, all_roots, self.source)
 
         def build_fragment(field_name: str) -> Any:
             field_expr = (
