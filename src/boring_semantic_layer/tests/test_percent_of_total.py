@@ -349,3 +349,25 @@ def test_all_totals_mean_hidden_columns_keep_user_measures():
     assert out["__bsl_mean_cnt_a"].tolist() == [mn for _, _, mn in per_group]
     assert out["c"].tolist() == pytest.approx([mx + kept_avg for _, mx, _ in per_group])
     assert list(out.columns) == ["g", "c", "__bsl_mean_sum_a", "__bsl_mean_cnt_a"]
+
+
+def test_all_totals_integer_mean_sqlite_does_not_overflow():
+    """Integer Mean totals sum float64 partials, so SQLite's ``SUM(integer)`` cannot overflow."""
+    con = ibis.sqlite.connect()
+    big = 5_000_000_000_000_000_000
+    con.raw_sql("CREATE TABLE big_mean (g TEXT, v INTEGER, small INTEGER)")
+    con.raw_sql(f"INSERT INTO big_mean VALUES ('a', {big}, 1), ('a', {big}, 2), ('b', {big}, 4)")
+    [(avg_big, avg_small)] = con.raw_sql("SELECT AVG(v), AVG(small) FROM big_mean").fetchall()
+
+    model = (
+        to_semantic_table(con.table("big_mean"), "big_mean")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(mean_big=lambda t: t.v.mean(), mean_small=lambda t: t.small.mean())
+        .with_measures(
+            all_big=lambda t: t.all(t.mean_big),
+            all_small=lambda t: t.all(t.mean_small),
+        )
+    )
+    out = model.group_by("g").aggregate("all_big", "all_small").order_by("g").execute()
+    assert out["all_big"].tolist() == [avg_big, avg_big]
+    assert out["all_small"].tolist() == [avg_small, avg_small]

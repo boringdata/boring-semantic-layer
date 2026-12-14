@@ -695,11 +695,19 @@ def _carry_constant_total_col(col_expr):
 
 
 def _make_mean_sum_spec(fn):
-    """Return an agg-spec producing ``SUM(arg, where=...)`` for a Mean spec."""
+    """Return an agg-spec producing ``SUM(CAST(arg AS float64), where=...)`` for a Mean spec.
+
+    The numerator is summed as float64 (the mean is float64 anyway) so
+    re-summing the per-group sums cannot overflow an integer type, as
+    SQLite's ``SUM(integer)`` does where its ``AVG`` would not.
+    """
 
     def _spec(tbl):
         op = _to_op(fn(tbl))
-        return ibis_ops.Sum(op.arg, where=op.where).to_expr()
+        arg = op.arg.to_expr()
+        if arg.type().is_boolean():
+            arg = arg.cast("int32")
+        return ibis_ops.Sum(_to_op(arg.cast("float64")), where=op.where).to_expr()
 
     return _spec
 
