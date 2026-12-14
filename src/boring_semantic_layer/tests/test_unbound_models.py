@@ -354,6 +354,18 @@ def test_bind_mapping_refuses_a_key_naming_a_dotted_table_and_a_qualified_one():
         q.execute(backend={"a.orders": con.table("orders", database="a")})
 
 
+def test_bind_filtered_xorq_table_to_a_xorq_remote_table():
+    xo = pytest.importorskip("xorq.api")
+    remote = xo.memtable({"id": [1], "amt": [23]}, name="src").into_backend(
+        xo.duckdb.connect(), "orders"
+    )
+    unbound = ibis.table({"id": "int64", "amt": "int64"}, name="orders")
+    xorq_unbound = xo.table({"id": "int64", "amt": "int64"}, name="orders")
+    for tbl in (unbound.filter(unbound.amt > 0), xorq_unbound.filter(lambda t: t.amt > 0)):
+        model = _total_by_id(tbl, "o").aggregate("total")
+        assert model.execute(backend=remote)["total"].tolist() == [23]
+
+
 def test_rebind_con1_to_con2():
     con1 = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]})
     con2 = _make_duckdb_with_orders(

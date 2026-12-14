@@ -393,6 +393,14 @@ def _resolve_table_node(
     return _ensure_xorq_table(tbl) if convert_to_xorq else tbl
 
 
+def _is_xorq_op(op) -> bool:
+    # By base class, not module: xorq's own relations (RemoteTable, CachedNode)
+    # live in xorq.expr.relations but subclass the vendored ibis Node.
+    from .._xorq import HAS_XORQ, Node
+
+    return HAS_XORQ and isinstance(op, Node)
+
+
 def _bind_table_expr(table, target, _seen: _Seen | None = None):
     """Rebind UnboundTable and DatabaseTable nodes in *table* to *target*.
 
@@ -409,7 +417,7 @@ def _bind_table_expr(table, target, _seen: _Seen | None = None):
     if isinstance(root_op, leaf_types):
         return _resolve_table_node(root_op, target, seen, convert_to_xorq=True)
 
-    is_xorq_expr = "xorq.vendor.ibis" in type(table).__module__
+    is_xorq_expr = _is_xorq_op(root_op)
 
     def replacer(node, _kwargs):
         if isinstance(node, leaf_types):
@@ -420,7 +428,7 @@ def _bind_table_expr(table, target, _seen: _Seen | None = None):
                 convert_to_xorq=is_xorq_expr,
             )
             bound_op = bound_tbl.op()
-            bound_is_xorq = "xorq.vendor.ibis" in type(bound_op).__module__
+            bound_is_xorq = _is_xorq_op(bound_op)
             if is_xorq_expr != bound_is_xorq:
                 expr_flavor = "xorq" if is_xorq_expr else "plain-ibis"
                 bound_flavor = "xorq" if bound_is_xorq else "plain-ibis"
