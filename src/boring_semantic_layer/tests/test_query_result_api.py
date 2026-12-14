@@ -18,8 +18,12 @@ from boring_semantic_layer.expr import SemanticAggregate
 
 
 @pytest.fixture
-def orders():
-    con = ibis.duckdb.connect(":memory:")
+def con():
+    return ibis.duckdb.connect(":memory:")
+
+
+@pytest.fixture
+def orders(con):
     t = con.create_table(
         "orders",
         {
@@ -51,6 +55,14 @@ def customers():
         cust=lambda x: x.cust,
         tier=lambda x: x.tier,
     )
+
+
+@pytest.fixture
+def people(con):
+    # Declares only `cust`; `secret` is a raw physical column that no query
+    # may expose.
+    t = con.create_table("people", {"cust": ["a", "b"], "secret": [88, 99]})
+    return to_semantic_table(t, name="people").with_dimensions(cust=lambda x: x.cust)
 
 
 class TestToIbis:
@@ -186,6 +198,42 @@ class TestSemanticIndexOpQueryResult:
         assert isinstance(mut, xo.Table)
         assert not isinstance(mut, SemanticTable)
         assert mut.execute()["w2"].tolist() == [4]
+
+
+class TestResultStatusFollowsTheChain:
+    def test_join_with_a_definition_is_not_a_result(self, orders, people):
+        # One side being a result does not make the join one: as_table()
+        # must not open select()/execute() onto people's raw `secret`.
+        result = orders.group_by("cust").aggregate("revenue").as_table()
+        for joined in (result.join_one(people, on="cust"), people.join_one(result, on="cust")):
+            model = joined.as_table()
+            with pytest.raises(NotImplementedError, match="to_ibis"):
+                model.select("secret")
+            with pytest.raises(QueryError, match="definition, not a query"):
+                model.execute()
+
+    def test_pending_group_by_over_a_result_is_not_a_result(self, orders):
+        result = orders.group_by("cust").aggregate("revenue").as_table()
+        model = result.group_by("cust").limit(1).as_table()
+        with pytest.raises(NotImplementedError, match="to_ibis"):
+            model.select("revenue")
+        with pytest.raises(QueryError, match="definition, not a query"):
+            model.execute()
+
+    def test_chains_over_results_stay_results(self, orders):
+        revenue = orders.group_by("cust").aggregate("revenue").as_table()
+        counts = orders.group_by("cust").aggregate("order_count").as_table()
+
+        filtered = revenue.filter(lambda t: t.revenue > 50).as_table()
+        assert filtered.select("cust").execute()["cust"].tolist() == ["b"]
+
+        joined = revenue.join_one(counts, on="cust").as_table()
+        df = joined.select("cust", "revenue", "order_count").order_by("cust").execute()
+        assert df.to_dict("list") == {
+            "cust": ["a", "b"],
+            "revenue": [40, 60],
+            "order_count": [2, 2],
+        }
 
 
 class TestAsTableAndComparePeriods:

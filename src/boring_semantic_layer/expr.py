@@ -39,7 +39,6 @@ from .ops import (
     _extract_join_key_columns,
     _find_all_root_models,
     _get_merged_fields,
-    _has_prior_aggregate,
     _is_deferred,
     _is_join_table,
     _normalize_join_predicate,
@@ -141,13 +140,21 @@ def to_untagged(expr):
 
 
 def _is_query_result(op) -> bool:
-    """Return True if ``op`` represents a query result rather than a definition."""
+    """Return True if ``op`` represents a query result rather than a definition.
+
+    Read from the chain itself: an aggregate or index completes a query, a
+    pending ``group_by`` does not, a join is a result only when every side
+    is one, and a model is one only when it was materialized from a result
+    (``as_table()``, ``compare_periods()``).
+    """
     node = op
     while node is not None:
         if isinstance(node, SemanticAggregateOp | SemanticIndexOp):
             return True
-        if isinstance(node, SemanticGroupByOp | SemanticJoinOp):
+        if isinstance(node, SemanticGroupByOp):
             return False
+        if isinstance(node, SemanticJoinOp):
+            return _is_query_result(node.left) and _is_query_result(node.right)
         if isinstance(node, SemanticTableOp):
             return bool(node._materialized_result)
         node = getattr(node, "source", None)
@@ -489,7 +496,9 @@ class SemanticTable(ir.Table):
             resolved = _resolve_expr(fn, tbl)
             tbl = tbl.mutate(resolved.name(name))
         all_roots = _find_all_root_models(self.op())
-        model = _build_semantic_model_from_roots(tbl, all_roots)
+        model = _build_semantic_model_from_roots(
+            tbl, all_roots, materialized_result=_is_query_result(op)
+        )
         return model.with_dimensions(**{n: make_bare_ref_lambda(n) for n in post})
 
     def order_by(self, *keys: str | ir.Value | Callable):
@@ -701,18 +710,15 @@ def _build_semantic_model_from_roots(
     field_filter: set | None = None,
     materialized_result: bool = False,
 ) -> SemanticModel:
-    # A model derived from a materialized query result stays a result model
-    # (executable); a model derived from raw sources stays a definition.
-    materialized = materialized_result or any(
-        getattr(root, "_materialized_result", False) for root in all_roots
-    )
+    # Callers pass ``_is_query_result()`` of the chain they convert: a root
+    # being a result does not make a join or a pending group_by over it one.
     if not all_roots:
         return SemanticModel(
             table=ibis_table,
             dimensions={},
             measures={},
             calc_measures={},
-            _materialized_result=materialized,
+            _materialized_result=materialized_result,
         )
 
     all_dims = _get_merged_fields(all_roots, "dimensions")
@@ -729,7 +735,7 @@ def _build_semantic_model_from_roots(
         dimensions=all_dims,
         measures=all_measures,
         calc_measures=all_calc,
-        _materialized_result=materialized,
+        _materialized_result=materialized_result,
     )
 
 
@@ -1512,7 +1518,7 @@ class SemanticJoin(SemanticTable):
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
             all_roots,
-            materialized_result=_has_prior_aggregate(self.op()),
+            materialized_result=_is_query_result(self.op()),
         )
 
     def with_dimensions(self, **dims) -> SemanticModel:
@@ -1668,7 +1674,7 @@ class SemanticFilter(SemanticTable):
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
             all_roots,
-            materialized_result=_has_prior_aggregate(self.op()),
+            materialized_result=_is_query_result(self.op()),
         )
 
     def with_dimensions(self, **dims) -> SemanticTable:
@@ -2163,7 +2169,7 @@ class SemanticOrderBy(SemanticTable):
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
             all_roots,
-            materialized_result=_has_prior_aggregate(self.op()),
+            materialized_result=_is_query_result(self.op()),
         )
 
 
@@ -2216,7 +2222,7 @@ class SemanticLimit(SemanticTable):
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
             all_roots,
-            materialized_result=_has_prior_aggregate(self.op()),
+            materialized_result=_is_query_result(self.op()),
         )
 
 
@@ -2265,7 +2271,7 @@ class SemanticUnnest(SemanticTable):
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
             all_roots,
-            materialized_result=_has_prior_aggregate(self.op()),
+            materialized_result=_is_query_result(self.op()),
         )
 
     def with_dimensions(self, **dims) -> SemanticModel:
@@ -2352,5 +2358,5 @@ class SemanticProject(SemanticTable):
             self.op().to_untagged(),
             all_roots,
             field_filter=set(self.fields),
-            materialized_result=_has_prior_aggregate(self.op()),
+            materialized_result=_is_query_result(self.op()),
         )
