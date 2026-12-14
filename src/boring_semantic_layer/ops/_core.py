@@ -331,11 +331,23 @@ def _resolve_expr(expr: Deferred | Callable | Any, scope: ir.Table) -> ir.Value:
     return result
 
 
-def _resolve_select_item(item: Any, tbl: Any) -> Any:
-    """Resolve Deferred or plain-ibis Expr items against ``tbl`` for ``select()``."""
-    if _is_deferred(item) or isinstance(item, ir.Expr):
-        return _resolve_expr(item, tbl)
-    return item
+def _select_from_result(tbl: Any, args: tuple, kwargs: dict) -> Any:
+    """``tbl.select(*args, **kwargs)`` with every value resolved first.
+
+    Each value goes through ``_resolve_expr``, like ``mutate()`` values, so
+    lambdas, deferreds and plain-ibis expressions get its plain-ibis/xorq
+    handling; strings, scalars and selectors pass through unchanged. ibis'
+    container forms (a single list, tuple or dict of values) are unpacked
+    first so the values inside them are resolved too.
+    """
+    if len(args) == 1 and isinstance(args[0], dict):
+        args, kwargs = (), {**args[0], **kwargs}
+    elif len(args) == 1 and isinstance(args[0], list | tuple):
+        args = tuple(args[0])
+    return tbl.select(
+        *(_resolve_expr(v, tbl) for v in args),
+        **{k: _resolve_expr(v, tbl) for k, v in kwargs.items()},
+    )
 
 
 def _get_field_dict(root: Any, field_type: str) -> dict:
@@ -4836,10 +4848,7 @@ class SemanticIndexOp(Relation):
         return _rebind_to_canonical_backend(self.to_untagged())
 
     def select(self, *args, **kwargs):
-        tbl = self.to_ibis()
-        resolved_args = [_resolve_select_item(arg, tbl) for arg in args]
-        resolved_kwargs = {k: _resolve_select_item(v, tbl) for k, v in kwargs.items()}
-        return tbl.select(*resolved_args, **resolved_kwargs)
+        return _select_from_result(self.to_ibis(), args, kwargs)
 
     def mutate(self, **post):
         tbl = self.to_ibis()

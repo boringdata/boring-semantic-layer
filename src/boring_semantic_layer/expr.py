@@ -518,12 +518,9 @@ class SemanticTable(ir.Table):
         On a definition-side expression, raises ``NotImplementedError``.
         """
         if _is_query_result(self.op()):
-            from .ops import _resolve_select_item
+            from .ops import _select_from_result
 
-            tbl = self.to_ibis()
-            resolved_args = [_resolve_select_item(arg, tbl) for arg in args]
-            resolved_kwargs = {k: _resolve_select_item(v, tbl) for k, v in kwargs.items()}
-            return tbl.select(*resolved_args, **resolved_kwargs)
+            return _select_from_result(self.to_ibis(), args, kwargs)
 
         raise NotImplementedError(
             "select() is not supported on semantic tables. "

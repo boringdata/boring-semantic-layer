@@ -12,6 +12,7 @@ from boring_semantic_layer import (
     to_semantic_table,
     to_untagged,
 )
+from boring_semantic_layer._xorq import HAS_XORQ
 from boring_semantic_layer._xorq import api as xo
 from boring_semantic_layer.errors import QueryError
 from boring_semantic_layer.expr import SemanticAggregate
@@ -63,6 +64,21 @@ def people(con):
     # may expose.
     t = con.create_table("people", {"cust": ["a", "b"], "secret": [88, 99]})
     return to_semantic_table(t, name="people").with_dimensions(cust=lambda x: x.cust)
+
+
+def _assert_is_a_or_refused(result, col):
+    """A plain-ibis literal compared to a xorq column is a Python bool: it
+    must raise, never select a constant False (plain ibis computes it)."""
+
+    def is_a(t):
+        return t[col] == ibis.literal("a")
+
+    if HAS_XORQ:
+        with pytest.raises(TypeError, match="resolved to the Python bool"):
+            result.select(col, is_a=is_a)
+    else:
+        df = result.select(col, is_a=is_a).execute().sort_values(col)
+        assert df["is_a"].tolist() == [True, False]
 
 
 class TestToIbis:
@@ -122,6 +138,28 @@ class TestPostAggSelect:
         assert isinstance(sel_cols, xo.Table)
         assert list(sel_cols.columns) == ["revenue"]
 
+    def test_select_list_tuple_and_dict_forms(self, orders):
+        # ibis' own container forms; the values inside them are resolved
+        # like variadic ones (a plain-ibis `_` used to recurse on xorq).
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        expected = {"cust": ["a", "b"], "revenue": [40, 60]}
+        for res in (
+            q.select(_.cust, _.revenue),
+            q.select([_.cust, _.revenue]),
+            q.select((_.cust, "revenue")),
+            q.select({"cust": _.cust, "revenue": lambda t: t.revenue}),
+        ):
+            assert res.execute().to_dict("list") == expected
+
+        tagged = q.select(["cust", ibis.literal("ok").name("tag")])
+        assert tagged.execute()["tag"].tolist() == ["ok", "ok"]
+        assert list(q.select([xo.selectors.numeric()]).columns) == ["revenue"]
+
+    def test_select_lambda_never_selects_a_mixed_flavor_bool(self, orders):
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        assert q.select(big=lambda t: t.revenue > 50).execute()["big"].tolist() == [False, True]
+        _assert_is_a_or_refused(q, "cust")
+
 
 class TestPostAggMutate:
     def test_mutate_on_aggregate_stays_semantic(self, orders):
@@ -174,6 +212,13 @@ class TestPostAggMutate:
 
 
 class TestSemanticIndexOpQueryResult:
+    def test_index_select_resolves_lambdas_and_lists(self, orders):
+        idx = orders.index("cust")
+        for result in (idx, idx.order_by("fieldValue")):
+            _assert_is_a_or_refused(result, "fieldValue")
+            df = result.select([_.fieldValue, _.weight]).execute().sort_values("fieldValue")
+            assert df.to_dict("list") == {"fieldValue": ["a", "b"], "weight": [2, 2]}
+
     def test_index_select_and_mutate(self, orders):
         idx = orders.index("cust")
         sel = idx.select("fieldValue", "weight")
