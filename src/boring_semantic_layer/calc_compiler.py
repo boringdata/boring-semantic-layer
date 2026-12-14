@@ -176,9 +176,7 @@ class _CalcPrefixProxy:
         if resolved is not None:
             return resolved
         full_name = f"{self._prefix}.{name}"
-        raise AttributeError(
-            f"No column '{full_name}' found on base table or known measures."
-        )
+        raise AttributeError(f"No column '{full_name}' found on base table or known measures.")
 
     def __getitem__(self, name: str):
         resolved = self._resolve(name)

@@ -1663,9 +1663,7 @@ class SemanticFilter(SemanticTable):
             else {}
         )
         existing_meas = (
-            _get_merged_fields(all_roots, "measures", source=self.op().source)
-            if all_roots
-            else {}
+            _get_merged_fields(all_roots, "measures", source=self.op().source) if all_roots else {}
         )
         existing_calc = (
             _get_merged_fields(all_roots, "calc_measures", source=self.op().source)
@@ -2268,19 +2266,13 @@ class SemanticUnnest(SemanticTable):
     def with_measures(self, **meas) -> SemanticModel:
         all_roots = _find_all_root_models(self.source)
         existing_dims = (
-            _get_merged_fields(all_roots, "dimensions", source=self.source)
-            if all_roots
-            else {}
+            _get_merged_fields(all_roots, "dimensions", source=self.source) if all_roots else {}
         )
         existing_meas = (
-            _get_merged_fields(all_roots, "measures", source=self.source)
-            if all_roots
-            else {}
+            _get_merged_fields(all_roots, "measures", source=self.source) if all_roots else {}
         )
         existing_calc = (
-            _get_merged_fields(all_roots, "calc_measures", source=self.source)
-            if all_roots
-            else {}
+            _get_merged_fields(all_roots, "calc_measures", source=self.source) if all_roots else {}
         )
 
         new_base_meas = dict(existing_meas)

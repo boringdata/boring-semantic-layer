@@ -164,8 +164,7 @@ class _DimensionTableProxy:
     def __getattr__(self, name: str):
         prefix = f"{name}."
         if any(k.startswith(prefix) for k in self._dims) or (
-            hasattr(self._tbl, "columns")
-            and any(c.startswith(prefix) for c in self._tbl.columns)
+            hasattr(self._tbl, "columns") and any(c.startswith(prefix) for c in self._tbl.columns)
         ):
             return _DimPrefixProxy(self._tbl, self._dims, name)
         return getattr(self._tbl, name)

@@ -69,9 +69,7 @@ class _PrefixProxy:
         if resolved is not None:
             return resolved
         full_name = f"{self._prefix}.{name}"
-        raise KeyError(
-            f"No column or dimension '{full_name}' found on model '{self._prefix}'."
-        )
+        raise KeyError(f"No column or dimension '{full_name}' found on model '{self._prefix}'.")
 
 
 @frozen
@@ -98,11 +96,7 @@ class _Resolver:
         # Check if name is a table prefix (e.g., "airports" in "airports.state")
         prefix_pattern = f"{name}."
         has_prefixed_dims = any(k.startswith(prefix_pattern) for k in self._dims)
-        if (
-            has_prefixed_dims
-            or _has_prefixed_columns(self._t, name)
-            or name in self._root_renames
-        ):
+        if has_prefixed_dims or _has_prefixed_columns(self._t, name) or name in self._root_renames:
             return _PrefixProxy(resolver=self, prefix=name)
 
         # Fallback to raw table column
