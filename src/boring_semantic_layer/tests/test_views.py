@@ -13,11 +13,11 @@ from boring_semantic_layer import (
     UnknownFieldError,
     to_semantic_table,
 )
+from boring_semantic_layer._xorq import HAS_XORQ
 from boring_semantic_layer.views import render_create_view_sql
 
 
-@pytest.fixture
-def flights_model():
+def _build_flights_model():
     con = ibis.duckdb.connect(":memory:")
     flights_df = ibis.memtable(
         {
@@ -54,6 +54,31 @@ def flights_model():
             avg_distance=lambda t: t.total_distance / t.flight_count,
         )
     )
+
+
+@pytest.fixture
+def flights_model():
+    return _build_flights_model()
+
+
+@pytest.fixture(params=["xorq", "plain"])
+def flavored_flights_model(request, monkeypatch):
+    """The flights model on xorq-wrapped tables and on plain ibis tables.
+
+    "plain" simulates a backend xorq can't wrap; without xorq installed both
+    params run on plain ibis.
+    """
+    if request.param == "plain":
+        import boring_semantic_layer._xorq as bsl_xorq
+
+        def _unsupported(table):
+            raise RuntimeError("simulated backend unsupported by xorq")
+
+        monkeypatch.setattr(bsl_xorq, "from_ibis", _unsupported)
+    model = _build_flights_model()
+    is_xorq = "xorq" in type(model.op().table).__module__
+    assert is_xorq == (request.param == "xorq" and HAS_XORQ)
+    return model
 
 
 def test_semantic_view_validation():
@@ -313,14 +338,15 @@ def test_declarative_view_refinement_and_limit_clear(flights_model):
     assert len(df_monthly) == 2
 
 
-def test_declarative_view_delegated_exports(flights_model):
-    model = flights_model.with_views(
+def test_declarative_view_delegated_exports(flavored_flights_model):
+    model = flavored_flights_model.with_views(
         summary=SemanticView(dimensions=["carrier"], measures=["flight_count"])
     )
     bound = model.view("summary")
     assert len(bound.to_pandas()) == 3
     assert bound.to_pyarrow().num_rows == 3
     assert "SELECT" in bound.sql().upper()
+    assert bound.to_sql() == bound.sql()
     assert bound.compile() is not None
 
 

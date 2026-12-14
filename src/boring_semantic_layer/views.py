@@ -633,7 +633,9 @@ class BoundSemanticView:
         return self.to_query().sql(**kwargs)
 
     def to_sql(self, **kwargs):
-        return self.to_query().to_sql(**kwargs)
+        # Alias of sql(): the underlying table's to_sql() does not exist on
+        # xorq-vendored tables.
+        return self.sql(**kwargs)
 
     def compile(self, **kwargs):
         return self.to_query().compile(**kwargs)
