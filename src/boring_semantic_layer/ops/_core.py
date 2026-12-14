@@ -331,22 +331,73 @@ def _resolve_expr(expr: Deferred | Callable | Any, scope: ir.Table) -> ir.Value:
     return result
 
 
-def _select_from_result(tbl: Any, args: tuple, kwargs: dict) -> Any:
+_QUERY_COLUMN_ERROR = (
+    "This expression uses a column taken from a semantic expression (e.g. "
+    "`q.col`) that cannot be rebound to this query result. Refer to result "
+    "columns with `_` or a lambda instead, e.g. `_.revenue * 2` or "
+    "`lambda t: t.revenue * 2`."
+)
+
+
+def _rebind_query_columns(value: Any, query_op: Any, tbl: Any) -> Any:
+    """Rebind columns taken from the query object (``q.col``) onto ``tbl``.
+
+    ``q.col`` is a plain-ibis field of the semantic op, not of the compiled
+    table that a result's ``select()``/``mutate()`` projects from.
+    """
+    if not isinstance(value, ir.Value):
+        return value
+
+    def is_semantic(node: Any) -> bool:
+        return hasattr(node, "to_untagged")
+
+    node = value.op()
+    fields = node.find(
+        lambda n: isinstance(n, ibis_ops.Field) and is_semantic(n.rel),
+        filter=lambda n: not is_semantic(n),
+    )
+    if not fields:
+        return value
+    if any(f.rel != query_op for f in fields):
+        raise TypeError(_QUERY_COLUMN_ERROR)
+    if isinstance(tbl, ir.Table):
+        # Same ibis flavor: rebind the fields wherever they sit.
+        return node.replace(
+            {f: ibis_ops.Field(tbl.op(), f.name) for f in fields},
+            filter=lambda n: not is_semantic(n),
+        ).to_expr()
+    # A xorq table takes no plain-ibis nodes, so only a bare column rebinds.
+    base = node.arg if isinstance(node, ibis_ops.Alias) else node
+    if base not in fields:
+        raise TypeError(_QUERY_COLUMN_ERROR)
+    column = tbl[base.name]
+    return column if base is node else column.name(node.name)
+
+
+def _resolve_result_value(value: Any, tbl: Any, query_op: Any) -> Any:
+    """Resolve one ``select()``/``mutate()`` value against a compiled result.
+
+    Lambdas, deferreds and plain-ibis expressions all go through
+    ``_resolve_expr`` and its plain-ibis/xorq handling; strings, scalars and
+    selectors pass through to ibis unchanged.
+    """
+    return _resolve_expr(_rebind_query_columns(value, query_op, tbl), tbl)
+
+
+def _select_from_result(tbl: Any, query_op: Any, args: tuple, kwargs: dict) -> Any:
     """``tbl.select(*args, **kwargs)`` with every value resolved first.
 
-    Each value goes through ``_resolve_expr``, like ``mutate()`` values, so
-    lambdas, deferreds and plain-ibis expressions get its plain-ibis/xorq
-    handling; strings, scalars and selectors pass through unchanged. ibis'
-    container forms (a single list, tuple or dict of values) are unpacked
-    first so the values inside them are resolved too.
+    Each value goes through ``_resolve_result_value``, like ``mutate()``
+    values. ibis' container forms (a single list, tuple or dict of values)
+    are unpacked first so the values inside them are resolved too.
     """
     if len(args) == 1 and isinstance(args[0], dict):
         args, kwargs = (), {**args[0], **kwargs}
     elif len(args) == 1 and isinstance(args[0], list | tuple):
         args = tuple(args[0])
     return tbl.select(
-        *(_resolve_expr(v, tbl) for v in args),
-        **{k: _resolve_expr(v, tbl) for k, v in kwargs.items()},
+        *(_resolve_result_value(v, tbl, query_op) for v in args),
+        **{k: _resolve_result_value(v, tbl, query_op) for k, v in kwargs.items()},
     )
 
 
@@ -4848,11 +4899,13 @@ class SemanticIndexOp(Relation):
         return _rebind_to_canonical_backend(self.to_untagged())
 
     def select(self, *args, **kwargs):
-        return _select_from_result(self.to_ibis(), args, kwargs)
+        return _select_from_result(self.to_ibis(), self, args, kwargs)
 
     def mutate(self, **post):
         tbl = self.to_ibis()
-        return tbl.mutate(**{name: _resolve_expr(fn, tbl) for name, fn in post.items()})
+        return tbl.mutate(
+            **{name: _resolve_result_value(fn, tbl, self) for name, fn in post.items()}
+        )
 
 
 def _find_root_model(node: Any) -> SemanticTableOp | None:

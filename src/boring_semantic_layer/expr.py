@@ -439,6 +439,7 @@ class SemanticTable(ir.Table):
             SemanticJoinOp,
             SemanticTableOp,
             _resolve_expr,
+            _resolve_result_value,
         )
 
         op = self.op()
@@ -466,7 +467,9 @@ class SemanticTable(ir.Table):
             # Bind every derivation to the input table, as ibis' own
             # mutate does, so the result equals .to_ibis().mutate(...).
             tbl = self.to_ibis()
-            return tbl.mutate(**{name: _resolve_expr(fn, tbl) for name, fn in post.items()})
+            return tbl.mutate(
+                **{name: _resolve_result_value(fn, tbl, op) for name, fn in post.items()}
+            )
 
         def contains_join(node) -> bool:
             if isinstance(node, SemanticJoinOp):
@@ -520,7 +523,7 @@ class SemanticTable(ir.Table):
         if _is_query_result(self.op()):
             from .ops import _select_from_result
 
-            return _select_from_result(self.to_ibis(), args, kwargs)
+            return _select_from_result(self.to_ibis(), self.op(), args, kwargs)
 
         raise NotImplementedError(
             "select() is not supported on semantic tables. "

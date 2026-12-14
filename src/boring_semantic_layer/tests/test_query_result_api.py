@@ -245,6 +245,34 @@ class TestSemanticIndexOpQueryResult:
         assert mut.execute()["w2"].tolist() == [4]
 
 
+class TestQueryObjectColumns:
+    def test_query_columns_rebind_to_the_compiled_result(self, orders):
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        assert q.select(q.cust).execute()["cust"].tolist() == ["a", "b"]
+        renamed = q.select(c=q.cust, r=q.revenue.name("ignored")).execute()
+        assert renamed.to_dict("list") == {"c": ["a", "b"], "r": [40, 60]}
+        assert q.select([q.cust, "revenue"]).execute()["revenue"].tolist() == [40, 60]
+        assert q.mutate(copy=q.revenue).execute()["copy"].tolist() == [40, 60]
+
+        wrapped_idx = orders.index("cust").filter(lambda t: t.fieldValue == "a")
+        assert wrapped_idx.select(wrapped_idx.fieldValue).execute()["fieldValue"].tolist() == ["a"]
+
+    @pytest.mark.skipif(HAS_XORQ, reason="q.col on a xorq-backed model has no arithmetic")
+    def test_compound_query_column_expressions_rebind(self, orders):
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        assert q.select(dbl=q.revenue * 2).execute()["dbl"].tolist() == [80, 120]
+        assert q.mutate(dbl=q.revenue * 2).execute()["dbl"].tolist() == [80, 120]
+
+    def test_columns_of_another_semantic_expression_are_refused(self, orders):
+        agg = orders.group_by("cust").aggregate("revenue")
+        q = agg.order_by("cust")
+        for foreign in (agg.cust, orders.cust):
+            with pytest.raises(TypeError, match="with `_` or a lambda"):
+                q.select(foreign)
+            with pytest.raises(TypeError, match="with `_` or a lambda"):
+                q.mutate(copy=foreign)
+
+
 class TestResultStatusFollowsTheChain:
     def test_join_with_a_definition_is_not_a_result(self, orders, people):
         # One side being a result does not make the join one: as_table()
