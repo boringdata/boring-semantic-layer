@@ -2612,13 +2612,34 @@ def _find_deferrable_joins(
     - The request groups by the left join key itself
     - Every requested right-side key is a declared dimension that is
       exactly a column of the right table
-    - Nothing the aggregation computes reads the right table
+    - Nothing the aggregation computes reads the right table, and no
+      measure or requested aggregate is named like a left join key column
     - No filters reference the right table's columns, and every filter
       resolves against the left side alone
     """
     filters = filters or []
     deferrable: list[_DeferrableJoin] = []
     merged_dimensions: dict | None = None
+    output_names: frozenset[str] | None = None
+
+    def _outputs_shadow(columns) -> bool:
+        """Whether an aggregation output could take the name of one of ``columns``.
+
+        Every measure name counts, since a dependency of a requested calc is
+        computed as a column too. Letter case is ignored: backends such as
+        DuckDB resolve quoted names regardless of case.
+        """
+        nonlocal output_names
+        if output_names is None:
+            output_names = frozenset(
+                name.casefold()
+                for name in (
+                    *agg_names,
+                    *_get_merged_fields(all_roots, "measures"),
+                    *_get_merged_fields(all_roots, "calc_measures", source=join_op),
+                )
+            )
+        return any(c.casefold() in output_names for c in columns)
 
     def _filters_resolve_on(tbl) -> bool:
         """Whether every filter resolves against ``tbl`` as the deferred compiler applies it."""
@@ -2736,6 +2757,13 @@ def _find_deferrable_joins(
                 return
             left_cols = tuple(sorted(join_keys_result.left_columns))
         except Exception:
+            return
+
+        # Check: deferral groups by the raw left join key and joins the right
+        # table on it after aggregating, so an aggregation output named like
+        # that column would replace it and the join would match on the
+        # aggregated values.
+        if _outputs_shadow(left_cols):
             return
 
         # Check: deferral filters the left rows before the right table is

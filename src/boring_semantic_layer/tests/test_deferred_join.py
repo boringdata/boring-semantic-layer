@@ -788,6 +788,66 @@ class TestDeferralFallsBackWhenUnsound:
         assert df[right_key].tolist() == expected
         assert df["u.n"].tolist() == [2, 1, 1, 1]
 
+    @pytest.mark.parametrize("name", ["k", "K"], ids=["same-case", "other-case"])
+    @pytest.mark.parametrize(
+        ("agg", "expected"),
+        [
+            # Per group of k: rows (x) are 1: (10, 20); 2: (70); 3: (100); 4: (200).
+            (lambda t: t.x.max(), [20, 70, 100, 200]),
+            (lambda t: t["u.n"], [2, 1, 1, 1]),
+            (lambda t: t["u.n"] * 2, [4, 2, 2, 2]),
+            (lambda t: t.x.sum() / t["u.n"], [15, 70, 100, 200]),
+        ],
+        ids=["inline-base", "base-alias", "calc-alias", "mixed-calc"],
+    )
+    def test_aggregate_named_like_the_join_key_is_not_deferred(
+        self, tables, deferred_calls, name, agg, expected
+    ):
+        """An output named like the left join key column must not replace it.
+
+        Deferral groups by the raw key ``k`` and joins on it after
+        aggregating; an aggregate called ``k`` took that column's place, so
+        the join matched dimension rows on the aggregated values.
+        """
+        df = (
+            self.make_joined(tables)
+            .group_by("u.fk", "v.label")
+            .aggregate(**{name: agg})
+            .execute()
+            .sort_values("u.fk")
+        )
+        assert not deferred_calls
+        assert df["u.fk"].tolist() == [1, 2, 3, 4]
+        assert df["v.label"].tolist() == ["a", "b", None, None]
+        assert df[name].tolist() == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        ("measures", "requested", "expected"),
+        [
+            ({"k": lambda t: t["u.n"] * 2}, "k", [4, 2, 2, 2]),
+            ({"K": lambda t: t["u.n"] * 2}, "K", [4, 2, 2, 2]),
+            # ``K`` is only a dependency of the requested measure. (A measure
+            # ``k`` can't be referenced: ``t.k`` reads the dimension.)
+            (
+                {"K": lambda t: t.x.max(), "twice": lambda t: t.K * 2},
+                "twice",
+                [40, 140, 200, 400],
+            ),
+        ],
+        ids=["requested", "requested-other-case", "dependency"],
+    )
+    def test_measure_named_like_the_join_key_is_not_deferred(
+        self, tables, deferred_calls, measures, requested, expected
+    ):
+        model = self.make_joined(tables)
+        for measure_name, fn in measures.items():
+            model = model.with_measures(**{measure_name: fn})
+        df = self.run(model, ("u.fk", "v.label"), requested)
+        assert not deferred_calls
+        assert df["u.fk"].tolist() == [1, 2, 3, 4]
+        assert df["v.label"].tolist() == ["a", "b", None, None]
+        assert df[requested].tolist() == pytest.approx(expected)
+
     def test_filter_reading_both_tables_is_not_deferred(self, tables, deferred_calls):
         # x > 15 keeps facts 20, 70, 100, 200; budget > 100 keeps the two
         # facts with a dimension row: k=1 (x=20) and k=2 (x=70).
