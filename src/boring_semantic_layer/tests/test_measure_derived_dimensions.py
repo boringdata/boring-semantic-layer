@@ -877,3 +877,109 @@ def test_joined_calc_inline_reductions_preaggregate_per_group():
         "stories.kind",
     )
     assert [r["share"] for r in filtered] == pytest.approx([0.5, 1.0])
+
+
+def _fanned_out_join(join):
+    # a.id = [1, 1, 2] joins b's (1, 10) twice: joined rows are
+    # (1, x, 10), (1, x, 10), (2, y, 20).
+    left = (
+        to_semantic_table(ibis.memtable({"id": [1, 1, 2], "g": ["x", "x", "y"]}), name="a")
+        .with_dimensions(id=_.id, g=_.g)
+        .with_measures(ac=_.count())
+    )
+    right = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "score": [10, 20]}), name="b")
+        .with_dimensions(score=_.score, tw=_.score * 2)
+        .with_measures(braw=_.score.sum(), bsum=_.tw.sum())
+    )
+    return getattr(left, join)(right, on="id")
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("flatten", [False, True], ids=["direct", "as_table"])
+def test_joined_qualified_alias_keeps_its_explicit_expression(join, flatten):
+    joined = _fanned_out_join(join)
+    model = joined.as_table() if flatten else joined
+
+    def scalar(expr, name="b.braw"):
+        return expr.execute()[name].tolist()
+
+    # SELECT COUNT(*), MAX(b.score) FROM a JOIN b USING (id) -> 3, 20.
+    # A qualified output name only names the result; it must not swap the
+    # expression for the stored measure b.braw = SUM(b.score) = 30.
+    assert scalar(model.aggregate(**{"b.braw": lambda t: t.count()})) == [3]
+    assert scalar(model.aggregate(**{"b.braw": lambda t: t["b.score"].max()})) == [20]
+    by_g = _records(
+        model.group_by("a.g").aggregate(**{"b.braw": lambda t: t.count()}),
+        "a.g",
+    )
+    assert by_g == [{"a.g": "x", "b.braw": 2}, {"a.g": "y", "b.braw": 1}]
+    # A bare reference still names the stored leaf measure: SUM(b.score) = 30.
+    assert scalar(model.aggregate("b.braw")) == [30]
+    assert scalar(model.aggregate("braw"), "braw") == [30]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("flatten", [False, True], ids=["direct", "as_table"])
+def test_joined_qualified_measure_override_keeps_its_own_expression(join, flatten):
+    joined = _fanned_out_join(join)
+    model = joined.as_table() if flatten else joined
+
+    def scalar(expr, name="b.braw"):
+        return expr.execute()[name].tolist()
+
+    # A relation-only override counts joined rows: COUNT(*) = 3.
+    counted = model.with_measures(**{"b.braw": lambda t: t.count()})
+    assert scalar(counted.aggregate("b.braw")) == [3]
+    by_g = _records(counted.group_by("a.g").aggregate("b.braw"), "a.g")
+    assert by_g == [{"a.g": "x", "b.braw": 2}, {"a.g": "y", "b.braw": 1}]
+    # An override reading only b keeps b's grain: SELECT MAX(score) FROM b = 20,
+    # SELECT 2 * SUM(score) FROM b = 60 (the fanned-out join would give 80).
+    maxed = model.with_measures(**{"b.braw": lambda t: t["b.score"].max()})
+    assert scalar(maxed.aggregate("b.braw")) == [20]
+    doubled = model.with_measures(**{"b.braw": lambda t: t["b.score"].sum() * 2})
+    assert scalar(doubled.aggregate("b.braw")) == [60]
+    # Untouched leaf measures keep their stored definition.
+    assert scalar(counted.aggregate("b.bsum"), "b.bsum") == [60]
+
+
+def test_joined_order_by_before_as_table_keeps_fan_out_protection():
+    joined = _left_and_doubling_right({"id": [1, 1, 2]})
+
+    def scalar(expr, name):
+        return expr.execute()[name].tolist()
+
+    ordered = joined.order_by("l.id").as_table()
+    # SELECT SUM(score * 2), SUM(score) FROM b -> 60, 30 (fanned out: 80, 40).
+    assert scalar(ordered.aggregate("b.bsum"), "b.bsum") == [60]
+    assert scalar(ordered.aggregate("b.braw"), "b.braw") == [30]
+    by_tw = _records(ordered.group_by("b.tw").aggregate("b.bsum"), "b.tw")
+    assert by_tw == [{"b.tw": 20, "b.bsum": 20}, {"b.tw": 40, "b.bsum": 40}]
+    filtered = joined.filter(_["l.id"] > 1).order_by("l.id").as_table()
+    assert scalar(filtered.aggregate("b.bsum"), "b.bsum") == [40]
+
+
+def test_joined_limit_before_as_table_refuses_join_measures():
+    joined = _left_and_doubling_right({"id": [1, 1, 2]})
+    limited = joined.limit(3).as_table()
+    # limit() keeps an arbitrary subset of fanned-out joined rows; the join's
+    # measures cannot be pre-aggregated over it, so they must not return
+    # the fanned-out 80 silently.
+    for name in ("b.bsum", "b.braw"):
+        with pytest.raises(ValueError, match="limit"):
+            limited.aggregate(name).execute()
+    # Explicit expressions still aggregate the limited joined rows.
+    assert limited.aggregate(n=lambda t: t.count()).execute()["n"].tolist() == [3]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_joined_qualified_measure_override_survives_serialization(join):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    counted = _fanned_out_join(join).with_measures(**{"b.braw": lambda t: t.count()})
+    # SELECT COUNT(*) FROM a JOIN b USING (id) = 3, not SUM(b.score) = 30.
+    restored = from_tagged(to_tagged(counted))
+    assert restored.aggregate("b.braw").execute()["b.braw"].tolist() == [3]
+    query = from_tagged(to_tagged(counted.aggregate("b.braw", "b.bsum")))
+    assert query.execute().to_dict("records") == [{"b.braw": 3, "b.bsum": 60}]

@@ -80,11 +80,14 @@ def _reconstruct_semantic_table(
             meas_data.get("expr_struct"),
             f"Measure '{name}'",
         )
-        return ops.Measure(
+        measure = ops.Measure(
             expr=expr,
             description=meas_data.get("description"),
             requires_unnest=tuple(meas_data.get("requires_unnest", [])),
         )
+        # A measure declared under a leaf's qualified name keeps replacing
+        # that leaf's measure after the round trip.
+        return ops._mark_declared_measure(measure) if meas_data.get("declared") else measure
 
     def _unwrap_cached_nodes(expr):
         """Unwrap Tag and CachedNode wrappers to get to the underlying expression."""

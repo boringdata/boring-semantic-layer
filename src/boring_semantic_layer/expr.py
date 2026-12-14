@@ -19,6 +19,7 @@ from ._xorq import (
 from .errors import QueryError
 from .measure_scope import MeasureScope
 from .ops import (
+    CalcMeasure,
     Dimension,
     Measure,
     NestAggSpec,
@@ -41,6 +42,7 @@ from .ops import (
     _get_merged_fields,
     _has_prior_aggregate,
     _is_deferred,
+    _mark_declared_measure,
     _normalize_join_predicate,
     _normalize_to_name,
     _unwrap,
@@ -2146,7 +2148,17 @@ class SemanticOrderBy(SemanticTable):
     def get_calculated_measures(self):
         return self.op().get_calculated_measures()
 
-    def as_table(self) -> SemanticModel:
+    def as_table(self) -> SemanticTable:
+        source = self.op().source
+        while isinstance(source, SemanticOrderByOp):
+            source = source.source
+        if not _has_prior_aggregate(self.op()) and _find_join_provenance(source) is not None:
+            # Row order does not change a definition model's measures, so
+            # flatten the ordered source as its own as_table() does: the join
+            # (and any filter or limit over it) keeps its fan-out handling.
+            source_expr = _semantic_expr(source)
+            if source_expr is not None:
+                return source_expr.as_table()
         all_roots = _find_all_root_models(self.source)
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
@@ -2202,12 +2214,70 @@ class SemanticLimit(SemanticTable):
 
     def as_table(self) -> SemanticModel:
         all_roots = _find_all_root_models(self.source)
-        return _build_semantic_model_from_roots(
+        model = _build_semantic_model_from_roots(
             self.op().to_untagged(),
             all_roots,
             materialized_result=_has_prior_aggregate(self.op()),
             source=self.op(),
         )
+        if model.op()._materialized_result or _find_join_provenance(self.op().source) is None:
+            return model
+        return _refuse_join_measures_after_limit(model)
+
+
+def _refuse_join_measures_after_limit(model: SemanticModel) -> SemanticModel:
+    """Make a limited join's inherited measures fail instead of fanning out.
+
+    limit() keeps an arbitrary subset of the joined rows, so a measure can no
+    longer be pre-aggregated at its own source's grain: on the flattened rows
+    it would sum every fanned-out copy. Aggregating such a measure raises;
+    explicit expressions still aggregate the limited joined rows.
+    """
+
+    def refusal(name):
+        def refuse(_table, _name=name):
+            raise ValueError(
+                f"Measure {_name!r} of a joined model cannot be aggregated after "
+                "limit(): the limit keeps an arbitrary subset of the joined "
+                "rows, so the measure can no longer be computed at its own "
+                "grain and would count fanned-out rows. Aggregate first and "
+                "limit the result instead, e.g. "
+                "model.group_by(...).aggregate(...).limit(n)."
+            )
+
+        return refuse
+
+    op = model.op()
+    return SemanticModel(
+        table=op.table,
+        dimensions=op.get_dimensions(),
+        measures={
+            name: Measure(expr=refusal(name), description=measure.description)
+            for name, measure in op.get_measures().items()
+        },
+        calc_measures={
+            name: CalcMeasure(expr=refusal(name), description=measure.description)
+            for name, measure in op.get_calculated_measures().items()
+        },
+        name=op.name,
+        description=op.description,
+        _materialized_result=op._materialized_result,
+    )
+
+
+def _semantic_expr(op) -> SemanticTable | None:
+    """Wrap an existing op in its semantic expression type, if it has one."""
+    expr_type = {
+        SemanticJoinOp: SemanticJoin,
+        SemanticFilterOp: SemanticFilter,
+        SemanticLimitOp: SemanticLimit,
+        SemanticTableOp: SemanticModel,
+    }.get(type(op))
+    if expr_type is None:
+        return None
+    expr = expr_type.__new__(expr_type)
+    SemanticTable.__init__(expr, op)
+    return expr
 
 
 class SemanticUnnest(SemanticTable):
@@ -2320,6 +2390,10 @@ def _store_classified_measure(name, kind, value, base_meas, calc_meas):
         calc_meas[name] = value
     else:
         calc_meas.pop(name, None)
+        if "." in name and isinstance(value, Measure):
+            # A qualified name such as "b.braw" otherwise reads as the leaf
+            # measure it replaces; see _mark_declared_measure.
+            value = _mark_declared_measure(value)
         base_meas[name] = value
 
 
