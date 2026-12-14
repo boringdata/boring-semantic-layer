@@ -4602,10 +4602,33 @@ class SemanticOrderByOp(_SourcePassThroughOp, Relation):
                 return tbl[key] if key in tbl.columns else getattr(tbl, key, key)
             elif isinstance(key, _CallableWrapper):
                 unwrapped = _unwrap(key)
-                return _resolve_expr(unwrapped, ColumnScope(_tbl=tbl))
+                return _resolve_expr(unwrapped, _OrderKeyScope(tbl))
             return key
 
         return tbl.order_by([resolve_order_key(key) for key in self.keys])
+
+
+class _OrderKeyScope:
+    """Order-key scope: result columns win over ``ColumnScope``'s own attributes.
+
+    ``ColumnScope`` adds dot-prefix navigation (``_.stories.story_type``) but
+    owns attributes such as ``tbl`` and ``all``; a column with one of those
+    names must still order by the column.
+    """
+
+    __slots__ = ("_scope",)
+
+    def __init__(self, tbl):
+        object.__setattr__(self, "_scope", ColumnScope(_tbl=tbl))
+
+    def __getattr__(self, name: str):
+        tbl = self._scope.tbl
+        if name in tbl.columns:
+            return tbl[name]
+        return getattr(self._scope, name)
+
+    def __getitem__(self, name: str):
+        return self._scope[name]
 
 
 class SemanticLimitOp(_SourcePassThroughOp, Relation):

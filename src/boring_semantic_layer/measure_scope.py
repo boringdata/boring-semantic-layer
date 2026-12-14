@@ -191,7 +191,8 @@ def _float_total(total):
 @frozen(kw_only=True, slots=True)
 class ColumnScope:
     tbl: Any = field(alias="_tbl")
-    extra_prefixes: frozenset[str] = field(
+    # Private so a column named ``extra_prefixes`` still resolves.
+    _extra_prefixes: frozenset[str] = field(
         factory=frozenset,
         converter=frozenset,
         alias="_extra_prefixes",
@@ -213,7 +214,7 @@ class ColumnScope:
             proxy = create_table_proxy(self.tbl)
             return getattr(proxy, name)
 
-        if _has_prefixed_columns(self.tbl, name) or name in self.extra_prefixes:
+        if _has_prefixed_columns(self.tbl, name) or name in self._extra_prefixes:
             return _ColumnPrefixProxy(self.tbl, name)
 
         return getattr(self.tbl, name)
@@ -221,7 +222,7 @@ class ColumnScope:
     def __getitem__(self, name: str):
         if hasattr(self.tbl, "columns") and name in self.tbl.columns:
             return self.tbl[name]
-        if _has_prefixed_columns(self.tbl, name) or name in self.extra_prefixes:
+        if _has_prefixed_columns(self.tbl, name) or name in self._extra_prefixes:
             return _ColumnPrefixProxy(self.tbl, name)
         return self.tbl[name]
 

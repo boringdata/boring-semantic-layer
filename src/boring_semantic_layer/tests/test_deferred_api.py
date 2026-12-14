@@ -1647,3 +1647,15 @@ def test_unjoined_model_named_like_its_column_filters_on_the_column():
     for predicate in (_.score > 1, _["score"] > 1, lambda t: t.score > 1):
         assert model.filter(predicate).aggregate("cnt").execute()["cnt"].tolist() == [1]
 
+
+@pytest.mark.parametrize("name", ["tbl", "extra_prefixes", "all", "columns"])
+def test_order_by_column_named_like_scope_internals(name):
+    model = (
+        to_semantic_table(ibis.memtable({name: [1, 2]}), name="sales")
+        .with_dimensions(**{name: _[name]})
+        .with_measures(cnt=_.count(), total=lambda t: t[name].sum())
+    )
+    for key in (getattr(_, name).desc(), lambda t: getattr(t, name).desc()):
+        df = model.group_by(name).aggregate("cnt").order_by(key).execute()
+        assert df[name].tolist() == [2, 1]
+    assert model.aggregate("total").execute()["total"].tolist() == [3]
