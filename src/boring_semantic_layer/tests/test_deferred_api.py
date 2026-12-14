@@ -1589,3 +1589,30 @@ def test_normalize_join_predicate_still_rejects_dotted_deferred():
 
     with pytest.raises(TypeError):
         a_st.join_one(b_st, on=_.a.id)
+
+
+def _fanout_join():
+    # a.id = [1, 1, 2] repeats b's (1, 10) row in the joined table.
+    left = to_semantic_table(ibis.memtable({"id": [1, 1, 2]}), "a")
+    right = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "score": [10, 20], "name": ["b1", "b2"]}), "b"
+    ).with_dimensions(score=_.score, name=_.name)
+    return left.join_one(right, on="id")
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        _.b.score.sum(),
+        _["b.score"].sum(),
+        _["b"]["score"].sum(),
+        lambda t: t["b"]["score"].sum(),
+        lambda t: t.b["score"].sum(),
+    ],
+    ids=["dot", "bracket", "chained_bracket", "chained_bracket_lambda", "dot_bracket"],
+)
+def test_dotted_prefix_measure_owner_is_tracked_through_any_access(measure):
+    # SELECT SUM(score) FROM b = 30; the fanned-out join would give 40.
+    joined = _fanout_join().with_measures(w=measure)
+    assert joined.aggregate("w").execute()["w"].tolist() == [30]
+

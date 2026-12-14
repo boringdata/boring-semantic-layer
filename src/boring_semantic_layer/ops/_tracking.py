@@ -138,6 +138,9 @@ def _make_tracking_proxy(
         def __getitem__(self, name: str):
             if name in self._table.columns:
                 self._on_access(name)
+            elif any(c.startswith(f"{name}.") for c in self._table.columns):
+                # ``t["stories"]["score"]`` navigates like ``t.stories.score``.
+                return _TrackingPrefixProxy(self, name)
             return self._table[name]
 
     class _TrackingPrefixProxy:
