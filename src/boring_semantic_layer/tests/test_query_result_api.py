@@ -189,7 +189,7 @@ class TestSemanticIndexOpQueryResult:
 
 
 class TestAsTableAndComparePeriods:
-    def test_as_table_from_aggregate_is_query_result(self, orders):
+    def test_select_on_as_table_from_aggregate_is_query_result(self, orders):
         tbl_model = orders.group_by("cust").aggregate("revenue").as_table()
         assert isinstance(tbl_model, SemanticModel)
         sel = tbl_model.select(_.cust, _.revenue)
@@ -197,10 +197,22 @@ class TestAsTableAndComparePeriods:
         assert not isinstance(sel, SemanticTable)
         assert sel.execute().shape == (2, 2)
 
-        mut = tbl_model.mutate(dbl=_.revenue * 2)
-        assert isinstance(mut, xo.Table)
-        assert not isinstance(mut, SemanticTable)
-        assert sorted(mut.execute()["dbl"].tolist()) == [80, 120]
+    def test_mutate_on_as_table_stays_semantic(self, orders):
+        # as_table() turns a result back into a model: .mutate() registers a
+        # dimension on it that a new query can group on.
+        tbl_model = orders.group_by("cust").aggregate("revenue").as_table()
+        mut = tbl_model.mutate(big=lambda t: t.revenue > 50)
+        assert isinstance(mut, SemanticModel)
+        assert "big" in mut.dimensions
+        df = (
+            mut.with_measures(n=lambda t: t.count())
+            .group_by("big")
+            .aggregate("n")
+            .order_by("big")
+            .execute()
+        )
+        assert df["big"].tolist() == [False, True]
+        assert df["n"].tolist() == [1, 1]
 
     def test_as_table_from_filter_is_still_definition(self, orders):
         filtered_model = orders.filter(lambda t: t.amt > 10).as_table()
@@ -222,10 +234,10 @@ class TestAsTableAndComparePeriods:
         df = sel.execute()
         assert set(df.columns) == {"cust", "revenue_current", "revenue_previous"}
 
-        mut = cp.mutate(one=1)
-        assert isinstance(mut, xo.Table)
-        assert not isinstance(mut, SemanticTable)
-        assert mut.execute()["one"].tolist() == [1, 1]
+        mut = cp.mutate(delta=lambda t: t.revenue_current - t.revenue_previous)
+        assert isinstance(mut, SemanticModel)
+        assert "delta" in mut.dimensions
+        assert mut.execute()["delta"].tolist() == [20, 20]
 
 
 class TestDefinitionSideRefusals:
