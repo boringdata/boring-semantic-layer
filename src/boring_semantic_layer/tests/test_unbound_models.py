@@ -679,6 +679,48 @@ def test_bind_tolerates_backend_type_parameters_and_extra_columns():
     assert df["amt"].tolist() == [1.5]
 
 
+@pytest.mark.parametrize(
+    ("declared", "column_ddl", "compatible"),
+    [
+        ("array<int64>", "VARCHAR[]", False),
+        ("array<array<int64>>", "VARCHAR[][]", False),
+        ("map<string, int64>", "MAP(VARCHAR, VARCHAR)", False),
+        ("map<string, int64>", "MAP(BIGINT, BIGINT)", False),
+        ("struct<a: int64, b: string>", "STRUCT(a VARCHAR, b VARCHAR)", False),
+        ("struct<a: int64, b: string>", "STRUCT(a BIGINT)", False),
+        ("struct<a: int64>", "STRUCT(a BIGINT, extra VARCHAR)", False),
+        # The same tolerance for scalar parameters as top-level columns get.
+        ("array<int64>", "INTEGER[]", True),
+        ("array<timestamp>", "TIMESTAMPTZ[]", True),
+        ("map<string, float64>", "MAP(VARCHAR, FLOAT)", True),
+        ("struct<p: decimal, ts: timestamp>", "STRUCT(ts TIMESTAMP, p DECIMAL(18, 3))", True),
+    ],
+)
+def test_bind_compares_nested_types_member_by_member(declared, column_ddl, compatible):
+    model = to_semantic_table(
+        ibis.table({"id": "int64", "v": declared}, name="t"), name="t"
+    ).with_dimensions(id=lambda t: t.id)
+    con = ibis.duckdb.connect(":memory:")
+    con.raw_sql(f"CREATE TABLE t (id BIGINT, v {column_ddl})")
+    if compatible:
+        model.bind(con)
+    else:
+        with pytest.raises(ValueError, match=r"Cannot bind table 't': type mismatch for 'v'"):
+            model.bind(con)
+
+
+def test_bind_refuses_array_of_another_element_type_before_it_runs():
+    model = (
+        to_semantic_table(ibis.table({"id": "int64", "xs": "array<int64>"}, name="t"), name="t")
+        .with_dimensions(id=lambda t: t.id)
+        .with_measures(n=lambda t: t.count())
+    )
+    con = ibis.duckdb.connect(":memory:")
+    con.raw_sql("CREATE TABLE t (id BIGINT, xs VARCHAR[]); INSERT INTO t VALUES (1, ['bad'])")
+    with pytest.raises(ValueError, match=r"expected array<int64>, got array<string>"):
+        model.unnest("xs").group_by("xs").aggregate("n").execute(backend=con)
+
+
 def test_bind_compound_expr_flavor_mismatch(monkeypatch):
     from boring_semantic_layer.ops._compat import _bind_table_expr
 

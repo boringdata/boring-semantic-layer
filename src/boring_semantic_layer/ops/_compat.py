@@ -228,6 +228,23 @@ def _dtype_family(dtype) -> str:
     return type(dtype).__name__
 
 
+def _same_type_kind(expected, actual) -> bool:
+    """Compare kinds as ``_dtype_family`` does, down through array, map and struct members."""
+    if _dtype_family(expected) != _dtype_family(actual):
+        return False
+    if expected.is_array():
+        return _same_type_kind(expected.value_type, actual.value_type)
+    if expected.is_map():
+        return _same_type_kind(expected.key_type, actual.key_type) and _same_type_kind(
+            expected.value_type, actual.value_type
+        )
+    if expected.is_struct():
+        return set(expected.names) == set(actual.names) and all(
+            _same_type_kind(expected[name], actual[name]) for name in expected.names
+        )
+    return True
+
+
 def _check_bound_schema(node, tbl) -> None:
     """Refuse a table that lacks a column, or changes a column's type, that *node* declares."""
     expected = node.schema
@@ -236,7 +253,7 @@ def _check_bound_schema(node, tbl) -> None:
     mismatched = [
         f"{name!r} (expected {expected[name]}, got {actual[name]})"
         for name in expected.names
-        if name in actual and _dtype_family(expected[name]) != _dtype_family(actual[name])
+        if name in actual and not _same_type_kind(expected[name], actual[name])
     ]
     if not missing and not mismatched:
         return
