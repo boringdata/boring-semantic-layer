@@ -514,7 +514,7 @@ def test_attach_windowed_totals_helper():
     """``attach_windowed_totals`` adds ``__bsl_totals__<name>`` columns.
 
     Direct unit test: each base measure gets a window-aggregated
-    column on the base table, plus an arbitrary() spec for the
+    column on the base table, plus a carry spec (min/any) for the
     per-group aggregation.
     """
     from boring_semantic_layer.calc_compiler import (
@@ -530,7 +530,7 @@ def test_attach_windowed_totals_helper():
         "v_sum": lambda t: t.v.sum(),
         "v_mean": lambda t: t.v.mean(),
     }
-    new_base, totals_arbitrary_specs = attach_windowed_totals(base, agg_specs, ["v_sum", "v_mean"])
+    new_base, totals_carry_specs = attach_windowed_totals(base, agg_specs, ["v_sum", "v_mean"])
     # Two new columns added to the base.
     assert f"{TOTALS_PREFIX}v_sum" in new_base.columns
     assert f"{TOTALS_PREFIX}v_mean" in new_base.columns
@@ -538,8 +538,8 @@ def test_attach_windowed_totals_helper():
     materialized = new_base.execute()
     assert (materialized[f"{TOTALS_PREFIX}v_sum"] == 100).all()
     assert (materialized[f"{TOTALS_PREFIX}v_mean"] == 25.0).all()
-    # The arbitrary specs return the totals when applied to the base.
-    assert set(totals_arbitrary_specs) == {
+    # The carry specs return the totals when applied to the base.
+    assert set(totals_carry_specs) == {
         f"{TOTALS_PREFIX}v_sum",
         f"{TOTALS_PREFIX}v_mean",
     }
@@ -652,6 +652,129 @@ def test_lift_inline_reductions_routes_window_to_totals():
     assert new_totals_id in rels_for_anon, (
         "expected Field(new_totals_vt, anon) for the windowed reduction"
     )
+
+
+def test_prepare_totals_specs_partitions_tier1_and_tier2():
+    """Count/Min/Max/Any/All go to Tier 1; Sum, Mean and non-decomposable ops to Tier 2."""
+    from boring_semantic_layer.calc_compiler import prepare_totals_specs
+
+    base = xibis.table({"g": "string", "v": "int64", "flag": "boolean"}, "tier_part")
+    regular_specs = {
+        "v_sum": lambda t: t.v.sum(),
+        "v_rows": lambda t: t.count(),
+        "v_cnt": lambda t: t.v.count(),
+        "v_min": lambda t: t.v.min(),
+        "v_max": lambda t: t.v.max(),
+        "v_any": lambda t: t.flag.any(),
+        "v_all": lambda t: t.flag.all(),
+        "v_mean": lambda t: t.v.mean(),
+        "v_median": lambda t: t.v.median(),
+        "v_nunique": lambda t: t.g.nunique(),
+    }
+    specs_before = dict(regular_specs)
+    tier1_reagg, tier2_names = prepare_totals_specs(base, regular_specs, list(regular_specs))
+    assert tier1_reagg == {
+        "v_rows": "sum",
+        "v_cnt": "sum",
+        "v_min": "min",
+        "v_max": "max",
+        "v_any": "any",
+        "v_all": "all",
+    }
+    assert set(tier2_names) == {"v_sum", "v_mean", "v_median", "v_nunique"}
+    # No hidden helper specs are added for any measure.
+    assert regular_specs == specs_before
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    ["array<int64>", "struct<a: int64>", "map<string, int64>"],
+)
+def test_carry_constant_total_col_raises_for_non_orderable_types(dtype):
+    """Non-orderable, non-boolean types raise TotalsNotAvailableError instead of arbitrary()."""
+    from boring_semantic_layer.calc_compiler import (
+        TotalsNotAvailableError,
+        _carry_constant_total_col,
+    )
+
+    t = xibis.table({"c": dtype}, "non_orderable")
+    with pytest.raises(TotalsNotAvailableError, match="non-orderable"):
+        _carry_constant_total_col(t.c)
+
+
+def test_carry_constant_total_col_carries_json_with_min():
+    """JSON is carried with MIN: the value is constant per group, so MIN need not order."""
+    from boring_semantic_layer.calc_compiler import _carry_constant_total_col
+
+    t = xibis.table({"c": "json"}, "json_total")
+    carried = _carry_constant_total_col(t.c)
+    assert type(carried.op()).__name__ == "Min"
+
+
+def test_ibis_calc_scope_nested_all_is_idempotent():
+    """IbisCalcScope.all(t.all(x)) returns the totals-table reference unchanged."""
+    from boring_semantic_layer.calc_compiler import evaluate_calc_lambda
+
+    base = xibis.table({"g": "string", "v": "int64"}, "scope_nested")
+    expr_single, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.m),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    expr_nested, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.all(t.m)),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    assert expr_single.op() == expr_nested.op()
+
+    expr_compound_single, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.m) + 1,
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    expr_compound_nested, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.all(t.m) + 1),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    assert expr_compound_single.op() == expr_compound_nested.op()
+
+
+def test_prepare_totals_specs_keeps_every_sum_and_mean_pre_agg():
+    """Sum and Mean totals of every type stay in Tier 2.
+
+    Re-summing per-group partial sums in another order or type cancels
+    (``1e16 + 1`` and ``-1e16`` in different groups), overflows (SQLite
+    ``SUM(integer)``) or widens past the measure's type (DuckDB
+    ``HUGEINT``), so only order- and type-safe reductions are Tier 1.
+    """
+    from boring_semantic_layer.calc_compiler import prepare_totals_specs
+
+    base = xibis.table(
+        {
+            "g": "string",
+            "i": "int64",
+            "u": "uint64",
+            "f": "float64",
+            "d": "decimal(10, 2)",
+            "b": "boolean",
+        },
+        "tier_types",
+    )
+    sum_mean = {
+        f"{col}_{agg}": (lambda t, _c=col, _a=agg: getattr(t[_c], _a)())
+        for col in ("i", "u", "f", "d", "b")
+        for agg in ("sum", "mean")
+    }
+    regular_specs = {**sum_mean, "f_min": lambda t: t.f.min(), "rows": lambda t: t.count()}
+    tier1_reagg, tier2_names = prepare_totals_specs(base, regular_specs, list(regular_specs))
+    assert set(tier2_names) == set(sum_mean)
+    assert tier1_reagg == {"f_min": "min", "rows": "sum"}
 
 
 def test_calc_measure_mixing_inline_reduction_and_measure_ref():

@@ -32,6 +32,7 @@ was registered as a measure.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Iterable
 from typing import Any
@@ -131,6 +132,18 @@ def _to_op(x):
     """
     op = getattr(x, "op", None)
     return op() if callable(op) else x
+
+
+def _is_whole_table_total(op) -> bool:
+    """True if ``op`` is a reduction over an empty, unframed window (``t.all(m)``)."""
+    Reduction = getattr(ibis_ops, "Reduction", None)
+    return (
+        Reduction is not None
+        and _is_empty_window(op)
+        and getattr(op, "start", None) is None
+        and getattr(op, "end", None) is None
+        and isinstance(getattr(op, "func", None), Reduction)
+    )
 
 
 def free_totals_prefix(names: Iterable[str]) -> str:
@@ -387,8 +400,12 @@ class IbisCalcScope:
         if hasattr(x, "op") and callable(x.op):
             try:
                 op = x.op()
-                if isinstance(op, Field) and id(op.rel) == id(_to_op(self._virtual_agg_tbl)):
+                vt_op = _to_op(self._virtual_agg_tbl)
+                totals_op = _to_op(self._totals_virtual_agg_tbl)
+                if isinstance(op, Field) and id(op.rel) == id(vt_op):
                     return self._totals_virtual_agg_tbl[op.name]
+                if isinstance(op, Field) and id(op.rel) == id(totals_op):
+                    return x
 
                 # An expression *built from* measure references is the same
                 # request, one level up: evaluate it against the totals table
@@ -399,6 +416,19 @@ class IbisCalcScope:
                 over_totals = self._rebind_to_totals(x)
                 if over_totals is not None:
                     return over_totals
+
+                # If x already references only _totals_virtual_agg_tbl (no
+                # virtual_agg_tbl fields), e.g. nested t.all(t.all(m) + 1),
+                # return x directly so t.all(...) is idempotent.
+                if any(isinstance(n, Field) and id(n.rel) == id(totals_op) for n in _walk(op)):
+                    return x
+
+                # Already a whole-table total, e.g. the inner call of
+                # t.all(t.all(t.v.count())): wrapping it in another empty
+                # window would nest window functions. Only an unframed
+                # reduction is a total; a framed count or a lag is not.
+                if _is_whole_table_total(op):
+                    return x
 
                 Reduction = getattr(ibis_ops, "Reduction", None)
                 if Reduction is not None:
@@ -704,17 +734,142 @@ def _carry_constant_total_col(col_expr):
     Uses ``min()`` (or ``any()`` for booleans, since Postgres lacks
     ``MIN(boolean)``) instead of ``arbitrary()``, which Ibis compiles to
     ``FIRST(...)`` on Postgres where that function does not exist (#281).
-    Falls back to ``arbitrary()`` only for non-orderable types.
+    JSON is carried with ``min()`` too: the value is constant per group, so
+    MIN only has to exist for the type. Raises
+    :class:`TotalsNotAvailableError` for other non-orderable, non-boolean
+    types (arrays, structs, maps) so ``arbitrary()`` / ``ANY_VALUE()`` is
+    never emitted.
     """
-    try:
-        if col_expr.type().is_boolean():
+    dt = None
+    with contextlib.suppress(Exception):
+        dt = col_expr.type()
+    if dt is not None:
+        if dt.is_boolean():
             return col_expr.any()
-    except Exception:
-        pass
+        # The carried value is one constant per group, so MIN only has to
+        # exist for the type: JSON qualifies (SQLite, DuckDB) though ibis
+        # does not call it orderable.
+        is_orderable = (
+            dt.is_numeric()
+            or dt.is_string()
+            or dt.is_temporal()
+            or dt.is_binary()
+            or dt.is_uuid()
+            or dt.is_interval()
+            or dt.is_json()
+        )
+        if not is_orderable:
+            raise TotalsNotAvailableError(
+                f"Cannot carry windowed total across GROUP BY for non-orderable "
+                f"non-boolean column {col_expr.get_name()!r} (type {dt!r})."
+            )
     try:
         return col_expr.min()
-    except Exception:
-        return col_expr.arbitrary()
+    except Exception as exc:
+        raise TotalsNotAvailableError(
+            f"Cannot carry windowed total across GROUP BY for column {col_expr.get_name()!r}: {exc}"
+        ) from exc
+
+
+_POST_AGG_TOTALS_METHODS: dict[type, str] = {
+    cls: method
+    for cls_name, method in (
+        ("Count", "sum"),
+        ("CountStar", "sum"),
+        ("Min", "min"),
+        ("Max", "max"),
+        ("Any", "any"),
+        ("All", "all"),
+    )
+    if (cls := getattr(ibis_ops, cls_name, None)) is not None
+}
+"""Reduction op type → method that turns per-group values into the
+``.all()`` total over the grouped rows (Tier 1).
+
+Only reductions whose re-aggregation cannot cancel, overflow or change
+type: a re-summed count is a row count (cast back to the count's type,
+which always fits), and min / max / any / all do not depend on order.
+``Sum`` and ``Mean`` are deliberately absent: re-summing partial sums in
+another order or type cancels (``1e16 + 1`` and ``-1e16`` in different
+groups), overflows (SQLite ``SUM(integer)``) or widens past the
+measure's type (DuckDB ``HUGEINT``), so their totals stay on the
+pre-aggregation window path (Tier 2)."""
+
+
+def prepare_totals_specs(
+    base_tbl,
+    regular_specs: dict[str, Any],
+    totals_for_base: Iterable[str],
+) -> tuple[dict[str, str], list[str]]:
+    """Partition grouped ``totals_for_base`` into Tier 1 (post-agg) and Tier 2 (pre-agg).
+
+    Tier 1 maps each measure whose reduction is in
+    ``_POST_AGG_TOTALS_METHODS`` (``Count``, ``CountStar``, ``Min``,
+    ``Max``, ``Any``, ``All``; string, temporal, UUID and JSON
+    ``Min``/``Max`` excepted, since re-aggregating them drops the
+    column's collation) to its re-aggregation method;
+    :func:`attach_post_agg_totals` attaches those. Tier 2 lists every
+    other measure (``Sum``, ``Mean``, ``Median``, ``CountDistinct``, ...),
+    whose total :func:`attach_windowed_totals` computes over the base
+    rows before ``GROUP BY``.
+    """
+    tier1_reagg: dict[str, str] = {}
+    tier2_names: list[str] = []
+    for name in sorted(totals_for_base):
+        if name not in regular_specs:
+            continue
+        try:
+            op = _to_op(regular_specs[name](base_tbl))
+        except Exception:
+            tier2_names.append(name)
+            continue
+        reagg_method = _POST_AGG_TOTALS_METHODS.get(type(op))
+        # A min/max re-aggregated over the grouped rows loses the column's
+        # collation (SQLite ``COLLATE NOCASE`` on TEXT, or any collation on a
+        # text-backed DATE, UUID or JSON, then compares the per-group values
+        # in binary order), so those stay on Tier 2.
+        dtype = op.dtype
+        if reagg_method in ("min", "max") and (
+            dtype.is_string() or dtype.is_temporal() or dtype.is_uuid() or dtype.is_json()
+        ):
+            reagg_method = None
+        if reagg_method is None:
+            tier2_names.append(name)
+        else:
+            tier1_reagg[name] = reagg_method
+    return tier1_reagg, tier2_names
+
+
+def _cast_keeping_sql(expr, dtype):
+    """Cast ``expr`` to ``dtype`` with an explicit SQL ``CAST``.
+
+    ``expr.cast(dtype)`` is a no-op when ibis already types ``expr`` as
+    ``dtype``, so build the ``Cast`` node directly.
+    """
+    return ibis_ops.Cast(_to_op(expr), to=dtype).to_expr()
+
+
+def attach_post_agg_totals(
+    real_agg_tbl,
+    tier1_reagg: dict[str, str],
+    totals_prefix: str = TOTALS_PREFIX,
+):
+    """Attach ``__bsl_totals__<m>`` columns for Tier 1 totals.
+
+    Each measure gets its re-aggregation method ``OVER ()`` the grouped
+    rows. A re-summed count is cast back to the count's type: Postgres
+    widens ``SUM(bigint)`` to ``numeric`` (DuckDB to ``HUGEINT``) while
+    ibis still types it as the count's integer type.
+    """
+    mutates: dict[str, Any] = {}
+    for name, reagg_method in tier1_reagg.items():
+        total = getattr(real_agg_tbl[name], reagg_method)().over(ibis_mod.window())
+        if reagg_method == "sum":
+            total = _cast_keeping_sql(total, real_agg_tbl[name].type())
+        mutates[f"{totals_prefix}{name}"] = total
+    if mutates:
+        real_agg_tbl = real_agg_tbl.mutate(**mutates)
+    return real_agg_tbl
 
 
 def attach_windowed_totals(
@@ -728,7 +883,7 @@ def attach_windowed_totals(
     For each name in ``total_names`` that has an entry in ``agg_specs``,
     evaluate the agg-spec callable on ``base_tbl`` to get the measure's
     aggregation expression (e.g. ``base.count()`` or
-    ``base.distance.mean()``), wrap it in ``.over(window())`` to produce
+    ``base.distance.median()``), wrap it in ``.over(window())`` to produce
     a window function over the entire base, and add the result as a
     new column ``f"{totals_prefix}{name}"``. Returns the mutated base
     table plus a dict of constant-carrying aggregator specs that callers
@@ -745,14 +900,14 @@ def attach_windowed_totals(
 
     Returns
     -------
-    (new_base_tbl, totals_arbitrary_specs):
+    (new_base_tbl, totals_carry_specs):
         - ``new_base_tbl`` carries the original columns plus
           ``__bsl_totals__<name>`` for each requested measure.
-        - ``totals_arbitrary_specs[col]`` is an agg-spec callable that
+        - ``totals_carry_specs[col]`` is an agg-spec callable that
           carries ``t[col]`` across ``GROUP BY`` via ``min()`` / ``any()``.
     """
     new_base = base_tbl
-    arbitrary_specs: dict[str, Any] = {}
+    totals_carry_specs: dict[str, Any] = {}
     for name in total_names:
         if name not in agg_specs:
             continue
@@ -774,8 +929,8 @@ def attach_windowed_totals(
             ) from exc
         col = f"{totals_prefix}{name}"
         new_base = new_base.mutate(**{col: windowed})
-        arbitrary_specs[col] = lambda t, _c=col: _carry_constant_total_col(t[_c])
-    return new_base, arbitrary_specs
+        totals_carry_specs[col] = lambda t, _c=col: _carry_constant_total_col(t[_c])
+    return new_base, totals_carry_specs
 
 
 class _TotalsResolvingScope:
