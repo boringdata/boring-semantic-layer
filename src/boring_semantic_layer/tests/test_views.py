@@ -398,7 +398,7 @@ def test_create_view_sql_multidialect_and_quoting(flights_model):
     )
     assert "CREATE OR REPLACE VIEW `proj`.`carrier_stats`" in bq_sql
     assert "`carrier` OPTIONS(description='Airline carrier code')" in bq_sql
-    assert "OPTIONS(description='O''Hare''s carrier summary')" in bq_sql
+    assert "OPTIONS(description='O\\'Hare\\'s carrier summary')" in bq_sql
 
     sf_sql = model.to_create_view_sql("carrier_stats", dialect="snowflake")
     assert 'CREATE VIEW "carrier_stats"' in sf_sql
@@ -408,7 +408,7 @@ def test_create_view_sql_multidialect_and_quoting(flights_model):
     db_sql = model.to_create_view_sql("carrier_stats", dialect="databricks")
     assert "CREATE VIEW `carrier_stats`" in db_sql
     assert "`carrier` COMMENT 'Airline carrier code'" in db_sql
-    assert "COMMENT 'O''Hare''s carrier summary'" in db_sql
+    assert "COMMENT 'O\\'Hare\\'s carrier summary'" in db_sql
 
     sqlite_sql = model.to_create_view_sql("carrier_stats", dialect="sqlite")
     assert "-- O'Hare's carrier summary" in sqlite_sql
@@ -431,10 +431,10 @@ def test_create_view_sql_multidialect_and_quoting(flights_model):
             description=r"Path C:\data\flights",
         )
     )
-    for d in ("bigquery", "snowflake", "databricks"):
+    for d, quote in (("bigquery", r"\'"), ("snowflake", "''"), ("databricks", r"\'")):
         ddl_bs = bs_model.to_create_view_sql("bs_view", dialect=d)
         assert r"C:\\data\\flights" in ddl_bs
-        assert r"Line1\\nLine2''s" in ddl_bs
+        assert rf"Line1\\nLine2{quote}s" in ddl_bs
 
     # Multi-line column description in SQLite emits '--' on every line
     ml_model = flights_model.with_dimensions(
@@ -503,3 +503,103 @@ def test_create_view_sql_executes_in_live_duckdb(flights_model):
     assert comments["carrier"] == "Airline carrier code"
     assert comments["flight_count"] == "Total flights"
     assert comments["total_distance"] == "Total distance flown"
+
+
+HOSTILE_DESCRIPTION = "O'Hare \\ C:\\data\n*/ next line'); DROP TABLE flights; --"
+HOSTILE_COLUMN_DESCRIPTION = 'it\'s\r\n"quoted" `ticked` */'
+
+
+def _with_hostile_descriptions(model):
+    return (
+        model.with_dimensions(
+            carrier=Dimension(expr=lambda t: t.carrier, description=HOSTILE_COLUMN_DESCRIPTION)
+        )
+        .with_measures(
+            flight_count=Measure(expr=lambda t: t.count(), description=HOSTILE_DESCRIPTION)
+        )
+        .with_views(
+            stats=SemanticView(
+                dimensions=["carrier"],
+                measures=["flight_count"],
+                description=HOSTILE_DESCRIPTION,
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "dialect", ["duckdb", "postgres", "bigquery", "snowflake", "databricks", "spark"]
+)
+def test_create_view_sql_comment_literals_round_trip(flights_model, dialect):
+    """Every description parses back verbatim in its dialect (no '' or raw newline leaks)."""
+    import sqlglot
+
+    ddl = _with_hostile_descriptions(flights_model).to_create_view_sql("stats", dialect=dialect)
+    literals = {
+        lit.this
+        for stmt in sqlglot.parse(ddl, read=dialect)
+        for lit in stmt.find_all(sqlglot.exp.Literal)
+        if lit.is_string
+    }
+    assert literals == {HOSTILE_DESCRIPTION, HOSTILE_COLUMN_DESCRIPTION}
+
+
+def test_create_view_sql_bigquery_identifier_escapes_backtick(flights_model):
+    ddl = _with_hostile_descriptions(flights_model).to_create_view_sql(
+        "stats", sql_name="proj.we`ird", dialect="bigquery"
+    )
+    assert ddl.startswith("CREATE VIEW `proj`.`we\\`ird`")
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "sqlite"])
+def test_create_view_sql_hostile_descriptions_execute_live(dialect, tmp_path):
+    """The DDL runs as one script, returns the semantic query's rows and injects nothing."""
+    data = ibis.memtable({"carrier": ["AA", "AA", "UA", "DL"], "distance": [1, 2, 3, 4]})
+    path = tmp_path / f"db.{dialect}"
+    con = ibis.duckdb.connect(str(path)) if dialect == "duckdb" else ibis.sqlite.connect(str(path))
+    base = to_semantic_table(con.create_table("flights", data), name="flights")
+    model = _with_hostile_descriptions(base)
+    expected = model.view("stats").execute().sort_values("carrier")
+    ddl = model.to_create_view_sql("stats", sql_name="carrier stats", dialect=dialect)
+
+    if dialect == "duckdb":
+        raw = con.con
+        raw.execute(ddl)
+        comment = raw.execute(
+            "SELECT comment FROM duckdb_views() WHERE view_name = 'carrier stats'"
+        ).fetchone()[0]
+        assert comment == HOSTILE_DESCRIPTION
+    else:
+        import sqlite3
+
+        raw = sqlite3.connect(path)
+        raw.executescript(ddl)
+
+    rows = raw.execute('SELECT carrier, flight_count FROM "carrier stats" ORDER BY carrier')
+    assert [tuple(r) for r in rows.fetchall()] == list(
+        zip(expected["carrier"], expected["flight_count"], strict=True)
+    )
+    assert raw.execute("SELECT count(*) FROM flights").fetchone()[0] == 4
+
+
+def test_create_view_sql_sqlite_header_keeps_column_names_in_comment(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "db.sqlite"
+    con = ibis.sqlite.connect(str(path))
+    tbl = con.create_table("flights", ibis.memtable({"carrier": ["AA", "UA"]}))
+    hostile_name = "carrier\nDROP TABLE flights; --"
+    model = (
+        to_semantic_table(tbl, name="flights")
+        .with_dimensions(**{hostile_name: Dimension(expr=lambda t: t.carrier, description="d")})
+        .with_measures(n=lambda t: t.count())
+        .with_views(v=SemanticView(dimensions=[hostile_name], measures=["n"]))
+    )
+    ddl = model.to_create_view_sql("v", dialect="sqlite")
+
+    header = ddl[: ddl.index("CREATE VIEW")].splitlines()
+    assert header == ["-- carrier DROP TABLE flights; --: d"]
+
+    raw = sqlite3.connect(path)
+    raw.executescript(ddl)
+    assert raw.execute("SELECT count(*) FROM flights").fetchone()[0] == 2

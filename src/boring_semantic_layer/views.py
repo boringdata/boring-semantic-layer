@@ -666,7 +666,11 @@ class BoundSemanticView:
 
 
 def _quote_ident(ident: str, dialect: str) -> str:
-    if dialect in ("bigquery", "databricks", "spark", "mysql"):
+    if dialect == "bigquery":
+        # GoogleSQL quoted identifiers take string-literal escapes, not doubling.
+        escaped = ident.replace("\\", "\\\\").replace("`", "\\`")
+        return f"`{escaped}`"
+    if dialect in ("databricks", "spark", "mysql"):
         escaped = ident.replace("`", "``")
         return f"`{escaped}`"
     escaped = ident.replace('"', '""')
@@ -681,7 +685,12 @@ def _quote_qualified_name(name: str, dialect: str) -> str:
 
 
 def _escape_sql_str(value: str, dialect: str) -> str:
-    if dialect in ("bigquery", "databricks", "spark", "snowflake", "mysql"):
+    if dialect in ("bigquery", "databricks", "spark", "mysql"):
+        # BigQuery rejects '' and raw newlines in a quoted string, and Spark
+        # reads 'a''b' as two adjacent literals ("ab"): use backslash escapes.
+        escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+        return escaped.replace("\n", "\\n").replace("\r", "\\r")
+    if dialect == "snowflake":
         return value.replace("\\", "\\\\").replace("'", "''")
     return value.replace("'", "''")
 
@@ -834,7 +843,8 @@ def render_create_view_sql(
     for col in output_columns:
         if col in col_descs:
             lines = col_descs[col].splitlines() or [""]
-            header.append(f"-- {col}: {lines[0]}")
+            col_label = " ".join(col.splitlines())  # a newline would end the comment
+            header.append(f"-- {col_label}: {lines[0]}")
             for extra_line in lines[1:]:
                 header.append(f"--   {extra_line}")
     ddl = f"{create_kw} {qualified_view} AS\n{select_sql};"
