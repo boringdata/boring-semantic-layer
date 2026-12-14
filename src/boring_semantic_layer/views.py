@@ -811,21 +811,40 @@ def _escape_sql_str(value: str, dialect: str) -> str:
     return value.replace("'", "''")
 
 
-def _normalize_dialect(dialect: str | None, expr: Any) -> str:
-    if dialect is None:
-        try:
-            untagged = expr.to_untagged() if hasattr(expr, "to_untagged") else expr
-            backend = untagged._find_backend(use_default=False)
-            if backend is not None and getattr(backend, "name", None):
-                dialect = backend.name
-        except Exception:
-            dialect = None
-    d = (dialect or "duckdb").lower()
+def _canonical_dialect(name: str) -> str:
+    d = name.lower()
     if d == "postgresql":
         return "postgres"
     if d in ("pyspark", "spark2"):
         return "spark"
     return d
+
+
+def _backend_dialect(expr: Any) -> str | None:
+    """The dialect of the backend ``expr`` is bound to, or None when unbound."""
+    try:
+        untagged = expr.to_untagged() if hasattr(expr, "to_untagged") else expr
+        backend = untagged._find_backend(use_default=False)
+    except Exception:
+        return None
+    name = getattr(backend, "name", None) if backend is not None else None
+    return _canonical_dialect(name) if name else None
+
+
+def _normalize_dialect(dialect: str | None, expr: Any) -> str:
+    if dialect is not None:
+        return _canonical_dialect(dialect)
+    return _backend_dialect(expr) or "duckdb"
+
+
+def _qualified_tables(expr: Any) -> list[str]:
+    """The physical tables ``expr`` reads under a catalog or database qualifier."""
+    names = set()
+    for node in expr.op().find(lambda n: getattr(n, "namespace", None) is not None):
+        ns = node.namespace
+        if ns.catalog or ns.database:
+            names.add(".".join(p for p in (ns.catalog, ns.database, node.name) if p))
+    return sorted(names)
 
 
 def _collect_column_descriptions(
@@ -869,6 +888,12 @@ def render_create_view_sql(
     Supports ``duckdb`` / ``postgres`` (``COMMENT ON VIEW`` / ``COMMENT ON COLUMN``),
     ``bigquery`` (``OPTIONS(description=...)``), ``snowflake`` / ``databricks`` / ``spark``
     (inline ``COMMENT`` clauses), and ``sqlite`` / fallback (header ``--`` comments).
+
+    ``dialect`` defaults to the model's backend. Another dialect needs table
+    names that dialect can resolve: a model bound to a connection reads
+    catalog-qualified tables (DuckDB's ``"memory"."main"."flights"``), so
+    exporting it to another dialect raises ``ValueError``. Build the model
+    over an unbound ``ibis.table(schema, name=...)`` for portable DDL.
     """
     if isinstance(target, BoundSemanticView):
         query_expr = target.to_query()
@@ -895,6 +920,18 @@ def render_create_view_sql(
     col_descs = _collect_column_descriptions(source, output_columns, column_descriptions)
 
     rebound = _rebind_to_canonical_backend(untagged)
+    source_dialect = _backend_dialect(query_expr)
+    if source_dialect is not None and source_dialect != eff_dialect:
+        qualified = _qualified_tables(rebound)
+        if qualified:
+            raise ValueError(
+                f"Cannot export {eff_name!r} as {eff_dialect} DDL: its query reads "
+                f"{', '.join(qualified)}, qualified for the model's {source_dialect} "
+                f"connection, which a {eff_dialect} database would not resolve. Export "
+                f"with dialect={source_dialect!r}, or build the model over an unbound "
+                "table (ibis.table(schema, name=...)) for unqualified table names in "
+                "any dialect."
+            )
     ibis_mod = get_ibis_module(rebound)
     to_sql_dialect = "pyspark" if eff_dialect == "spark" else eff_dialect
     select_sql = str(ibis_mod.to_sql(rebound, dialect=to_sql_dialect)).strip().rstrip(";")

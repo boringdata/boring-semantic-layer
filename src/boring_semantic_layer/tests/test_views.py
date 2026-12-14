@@ -18,24 +18,18 @@ from boring_semantic_layer import (
 from boring_semantic_layer._xorq import HAS_XORQ
 from boring_semantic_layer.views import render_create_view_sql
 
+FLIGHTS_SCHEMA = {
+    "carrier": "string",
+    "origin": "string",
+    "distance": "int64",
+    "dep_time": "string",
+}
 
-def _build_flights_model():
-    con = ibis.duckdb.connect(":memory:")
-    flights_df = ibis.memtable(
-        {
-            "carrier": ["AA", "AA", "UA", "UA", "DL"],
-            "origin": ["JFK", "LAX", "JFK", "ORD", "JFK"],
-            "distance": [2475, 1000, 740, 1745, 760],
-            "dep_time": [
-                "2024-01-15",
-                "2024-01-20",
-                "2024-02-10",
-                "2024-02-15",
-                "2024-03-01",
-            ],
-        }
-    )
-    tbl = con.create_table("flights", flights_df)
+
+def _build_flights_model(tbl=None):
+    """The flights model over a live DuckDB table, or over ``tbl`` when given."""
+    if tbl is None:
+        tbl = _flights_duckdb_table()
     return (
         to_semantic_table(tbl, name="flights", description="Flights dataset")
         .with_dimensions(
@@ -58,9 +52,28 @@ def _build_flights_model():
     )
 
 
+FLIGHTS_DATA = {
+    "carrier": ["AA", "AA", "UA", "UA", "DL"],
+    "origin": ["JFK", "LAX", "JFK", "ORD", "JFK"],
+    "distance": [2475, 1000, 740, 1745, 760],
+    "dep_time": ["2024-01-15", "2024-01-20", "2024-02-10", "2024-02-15", "2024-03-01"],
+}
+
+
+def _flights_duckdb_table():
+    con = ibis.duckdb.connect(":memory:")
+    return con.create_table("flights", ibis.memtable(FLIGHTS_DATA))
+
+
 @pytest.fixture
 def flights_model():
     return _build_flights_model()
+
+
+@pytest.fixture
+def unbound_flights_model():
+    """The flights model over an unbound table: DDL exports to any dialect."""
+    return _build_flights_model(ibis.table(FLIGHTS_SCHEMA, name="flights"))
 
 
 @pytest.fixture(params=["xorq", "plain"])
@@ -391,8 +404,8 @@ def test_callable_view_refinement_and_peeling(flights_model):
         bound.refine(time_range={"start": "2024-01-01", "end": "2024-02-01"})
 
 
-def test_create_view_sql_multidialect_and_quoting(flights_model):
-    model = flights_model.with_views(
+def test_create_view_sql_multidialect_and_quoting(unbound_flights_model):
+    model = unbound_flights_model.with_views(
         carrier_stats=SemanticView(
             dimensions=["carrier"],
             measures=["flight_count", "avg_distance"],
@@ -450,7 +463,7 @@ def test_create_view_sql_multidialect_and_quoting(flights_model):
     assert "CREATE VIEW `v_direct`" in direct_sql
 
     # Backslash escaping in BigQuery, Snowflake, Databricks
-    bs_model = flights_model.with_dimensions(
+    bs_model = unbound_flights_model.with_dimensions(
         carrier=Dimension(expr=lambda t: t.carrier, description=r"Line1\nLine2's")
     ).with_views(
         bs_view=SemanticView(
@@ -465,7 +478,7 @@ def test_create_view_sql_multidialect_and_quoting(flights_model):
         assert rf"Line1\\nLine2{quote}s" in ddl_bs
 
     # Multi-line column description in SQLite emits '--' on every line
-    ml_model = flights_model.with_dimensions(
+    ml_model = unbound_flights_model.with_dimensions(
         carrier=Dimension(expr=lambda t: t.carrier, description="Line one\nLine two")
     ).with_views(ml_view=SemanticView(dimensions=["carrier"], measures=["flight_count"]))
     sqlite_ml = ml_model.to_create_view_sql("ml_view", dialect="sqlite")
@@ -558,11 +571,13 @@ def _with_hostile_descriptions(model):
 @pytest.mark.parametrize(
     "dialect", ["duckdb", "postgres", "bigquery", "snowflake", "databricks", "spark"]
 )
-def test_create_view_sql_comment_literals_round_trip(flights_model, dialect):
+def test_create_view_sql_comment_literals_round_trip(unbound_flights_model, dialect):
     """Every description parses back verbatim in its dialect (no '' or raw newline leaks)."""
     import sqlglot
 
-    ddl = _with_hostile_descriptions(flights_model).to_create_view_sql("stats", dialect=dialect)
+    ddl = _with_hostile_descriptions(unbound_flights_model).to_create_view_sql(
+        "stats", dialect=dialect
+    )
     literals = {
         lit.this
         for stmt in sqlglot.parse(ddl, read=dialect)
@@ -572,8 +587,8 @@ def test_create_view_sql_comment_literals_round_trip(flights_model, dialect):
     assert literals == {HOSTILE_DESCRIPTION, HOSTILE_COLUMN_DESCRIPTION}
 
 
-def test_create_view_sql_bigquery_identifier_escapes_backtick(flights_model):
-    ddl = _with_hostile_descriptions(flights_model).to_create_view_sql(
+def test_create_view_sql_bigquery_identifier_escapes_backtick(unbound_flights_model):
+    ddl = _with_hostile_descriptions(unbound_flights_model).to_create_view_sql(
         "stats", sql_name="proj.we`ird", dialect="bigquery"
     )
     assert ddl.startswith("CREATE VIEW `proj`.`we\\`ird`")
@@ -936,3 +951,45 @@ def test_views_defined_on_a_join_use_prefixed_names(colliding_join):
     expected = [{"rhs.label": "A", "rhs.n": 1}]
     assert model.view("flt").execute().to_dict("records") == expected
     assert model.view("fn").execute().to_dict("records") == expected
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgres", "bigquery"])
+def test_create_view_sql_refuses_tables_qualified_for_another_backend(flights_model, dialect):
+    """A DuckDB-bound model reads "memory"."main"."flights", which no other dialect resolves."""
+    model = flights_model.with_views(
+        stats=SemanticView(dimensions=["carrier"], measures=["flight_count"])
+    )
+    with pytest.raises(ValueError, match=r"reads memory\.main\.flights, qualified for .* duckdb"):
+        model.to_create_view_sql("stats", dialect=dialect)
+    native = model.to_create_view_sql("stats")
+    assert '"memory"."main"."flights"' in native
+    assert model.to_create_view_sql("stats", dialect="duckdb") == native
+
+
+def test_create_view_sql_from_unbound_model_runs_in_sqlite(
+    unbound_flights_model, flights_model, tmp_path
+):
+    """Cross-dialect DDL from an unbound model executes as-is in that dialect."""
+    import sqlite3
+
+    view = SemanticView(
+        dimensions=["carrier"],
+        measures=["flight_count", "total_distance"],
+        description="Per-carrier totals",
+    )
+    ddl = unbound_flights_model.with_views(stats=view).to_create_view_sql("stats", dialect="sqlite")
+    assert "memory" not in ddl
+
+    path = tmp_path / "flights.sqlite"
+    ibis.sqlite.connect(str(path)).create_table("flights", ibis.memtable(FLIGHTS_DATA))
+    raw = sqlite3.connect(path)
+    raw.executescript(ddl)
+    rows = raw.execute(
+        "SELECT carrier, flight_count, total_distance FROM stats ORDER BY carrier"
+    ).fetchall()
+
+    expected = flights_model.with_views(stats=view).view("stats").execute()
+    expected = expected.sort_values("carrier")
+    assert rows == list(
+        zip(expected["carrier"], expected["flight_count"], expected["total_distance"], strict=True)
+    )
