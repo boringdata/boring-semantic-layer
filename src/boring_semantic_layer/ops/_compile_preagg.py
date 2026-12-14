@@ -28,6 +28,7 @@ from ._core import (
     _build_join_column_lineage,
     _compile_evaluated_measure_table,
     _compile_exact_measure_table,
+    _detect_bare_name_lambda,
     _exact_filter_fields,
     _exact_grain_preagg,
     _find_all_root_models,
@@ -405,6 +406,12 @@ def _partition_by_source(scope: _PreaggScope, plan) -> dict:
     # (notably t.count()) remain explicit joined-row-grain measures.
     wrapper_specs = partitioned.get(None, {})
     for measure_name, measure_fn in tuple(wrapper_specs.items()):
+        requested = scope.op.aggs.get(measure_name)
+        if requested is not None and _detect_bare_name_lambda(_unwrap(requested)) is None:
+            # An explicit aggregate expression (``braw=lambda t: t.count()``)
+            # only shares its output name with a stored measure; it is not a
+            # reference to it, so it keeps the joined-row grain.
+            continue
         resolved_short = _resolve_short_name(measure_name, merged_base_measures, {})
         if resolved_short and "." in resolved_short:
             short_owner = resolved_short.split(".", 1)[0]

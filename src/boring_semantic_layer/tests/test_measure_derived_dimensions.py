@@ -547,3 +547,23 @@ def test_joined_derived_dim_measure_serialization_roundtrip():
         {"categories.label": "A", "sales.total_big": 300},
         {"categories.label": "B", "sales.total_big": 800},
     ]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_joined_aliased_aggregate_is_not_replaced_by_same_named_leaf_measure(join):
+    left = to_semantic_table(ibis.memtable({"id": [1, 1, 2]}), name="a")
+    right = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "score": [10, 20]}), name="b")
+        .with_dimensions(score=_.score)
+        .with_measures(braw=_.score.sum())
+    )
+    joined = getattr(left, join)(right, on="id")
+
+    def scalar(expr, name):
+        return expr.execute()[name].tolist()
+
+    # Joined rows: (1,10), (1,10), (2,20) -> COUNT(*) = 3, MAX(score) = 20.
+    assert scalar(joined.aggregate(braw=lambda t: t.count()), "braw") == [3]
+    assert scalar(joined.aggregate(braw=lambda t: t["b.score"].max()), "braw") == [20]
+    # A bare reference still means the leaf measure at its own grain (30).
+    assert scalar(joined.aggregate("braw"), "braw") == [30]
