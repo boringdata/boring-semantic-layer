@@ -769,6 +769,12 @@ def render_create_view_sql(
         )
         eff_desc = description if description is not None else getattr(target, "description", None)
 
+    # The same guard as .sql()/.execute(): exporting a definition (a raw
+    # model, a filter-only or unaggregated chain) would publish the raw table.
+    expr_mod = importlib.import_module("boring_semantic_layer.expr")
+    if isinstance(query_expr, expr_mod.SemanticTable):
+        expr_mod._ensure_executable(query_expr)
+
     eff_dialect = _normalize_dialect(dialect, query_expr)
     untagged = query_expr.to_untagged() if hasattr(query_expr, "to_untagged") else query_expr
     output_columns = list(getattr(untagged, "columns", ()))

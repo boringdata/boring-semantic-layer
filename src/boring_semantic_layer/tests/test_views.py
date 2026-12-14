@@ -643,3 +643,27 @@ def test_semantic_model_positional_signature_unchanged(flights_model):
     op = SemanticTableOp(table, {}, {}, {}, "air", "desc")
     assert (op.name, op.description) == ("air", "desc")
     assert SemanticTableOp.__argnames__[-1] == "views"
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [
+        pytest.param(lambda t: t.filter(lambda t: t.origin == "JFK"), id="filter-only"),
+        pytest.param(lambda t: t.group_by("carrier"), id="group-by-without-aggregate"),
+        pytest.param(lambda t: t.order_by("carrier").limit(2), id="order-limit-only"),
+    ],
+)
+def test_create_view_sql_refuses_unaggregated_definitions(flights_model, builder):
+    """DDL export runs the same guard as execute()/sql(): no raw-table views."""
+    bound = flights_model.with_views(raw=builder).view("raw")
+    for export in (
+        bound.execute,
+        bound.sql,
+        bound.to_create_view_sql,
+        lambda: flights_model.with_views(raw=builder).to_create_view_sql("raw"),
+        lambda: render_create_view_sql(bound, dialect="postgres"),
+    ):
+        with pytest.raises(QueryError):
+            export()
+    with pytest.raises(QueryError, match="definition, not a query"):
+        render_create_view_sql(flights_model)
