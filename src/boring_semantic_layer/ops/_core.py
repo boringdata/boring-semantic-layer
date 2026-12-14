@@ -398,7 +398,9 @@ def _resolve_result_value(value: Any, tbl: Any, query_op: Any, source: Any = Non
         return _resolve_result_value(resolved, tbl, query_op, source=value)
     if source is not None:
         _reject_bool_resolution(value, source)
-        if isinstance(value, Mapping | list | tuple):
+        # ibis' own rule for "more than one value": any non-string iterable,
+        # including iterators and generators.
+        if ibis.util.is_iterable(value):
             raise TypeError(
                 f"Expression {source!r} returned a {type(value).__name__}; a "
                 "lambda passed to select() or mutate() must return one value. "
@@ -415,13 +417,19 @@ def _select_from_result(tbl: Any, query_op: Any, args: tuple, kwargs: dict) -> A
     values. ibis' container forms (a single dict, list, tuple or other
     iterable of values) are unpacked first, by ibis' own rule, so the values
     inside them are resolved too.
+
+    The resolved values go to ibis as one list, which ibis binds entry by
+    entry without unpacking again. Passed variadically, a lone entry that is
+    itself a dict or list (``select([{"f": lambda t: ...}])``) would be
+    unpacked a second time and its lambdas bound by ibis, unchecked; as an
+    entry it stays what ibis makes of a nested container, a literal.
     """
     if len(args) == 1 and isinstance(args[0], dict):
         args, kwargs = (), {**args[0], **kwargs}
     elif len(args) == 1:
         args = ibis.util.promote_list(args[0])
     return tbl.select(
-        *(_resolve_result_value(v, tbl, query_op) for v in args),
+        [_resolve_result_value(v, tbl, query_op) for v in args],
         **{k: _resolve_result_value(v, tbl, query_op) for k, v in kwargs.items()},
     )
 

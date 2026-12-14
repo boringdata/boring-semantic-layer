@@ -176,13 +176,33 @@ class TestPostAggSelect:
             lambda t: [t.cust, t.cust == "a"],
             lambda t: [_.cust, _.revenue],
             lambda t: (q.cust, "revenue"),
+            # ibis' iterable rule: iterators and generators are containers too.
+            lambda t: iter([t.cust, t.cust == "a"]),
+            lambda t: (c for c in [t.cust, t.revenue]),
         ):
             with pytest.raises(TypeError, match="must return one value"):
                 q.select(returns_container)
             with pytest.raises(TypeError, match="must return one value"):
                 q.select(cols=returns_container)
-        with pytest.raises(TypeError, match="must return one value"):
-            q.mutate(copy=lambda t: [t.revenue])
+        for returns_container in (lambda t: [t.revenue], lambda t: iter([t.revenue])):
+            with pytest.raises(TypeError, match="must return one value"):
+                q.mutate(copy=returns_container)
+
+    def test_nested_containers_bind_like_ibis(self, orders):
+        # ibis unpacks only the outer container; a dict or list inside it is
+        # a literal, so a lambda in it is refused, never bound unchecked
+        # (on xorq that bound `t.cust == ibis.literal("a")` as False).
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        for nested in (
+            [{"flag": lambda t: t.cust == ibis.literal("a")}],
+            [[lambda t: t.cust == ibis.literal("a")]],
+            [{"flag": lambda t: t.cust == "a"}],
+            ("cust", [lambda t: t.revenue]),
+        ):
+            with pytest.raises(Exception) as expected:
+                q.to_ibis().select(nested)
+            with pytest.raises(expected.type):
+                q.select(nested)
 
 
 class TestPostAggMutate:
