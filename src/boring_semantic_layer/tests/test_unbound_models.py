@@ -144,9 +144,7 @@ def test_bind_multi_table_join_and_source_join(unbound_orders, unbound_customers
     # _source_join (via with_measures / with_dimensions on a join)
     wrapped = joined.with_measures(double_rev=lambda t: t.amt.sum() * 2)
     assert wrapped.op()._source_join is not None
-    df_wrapped = (
-        wrapped.bind(con).group_by("customers.region").aggregate("double_rev").execute()
-    )
+    df_wrapped = wrapped.bind(con).group_by("customers.region").aggregate("double_rev").execute()
     assert dict(zip(df_wrapped["customers.region"], df_wrapped["double_rev"], strict=True)) == {
         "west": 80.0,
         "east": 40.0,
@@ -182,9 +180,7 @@ def test_bind_single_table_and_reject_multi_table(unbound_orders, unbound_custom
 
 
 def test_rebind_con1_to_con2():
-    con1 = _make_duckdb_with_orders(
-        {"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]}
-    )
+    con1 = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]})
     con2 = _make_duckdb_with_orders(
         {"o_id": [1, 2], "cust": ["a", "a"], "amt": [100.0, 50.0], "tags": [["x"], ["y"]]}
     )
@@ -193,10 +189,14 @@ def test_rebind_con1_to_con2():
         .with_dimensions(cust=lambda t: t.cust)
         .with_measures(revenue=lambda t: t.amt.sum())
     )
-    assert model_on_con1.group_by("cust").aggregate("revenue").execute()["revenue"].tolist() == [10.0]
+    assert model_on_con1.group_by("cust").aggregate("revenue").execute()["revenue"].tolist() == [
+        10.0
+    ]
 
     model_on_con2 = model_on_con1.bind(con2)
-    assert model_on_con2.group_by("cust").aggregate("revenue").execute()["revenue"].tolist() == [150.0]
+    assert model_on_con2.group_by("cust").aggregate("revenue").execute()["revenue"].tolist() == [
+        150.0
+    ]
 
 
 def test_bind_forwards_namespace_only_when_set():
@@ -287,9 +287,7 @@ def test_bind_all_remaining_semantic_ops(unbound_orders):
     assert gb.bind(con).aggregate("revenue").execute()["revenue"].sum() == 30.0
 
     # SemanticOrderByOp & SemanticLimitOp
-    ordered_limited = (
-        unbound_orders.group_by("cust").aggregate("revenue").order_by("cust").limit(1)
-    )
+    ordered_limited = unbound_orders.group_by("cust").aggregate("revenue").order_by("cust").limit(1)
     assert ordered_limited.bind(con).execute()["cust"].tolist() == ["a"]
 
     # SemanticUnnestOp
@@ -329,9 +327,7 @@ def test_sinks_accept_backend_kwarg(unbound_orders, tmp_path):
 
 def test_bind_plain_ibis_fallback_backend(unbound_orders, monkeypatch):
     """When xorq conversion fails for a backend, direct UnboundTable bind still works."""
-    con = _make_duckdb_with_orders(
-        {"o_id": [1], "cust": ["a"], "amt": [99.0], "tags": [["x"]]}
-    )
+    con = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [99.0], "tags": [["x"]]})
 
     class PlainOnlyBackend:
         def table(self, name):
@@ -380,9 +376,7 @@ def test_index_bind_execute_and_sql(unbound_orders):
 
 
 def test_guard_still_blocks_unbound_definitions(unbound_orders):
-    con = _make_duckdb_with_orders(
-        {"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]}
-    )
+    con = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]})
     with pytest.raises(QueryError, match="definition, not a query"):
         unbound_orders.execute(backend=con)
     with pytest.raises(QueryError, match="definition, not a query"):
@@ -399,14 +393,13 @@ def test_bind_mapping_rejects_non_table_value(unbound_orders):
 def test_bind_compound_expr_flavor_mismatch(monkeypatch):
     from boring_semantic_layer.ops._compat import _bind_table_expr
 
-    con = _make_duckdb_with_orders(
-        {"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]}
-    )
+    con = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [10.0], "tags": [["x"]]})
     # 1. xorq compound expr -> plain-ibis-only backend raises TypeError
     xo = pytest.importorskip("xorq.api")
     xorq_compound = xo.table({"cust": "string", "amt": "float64"}, name="orders").filter(
         lambda t: t.amt > 5
     )
+
     def fail_on_duckdb(tbl):
         raise TypeError("simulated unsupported backend")
 
@@ -453,9 +446,7 @@ def test_index_to_sql_and_plain_ibis_fallback_sql(unbound_orders, monkeypatch):
     idx = unbound_orders.index("cust")
     assert str(idx.to_sql(dialect="duckdb")) == str(idx.sql(dialect="duckdb"))
 
-    con = _make_duckdb_with_orders(
-        {"o_id": [1], "cust": ["a"], "amt": [42.0], "tags": [["x"]]}
-    )
+    con = _make_duckdb_with_orders({"o_id": [1], "cust": ["a"], "amt": [42.0], "tags": [["x"]]})
 
     class PlainOnlyBackend:
         def table(self, name):
