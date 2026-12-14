@@ -1759,7 +1759,7 @@ def _compile_aggregation(
                         agg_specs[anon_name] = _make_rebindable_reduction_spec(
                             reduction_expr, base_op
                         )
-            except WindowedBaseReductionError:
+            except (WindowedBaseReductionError, TotalsNotAvailableError):
                 # The apply-time fallback re-evaluates the lambda against
                 # the aggregated result, which would silently give the
                 # windowed reduction different (output-grain) semantics —

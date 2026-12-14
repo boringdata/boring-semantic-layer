@@ -824,3 +824,42 @@ def test_ungrouped_totals_keep_empty_input_results(calc, on_empty, on_all_rows):
         assert empty.iloc[0] == on_empty
 
     assert model.aggregate("c").execute()["c"].iloc[0] == on_all_rows
+
+
+@pytest.mark.parametrize(
+    ("calc", "on_all_rows", "on_filtered"),
+    [
+        # SQL: sum(x) / count(*) is 400 / 5 over all rows, and 390 / 4
+        # over the rows with x > 15.
+        (lambda t: t.all(t.x.sum() / t.n), 80.0, 97.5),
+        (lambda t: t.all(t.n / t.x.sum()), 5 / 400, 4 / 390),
+    ],
+    ids=["reduction-over-measure", "measure-over-reduction"],
+)
+def test_all_reads_inline_reductions_over_all_rows(calc, on_all_rows, on_filtered):
+    """An inline reduction inside ``t.all(...)`` is a grand total too.
+
+    Redirecting only the measure references to the totals left
+    ``t.x.sum()`` bound to the group, so ``t.all(t.x.sum() / t.n)`` gave
+    each group's own sum over the overall count.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count())
+        .with_measures(c=calc)
+    )
+
+    grouped = model.group_by("k").aggregate("c").execute().sort_values("k")
+    assert grouped["c"].tolist() == pytest.approx([on_all_rows] * 4)
+    assert model.aggregate("c").execute()["c"].iloc[0] == pytest.approx(on_all_rows)
+
+    filtered = (
+        model.filter(lambda t: t.x > 15).group_by("k").aggregate("c").execute().sort_values("k")
+    )
+    assert filtered["c"].tolist() == pytest.approx([on_filtered] * 4)

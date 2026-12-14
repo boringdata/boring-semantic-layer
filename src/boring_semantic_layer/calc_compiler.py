@@ -43,6 +43,7 @@ from .calc_analyzer import (
     CalcExprAnalysis,
     _is_empty_window,
     _walk,
+    _walk_children,
     analyze_calc_expr,
     virtual_agg_table,
 )
@@ -130,6 +131,35 @@ def _to_op(x):
     """
     op = getattr(x, "op", None)
     return op() if callable(op) else x
+
+
+def _split_base_reductions(op, base_op) -> tuple[list, set]:
+    """Split the reductions of ``op`` over ``base_op`` by nesting.
+
+    Returns ``(outer, nested)``: ``outer`` lists the reductions that sit
+    neither inside a window nor inside another reduction, ``nested``
+    holds every reduction found inside one of those.
+    """
+    Reduction = ibis_ops.Reduction
+    WindowFunction = ibis_ops.WindowFunction
+    outer: list = []
+    nested: set = set()
+    stack = [op]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, (Reduction, WindowFunction)):
+            if isinstance(node, Reduction) and base_op in node.relations:
+                outer.append(node)
+            nested.update(
+                n for c in _walk_children(node) for n in _walk(c) if isinstance(n, Reduction)
+            )
+            continue
+        stack.extend(_walk_children(node))
+    return outer, nested
 
 
 def _drop_totals_columns(tbl, totals_prefix: str = TOTALS_PREFIX):
@@ -263,6 +293,11 @@ class IbisCalcScope:
         Returns ``None`` when *x* contains no measure references, in which
         case the caller falls back to the reduction/windowed handling —
         ``t.all(t.raw_column)`` has no measure formula to re-apply.
+
+        Inline reductions beside the measure references
+        (``t.all(t.x.sum() / t.n)``) are totals too: each is windowed over
+        all rows, the shape ``t.all(t.x.sum())`` takes, so the lift reads
+        it from the totals table instead of the group's own value.
         """
         try:
             op = _to_op(x)
@@ -273,13 +308,23 @@ class IbisCalcScope:
                 for node in _walk(op)
                 if isinstance(node, Field) and id(node.rel) == id(vt_op)
             }
-            if not referenced:
-                return None
-            subs = {Field(vt_op, name): Field(totals_op, name) for name in referenced}
-            return op.replace(subs).to_expr()
         except Exception as exc:
             logger.debug("IbisCalcScope.all() totals rebind swallowed: %s", exc)
             return None
+        if not referenced:
+            return None
+        subs = {Field(vt_op, name): Field(totals_op, name) for name in referenced}
+        outer, nested = _split_base_reductions(op, _to_op(self._base_tbl))
+        if nested & set(outer):
+            # Replacing goes by equality, so the copy inside a window or
+            # another reduction would be rewritten as well.
+            raise TotalsNotAvailableError(
+                "Could not read the inline reductions inside t.all(...) over "
+                "all rows; define them as measures and reference those instead."
+            )
+        for r in outer:
+            subs[r] = r.to_expr().over(ibis_mod.window()).op()
+        return op.replace(subs).to_expr()
 
     def all(self, x: Any):
         """Resolve a measure reference to its totals-table column.

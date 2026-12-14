@@ -548,6 +548,8 @@ class TestDeferredJoinTotalsAndInlineReductions:
                 login_share=lambda t: t.login_count / t.all(t.login_count),
                 inline_pct=lambda t: t.amount.sum() / t.all(t.amount.sum()),
                 avg_amt=lambda t: t.amount.sum() / t.login_count,
+                all_avg_amt=lambda t: t.all(t.amount.sum() / t.login_count),
+                all_logins_per_amt=lambda t: t.all(t.login_count / t.amount.sum()),
             )
         )
         cc = to_semantic_table(cc_tbl, name="cost_centers").with_dimensions(
@@ -567,7 +569,13 @@ class TestDeferredJoinTotalsAndInlineReductions:
         )
 
     def test_deferred_join_inline_all_totals_and_mixed_reduction(self, tables_314, deferred_calls):
-        aggs = ("users.login_share", "users.inline_pct", "users.avg_amt")
+        aggs = (
+            "users.login_share",
+            "users.inline_pct",
+            "users.avg_amt",
+            "users.all_avg_amt",
+            "users.all_logins_per_amt",
+        )
         deferred_df = self.run(self.make_joined(tables_314, with_entity=True), *aggs)
         assert deferred_calls, "expected the is_entity join to compile through the deferred path"
 
@@ -587,6 +595,9 @@ class TestDeferredJoinTotalsAndInlineReductions:
             [80 / 300, 70 / 300, 60 / 300, 90 / 300]
         )
         assert deferred_df["users.avg_amt"].tolist() == pytest.approx([80 / 3, 35.0, 60.0, 90.0])
+        # Inline reductions inside t.all(...) are read over all rows too.
+        assert deferred_df["users.all_avg_amt"].tolist() == pytest.approx([300 / 7] * 4)
+        assert deferred_df["users.all_logins_per_amt"].tolist() == pytest.approx([7 / 300] * 4)
 
     def test_grouping_by_dimension_key_merges_unmatched_keys(self, tables_314, deferred_calls):
         """Grouping by the dimension table's key must not defer.
