@@ -148,6 +148,7 @@ class TestPostAggSelect:
             q.select([_.cust, _.revenue]),
             q.select((_.cust, "revenue")),
             q.select({"cust": _.cust, "revenue": lambda t: t.revenue}),
+            q.select(v for v in [_.cust, _.revenue]),
         ):
             assert res.execute().to_dict("list") == expected
 
@@ -159,6 +160,24 @@ class TestPostAggSelect:
         q = orders.group_by("cust").aggregate("revenue").order_by("cust")
         assert q.select(big=lambda t: t.revenue > 50).execute()["big"].tolist() == [False, True]
         _assert_is_a_or_refused(q, "cust")
+
+    def test_lambda_returning_a_container_is_refused(self, orders):
+        # A lambda returns one value, as in ibis. Unpacking what it returns
+        # would bind the contents unchecked: on xorq a mixed-flavor
+        # comparison inside selected a constant False.
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        for returns_container in (
+            lambda t: {"cust": t.cust, "is_a": t.cust == ibis.literal("a")},
+            lambda t: [t.cust, t.cust == ibis.literal("a")],
+            lambda t: [_.cust, _.revenue],
+            lambda t: (q.cust, "revenue"),
+        ):
+            with pytest.raises(TypeError, match="must return one value"):
+                q.select(returns_container)
+            with pytest.raises(TypeError, match="must return one value"):
+                q.select(cols=returns_container)
+        with pytest.raises(TypeError, match="must return one value"):
+            q.mutate(copy=lambda t: [t.revenue])
 
 
 class TestPostAggMutate:
@@ -257,6 +276,12 @@ class TestQueryObjectColumns:
         wrapped_idx = orders.index("cust").filter(lambda t: t.fieldValue == "a")
         assert wrapped_idx.select(wrapped_idx.fieldValue).execute()["fieldValue"].tolist() == ["a"]
 
+    def test_query_columns_returned_by_a_lambda_rebind(self, orders):
+        q = orders.group_by("cust").aggregate("revenue").order_by("cust")
+        assert q.select(copy=lambda t: q.cust).execute()["copy"].tolist() == ["a", "b"]
+        assert q.select(lambda t: q.revenue).execute()["revenue"].tolist() == [40, 60]
+        assert q.mutate(copy=lambda t: q.revenue).execute()["copy"].tolist() == [40, 60]
+
     @pytest.mark.skipif(HAS_XORQ, reason="q.col on a xorq-backed model has no arithmetic")
     def test_compound_query_column_expressions_rebind(self, orders):
         q = orders.group_by("cust").aggregate("revenue").order_by("cust")
@@ -271,6 +296,10 @@ class TestQueryObjectColumns:
                 q.select(foreign)
             with pytest.raises(TypeError, match="with `_` or a lambda"):
                 q.mutate(copy=foreign)
+            with pytest.raises(TypeError, match="with `_` or a lambda"):
+                q.select(copy=lambda t, foreign=foreign: foreign)
+            with pytest.raises(TypeError, match="with `_` or a lambda"):
+                q.mutate(copy=lambda t, foreign=foreign: foreign)
 
 
 class TestResultStatusFollowsTheChain:

@@ -374,13 +374,28 @@ def _rebind_query_columns(value: Any, query_op: Any, tbl: Any) -> Any:
     return column if base is node else column.name(node.name)
 
 
-def _resolve_result_value(value: Any, tbl: Any, query_op: Any) -> Any:
+def _resolve_result_value(value: Any, tbl: Any, query_op: Any, source: Any = None) -> Any:
     """Resolve one ``select()``/``mutate()`` value against a compiled result.
 
-    Lambdas, deferreds and plain-ibis expressions all go through
-    ``_resolve_expr`` and its plain-ibis/xorq handling; strings, scalars and
-    selectors pass through to ibis unchanged.
+    Like ibis' own binding, a lambda or deferred is resolved against ``tbl``
+    and what it returns is resolved again, so a value passed directly and
+    one returned by a lambda get the same treatment: columns taken from the
+    query object are rebound to ``tbl``, plain-ibis expressions converted to
+    its flavor, and a lambda that returns a Python bool or a container is
+    refused. Strings, scalars and selectors pass through to ibis unchanged.
     """
+    if _is_deferred(value) or callable(value):
+        resolved = value.resolve(tbl) if _is_deferred(value) else value(tbl)
+        return _resolve_result_value(resolved, tbl, query_op, source=value)
+    if source is not None:
+        _reject_bool_resolution(value, source)
+        if isinstance(value, Mapping | list | tuple):
+            raise TypeError(
+                f"Expression {source!r} returned a {type(value).__name__}; a "
+                "lambda passed to select() or mutate() must return one value. "
+                "Pass the list or dict itself instead, e.g. "
+                "`select({'cust': _.cust, 'big': lambda t: t.revenue > 50})`."
+            )
     return _resolve_expr(_rebind_query_columns(value, query_op, tbl), tbl)
 
 
@@ -388,13 +403,14 @@ def _select_from_result(tbl: Any, query_op: Any, args: tuple, kwargs: dict) -> A
     """``tbl.select(*args, **kwargs)`` with every value resolved first.
 
     Each value goes through ``_resolve_result_value``, like ``mutate()``
-    values. ibis' container forms (a single list, tuple or dict of values)
-    are unpacked first so the values inside them are resolved too.
+    values. ibis' container forms (a single dict, list, tuple or other
+    iterable of values) are unpacked first, by ibis' own rule, so the values
+    inside them are resolved too.
     """
     if len(args) == 1 and isinstance(args[0], dict):
         args, kwargs = (), {**args[0], **kwargs}
-    elif len(args) == 1 and isinstance(args[0], list | tuple):
-        args = tuple(args[0])
+    elif len(args) == 1:
+        args = ibis.util.promote_list(args[0])
     return tbl.select(
         *(_resolve_result_value(v, tbl, query_op) for v in args),
         **{k: _resolve_result_value(v, tbl, query_op) for k, v in kwargs.items()},
