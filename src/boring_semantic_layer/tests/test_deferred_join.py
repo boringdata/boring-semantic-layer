@@ -486,7 +486,8 @@ class TestPrefixedFilterOnDeferredTable:
 class TestDeferredJoinTotalsAndInlineReductions:
     """t.all(...) totals and mixed inline reductions work on the deferred-join path (#314)."""
 
-    def test_deferred_join_inline_all_totals_and_mixed_reduction(self, con):
+    @pytest.fixture(scope="class")
+    def tables_314(self, con):
         users_tbl = con.create_table(
             "dj_users_314",
             pd.DataFrame(
@@ -499,47 +500,125 @@ class TestDeferredJoinTotalsAndInlineReductions:
         )
         cc_tbl = con.create_table(
             "dj_cc_314",
-            pd.DataFrame({"cc_id": [101, 102], "cc_name": ["Engineering", "Marketing"]}),
+            pd.DataFrame(
+                {
+                    "cc_id": [101, 102],
+                    "cc_name": ["Engineering", "Marketing"],
+                    "budget": [1000, 5000],
+                }
+            ),
+        )
+        return users_tbl, cc_tbl
+
+    @pytest.fixture
+    def deferred_calls(self, monkeypatch):
+        """Record each aggregation that compiles through the deferred-join path."""
+        from boring_semantic_layer.ops._core import SemanticAggregateOp
+
+        calls = []
+        original = SemanticAggregateOp._to_untagged_with_deferred_joins
+
+        def spy(self, *args, **kwargs):
+            calls.append(self)
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(SemanticAggregateOp, "_to_untagged_with_deferred_joins", spy)
+        return calls
+
+    @staticmethod
+    def make_joined(tables, with_entity: bool):
+        users_tbl, cc_tbl = tables
+        users = (
+            to_semantic_table(users_tbl, name="users")
+            .with_dimensions(
+                user_id=Dimension(expr=lambda t: t.user_id, is_entity=True),
+                cost_center_id=lambda t: t.cost_center_id,
+            )
+            .with_measures(
+                login_count=lambda t: t.count(),
+            )
+            .with_measures(
+                login_share=lambda t: t.login_count / t.all(t.login_count),
+                inline_pct=lambda t: t.amount.sum() / t.all(t.amount.sum()),
+                avg_amt=lambda t: t.amount.sum() / t.login_count,
+            )
+        )
+        cc = to_semantic_table(cc_tbl, name="cost_centers").with_dimensions(
+            cc_id=Dimension(expr=lambda t: t.cc_id, is_entity=with_entity),
+            cc_name=lambda t: t.cc_name,
+        )
+        return users.join_one(cc, on=lambda u, c: u.cost_center_id == c.cc_id)
+
+    @staticmethod
+    def run(model, *aggs, **inline_aggs):
+        # Grouping by the join key pins the entity grain, which deferral needs.
+        keys = ("users.cost_center_id", "cost_centers.cc_name")
+        return (
+            model.group_by(*keys)
+            .aggregate(*aggs, **inline_aggs)
+            .execute()
+            .sort_values(list(keys))
+            .reset_index(drop=True)
         )
 
-        def make_joined(with_entity: bool):
+    def test_deferred_join_inline_all_totals_and_mixed_reduction(self, tables_314, deferred_calls):
+        aggs = ("users.login_share", "users.inline_pct", "users.avg_amt")
+        deferred_df = self.run(self.make_joined(tables_314, with_entity=True), *aggs)
+        assert deferred_calls, "expected the is_entity join to compile through the deferred path"
+
+        deferred_calls.clear()
+        standard_df = self.run(self.make_joined(tables_314, with_entity=False), *aggs)
+        assert not deferred_calls
+
+        pd.testing.assert_frame_equal(deferred_df, standard_df)
+        # cost center 101: amounts 10+20+50 over 3 rows; 102: 30+40 over 2 rows.
+        assert deferred_df["users.login_share"].tolist() == pytest.approx([0.6, 0.4])
+        assert deferred_df["users.inline_pct"].tolist() == pytest.approx([80 / 150, 70 / 150])
+        assert deferred_df["users.avg_amt"].tolist() == pytest.approx([80 / 3, 35.0])
+
+    def test_inline_aggregate_over_dimension_table_column_is_not_deferred(
+        self, tables_314, deferred_calls
+    ):
+        """Deferral drops the dimension table, so an aggregate reading its columns can't defer."""
+
+        def budget_total(t):
+            return t.budget.sum()
+
+        entity_df = self.run(
+            self.make_joined(tables_314, with_entity=True), budget_total=budget_total
+        )
+        assert not deferred_calls
+        standard_df = self.run(
+            self.make_joined(tables_314, with_entity=False), budget_total=budget_total
+        )
+        pd.testing.assert_frame_equal(entity_df, standard_df)
+
+    def test_calc_on_dimension_table_measure_is_not_deferred(self, tables_314, deferred_calls):
+        """A joined-model calc that depends on a dimension-table measure can't defer."""
+        users_tbl, cc_tbl = tables_314
+
+        def make(with_entity: bool):
+            # No entity dim on users: with entity dims and measures on both
+            # sides the join is upgraded to join_many and never considered
+            # for deferral.
             users = (
                 to_semantic_table(users_tbl, name="users")
+                .with_dimensions(cost_center_id=lambda t: t.cost_center_id)
+                .with_measures(total=lambda t: t.amount.sum())
+            )
+            cc = (
+                to_semantic_table(cc_tbl, name="cost_centers")
                 .with_dimensions(
-                    user_id=Dimension(expr=lambda t: t.user_id, is_entity=True),
-                    cost_center_id=lambda t: t.cost_center_id,
+                    cc_id=Dimension(expr=lambda t: t.cc_id, is_entity=with_entity),
+                    cc_name=lambda t: t.cc_name,
                 )
-                .with_measures(
-                    login_count=lambda t: t.count(),
-                )
-                .with_measures(
-                    login_share=lambda t: t.login_count / t.all(t.login_count),
-                    inline_pct=lambda t: t.amount.sum() / t.all(t.amount.sum()),
-                    avg_amt=lambda t: t.amount.sum() / t.login_count,
-                )
+                .with_measures(budget_sum=lambda t: t.budget.sum())
             )
-            cc = to_semantic_table(cc_tbl, name="cost_centers").with_dimensions(
-                cc_id=Dimension(expr=lambda t: t.cc_id, is_entity=with_entity),
-                cc_name=lambda t: t.cc_name,
+            return users.join_one(cc, on=lambda u, c: u.cost_center_id == c.cc_id).with_measures(
+                per_budget=lambda t: t["users.total"] / t["cost_centers.budget_sum"]
             )
-            return users.join_one(cc, on=lambda u, c: u.cost_center_id == c.cc_id)
 
-        deferred_df = (
-            make_joined(with_entity=True)
-            .group_by("users.user_id", "cost_centers.cc_name")
-            .aggregate("users.login_share", "users.inline_pct", "users.avg_amt")
-            .execute()
-            .sort_values("users.user_id")
-            .reset_index(drop=True)
-        )
-        standard_df = (
-            make_joined(with_entity=False)
-            .group_by("users.user_id", "cost_centers.cc_name")
-            .aggregate("users.login_share", "users.inline_pct", "users.avg_amt")
-            .execute()
-            .sort_values("users.user_id")
-            .reset_index(drop=True)
-        )
-        pd.testing.assert_frame_equal(deferred_df, standard_df)
-        assert deferred_df["users.inline_pct"].sum() == pytest.approx(1.0)
-        assert deferred_df["users.avg_amt"].tolist() == pytest.approx([15.0, 35.0, 50.0])
+        entity_df = self.run(make(with_entity=True), "per_budget")
+        assert not deferred_calls
+        standard_df = self.run(make(with_entity=False), "per_budget")
+        pd.testing.assert_frame_equal(entity_df, standard_df)
