@@ -187,6 +187,14 @@ class TestIndexWithCustomWeights:
         field_names = set(result["fieldName"].unique())
         assert field_names == {"origin", "carrier"}
 
+    def test_index_numeric_dimension_weighted_by_other_column(self, flights_semantic):
+        """A numeric field can be weighted by a measure over another column."""
+        model = flights_semantic.with_dimensions(flight_id=lambda t: t.flight_id)
+        result = model.index("flight_id", by="total_distance").execute()
+
+        assert result["fieldValue"].tolist() == ["1 to 30"]
+        assert result["weight"].tolist() == [16391 * 3]
+
 
 class TestIndexWithSampling:
     """Tests for index() with sampling."""
@@ -352,6 +360,20 @@ class TestIndexEdgeCases:
         pytest.skip(
             "DuckDB doesn't support creating tables with NULL typed columns from empty DataFrames"
         )
+
+    def test_index_no_matching_field_keeps_schema(self, flights_semantic):
+        """A selector naming no field returns an empty result with the index schema."""
+        result = flights_semantic.index(lambda t: t.carrier.name("not_a_field")).execute()
+
+        assert len(result) == 0
+        assert list(result.columns) == [
+            "fieldName",
+            "fieldPath",
+            "fieldType",
+            "fieldValue",
+            "weight",
+        ]
+        assert str(result["weight"].dtype) == "int64"
 
     def test_index_single_value(self, con):
         """Test index on dimension with single unique value."""
