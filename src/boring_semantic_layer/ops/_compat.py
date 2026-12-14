@@ -434,14 +434,19 @@ def _bind_nest_specs(aggs, target, seen: _Seen):
     child link of the op, so rebinding the aggregate's ``source`` alone would
     leave every nested array reading the original tables.
     """
-    from ._core import NestAggSpec, _unwrap
+    from ._values import _CallableWrapper
 
-    if not any(isinstance(_unwrap(fn), NestAggSpec) for fn in aggs.values()):
+    def nest_spec(fn):
+        spec = fn.unwrap if isinstance(fn, _CallableWrapper) else fn
+        # Matched by name like the ops below: ``_core`` defines it and imports this module.
+        return spec if type(spec).__name__ == "NestAggSpec" else None
+
+    if not any(nest_spec(fn) for fn in aggs.values()):
         return aggs
     bound = {}
     for name, fn in aggs.items():
-        spec = _unwrap(fn)
-        if isinstance(spec, NestAggSpec):
+        spec = nest_spec(fn)
+        if spec is not None:
             # Copy the spec so struct fields, ordering, limit and HAVING carry over.
             fn = copy.copy(spec)
             fn.inner_op = _bind_semantic_op(spec.inner_op, target, seen)
