@@ -452,6 +452,71 @@ def test_bind_mapping_rejects_non_table_value(unbound_orders):
         unbound_orders.bind({"orders": "not_a_table"})
 
 
+def test_bind_rejects_semantic_table_target(unbound_orders):
+    # A semantic table subclasses ibis.Table but has no physical table to bind to.
+    with pytest.raises(TypeError, match="Cannot bind to 'SemanticModel'"):
+        unbound_orders.bind(unbound_orders)
+    with pytest.raises(TypeError, match="must be an ibis or xorq Table"):
+        unbound_orders.bind({"orders": unbound_orders})
+
+
+@pytest.mark.parametrize("target", ["backend", "mapping", "table"])
+@pytest.mark.parametrize(
+    ("ddl", "message"),
+    [
+        (
+            "CREATE TABLE orders (o_id BIGINT, cust VARCHAR, tags VARCHAR[])",
+            r"Cannot bind table 'orders': missing column\(s\) 'amt'",
+        ),
+        (
+            "CREATE TABLE orders (o_id BIGINT, cust VARCHAR, amt VARCHAR, tags VARCHAR[])",
+            r"Cannot bind table 'orders': type mismatch for 'amt' \(expected float64, got string\)",
+        ),
+    ],
+)
+def test_bind_rejects_table_that_does_not_match_declared_schema(
+    unbound_orders, target, ddl, message
+):
+    con = ibis.duckdb.connect(":memory:")
+    con.raw_sql(ddl)
+    bind_to = {
+        "backend": con,
+        "mapping": {"orders": con.table("orders")},
+        "table": con.table("orders"),
+    }[target]
+    q = unbound_orders.group_by("cust").aggregate("revenue")
+    with pytest.raises(ValueError, match=message):
+        unbound_orders.bind(bind_to)
+    with pytest.raises(ValueError, match=message):
+        q.execute(backend=bind_to)
+
+
+def test_bind_tolerates_backend_type_parameters_and_extra_columns():
+    # Width, precision, scale, timezone and nullability vary by backend
+    # (DuckDB's TIMESTAMP is timestamp(6)); only the kind of type must match.
+    model = (
+        to_semantic_table(
+            ibis.table(
+                {"id": "int64", "ts": "timestamp", "price": "decimal", "amt": "float64"},
+                name="events",
+            ),
+            name="events",
+        )
+        .with_dimensions(id=lambda t: t.id, day=lambda t: t.ts.truncate("D"))
+        .with_measures(total=lambda t: t.price.sum(), amt=lambda t: t.amt.sum())
+    )
+    con = ibis.duckdb.connect(":memory:")
+    con.raw_sql(
+        "CREATE TABLE events (id INTEGER NOT NULL, ts TIMESTAMPTZ, price DECIMAL(18, 3), "
+        "amt FLOAT, extra VARCHAR)"
+    )
+    con.raw_sql("INSERT INTO events VALUES (1, '2024-01-01 10:00:00+00', 2.5, 1.5, 'x')")
+    df = model.bind(con).group_by("id").aggregate("total", "amt").execute()
+    assert df["id"].tolist() == [1]
+    assert float(df["total"].iloc[0]) == 2.5
+    assert df["amt"].tolist() == [1.5]
+
+
 def test_bind_compound_expr_flavor_mismatch(monkeypatch):
     from boring_semantic_layer.ops._compat import _bind_table_expr
 

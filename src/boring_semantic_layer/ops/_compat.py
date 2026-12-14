@@ -170,7 +170,10 @@ def _is_plain_or_xorq_table(obj) -> bool:
 
     from .._xorq import Table as XorqTable
 
-    return isinstance(obj, (_plain_ibis.expr.types.Table, XorqTable))
+    if not isinstance(obj, (_plain_ibis.expr.types.Table, XorqTable)):
+        return False
+    # Semantic tables subclass ibis.Table but wrap a Semantic*Op, not a physical table.
+    return not type(obj.op()).__name__.startswith("Semantic")
 
 
 def _leaf_table_op_types() -> tuple[type, ...]:
@@ -184,6 +187,37 @@ def _leaf_table_op_types() -> tuple[type, ...]:
         if cls not in types:
             types.append(cls)
     return tuple(types)
+
+
+def _dtype_family(dtype) -> str:
+    # Backends report one logical type with a different width, precision,
+    # scale, timezone or nullability (DuckDB's TIMESTAMP is ``timestamp(6)``),
+    # so compare the kind of type, not its parameters.
+    if dtype.is_integer():
+        return "integer"
+    if dtype.is_floating():
+        return "floating"
+    return type(dtype).__name__
+
+
+def _check_bound_schema(node, tbl) -> None:
+    """Refuse a table that lacks a column, or changes a column's type, that *node* declares."""
+    expected = node.schema
+    actual = tbl.schema()
+    missing = [name for name in expected.names if name not in actual]
+    mismatched = [
+        f"{name!r} (expected {expected[name]}, got {actual[name]})"
+        for name in expected.names
+        if name in actual and _dtype_family(expected[name]) != _dtype_family(actual[name])
+    ]
+    if not missing and not mismatched:
+        return
+    problems = []
+    if missing:
+        problems.append(f"missing column(s) {', '.join(map(repr, missing))}")
+    if mismatched:
+        problems.append(f"type mismatch for {', '.join(mismatched)}")
+    raise ValueError(f"Cannot bind table {node.name!r}: {'; '.join(problems)}.")
 
 
 def _resolve_table_node(
@@ -210,9 +244,7 @@ def _resolve_table_node(
             tbl = target.table(node.name, database=database)
         else:
             tbl = target.table(node.name)
-        return _ensure_xorq_table(tbl) if convert_to_xorq else tbl
-
-    if isinstance(target, Mapping):
+    elif isinstance(target, Mapping):
         if node.name not in target:
             available = ", ".join(sorted(repr(k) for k in target)) or "none"
             raise KeyError(
@@ -224,21 +256,22 @@ def _resolve_table_node(
                 f"Mapping value for table {node.name!r} must be an ibis or xorq Table, "
                 f"got {type(tbl).__name__!r}."
             )
-        return _ensure_xorq_table(tbl) if convert_to_xorq else tbl
-
-    if _is_plain_or_xorq_table(target):
+    elif _is_plain_or_xorq_table(target):
         if len(seen_names) > 1:
             names = ", ".join(sorted(repr(n) for n in seen_names))
             raise ValueError(
                 f"Cannot bind multi-table expression ({names}) to a single Table; "
                 "pass a backend or a Mapping[str, Table] instead."
             )
-        return _ensure_xorq_table(target) if convert_to_xorq else target
+        tbl = target
+    else:
+        raise TypeError(
+            f"Cannot bind to {type(target).__name__!r}; "
+            "expected a backend with .table(), a Mapping[str, Table], or a Table."
+        )
 
-    raise TypeError(
-        f"Cannot bind to {type(target).__name__!r}; "
-        "expected a backend with .table(), a Mapping[str, Table], or a Table."
-    )
+    _check_bound_schema(node, tbl)
+    return _ensure_xorq_table(tbl) if convert_to_xorq else tbl
 
 
 def _bind_table_expr(table, target, _seen_names: set[str] | None = None):
