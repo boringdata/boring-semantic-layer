@@ -637,6 +637,25 @@ def apply_calc_measures(
     return real_agg_tbl
 
 
+def _carry_constant_total_col(col_expr):
+    """Aggregate a constant-per-row windowed-totals column across GROUP BY.
+
+    Uses ``min()`` (or ``any()`` for booleans, since Postgres lacks
+    ``MIN(boolean)``) instead of ``arbitrary()``, which Ibis compiles to
+    ``FIRST(...)`` on Postgres where that function does not exist (#281).
+    Falls back to ``arbitrary()`` only for non-orderable types.
+    """
+    try:
+        if col_expr.type().is_boolean():
+            return col_expr.any()
+    except Exception:
+        pass
+    try:
+        return col_expr.min()
+    except Exception:
+        return col_expr.arbitrary()
+
+
 def attach_windowed_totals(
     base_tbl,
     agg_specs: dict[str, Any],
@@ -651,16 +670,17 @@ def attach_windowed_totals(
     ``base.distance.mean()``), wrap it in ``.over(window())`` to produce
     a window function over the entire base, and add the result as a
     new column ``f"{totals_prefix}{name}"``. Returns the mutated base
-    table plus a dict of arbitrary-aggregator specs that callers should
-    add to their per-group aggregation so the totals propagate as
+    table plus a dict of constant-carrying aggregator specs that callers
+    should add to their per-group aggregation so the totals propagate as
     ordinary columns on the result.
 
     This expresses "ungrouped aggregate alongside a grouped one" as a
     single-pass query: the totals are computed once via window function,
     broadcast to every base row, and surface as a per-group column via
-    ``arbitrary()`` in the aggregation. No cross-join, no shared-ancestor
-    collapse, compiles to SQL on every backend that supports window
-    functions.
+    ``min()`` (or ``any()`` for booleans) in the aggregation. No
+    cross-join, no shared-ancestor collapse, compiles to standard SQL on
+    every backend that supports window functions (including Postgres,
+    where ``arbitrary()`` would emit unsupported ``FIRST(...)``).
 
     Returns
     -------
@@ -668,7 +688,7 @@ def attach_windowed_totals(
         - ``new_base_tbl`` carries the original columns plus
           ``__bsl_totals__<name>`` for each requested measure.
         - ``totals_arbitrary_specs[col]`` is an agg-spec callable that
-          wraps ``t[col].arbitrary()``.
+          carries ``t[col]`` across ``GROUP BY`` via ``min()`` / ``any()``.
     """
     new_base = base_tbl
     arbitrary_specs: dict[str, Any] = {}
@@ -693,7 +713,7 @@ def attach_windowed_totals(
             ) from exc
         col = f"{totals_prefix}{name}"
         new_base = new_base.mutate(**{col: windowed})
-        arbitrary_specs[col] = lambda t, _c=col: t[_c].arbitrary()
+        arbitrary_specs[col] = lambda t, _c=col: _carry_constant_total_col(t[_c])
     return new_base, arbitrary_specs
 
 

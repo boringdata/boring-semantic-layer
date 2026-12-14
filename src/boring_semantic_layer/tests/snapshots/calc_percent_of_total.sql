@@ -6,7 +6,7 @@ FROM (
   SELECT
     "t2"."region",
     SUM("t2"."amount") AS "revenue",
-    ANY_VALUE("t2"."__bsl_totals__revenue") AS "__bsl_totals__revenue"
+    MIN("t2"."__bsl_totals__revenue") AS "__bsl_totals__revenue"
   FROM (
     SELECT
       "t1"."order_id",
