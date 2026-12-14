@@ -237,9 +237,12 @@ class _RootLexicalScope:
             local_name = name.split(".", 1)[1]
 
         if self._resolving:
+            # Raw columns win over same-named dimensions, as on a single
+            # model: ``big = t.revenue * 5`` reads the raw ``revenue`` even
+            # when a ``revenue`` dimension redefines it.
+            if local_name in self._raw_columns:
+                return self._get_raw_column(local_name)
             if local_name in self._resolving:
-                if local_name == self._resolving[-1] and local_name in self._raw_columns:
-                    return self._get_raw_column(local_name)
                 cycle = " -> ".join([*self._resolving, local_name])
                 raise ValueError(f"Circular dimension dependency detected: {cycle}")
             if local_name in self._blocked_dims:
@@ -248,8 +251,6 @@ class _RootLexicalScope:
                 raise AttributeError(f"'Table' object has no attribute {name!r}")
             if local_name in self._root_dims:
                 return self._resolve_dim(local_name)
-            if local_name in self._raw_columns:
-                return self._get_raw_column(local_name)
         else:
             if local_name in self._raw_columns:
                 return self._get_raw_column(local_name)

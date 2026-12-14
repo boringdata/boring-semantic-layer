@@ -302,7 +302,9 @@ def test_joined_ownership_and_foreign_raw_column_isolation():
     )
     joined = sales.join_one(categories, on="id")
 
-    # 1. Both models declare revenue & big; each measure reads its own model's chain.
+    # 1. Both models declare revenue & big; each measure reads its own model's
+    # chain. categories.big reads categories' raw revenue column (500/1000), as
+    # it does on the standalone model, not its revenue dimension.
     res = _records(
         joined.group_by("categories.label").aggregate(
             "sales.total_big", "categories.cat_total_big"
@@ -310,8 +312,8 @@ def test_joined_ownership_and_foreign_raw_column_isolation():
         "categories.label",
     )
     assert res == [
-        {"categories.label": "A", "sales.total_big": 300, "categories.cat_total_big": 1500},
-        {"categories.label": "B", "sales.total_big": 800, "categories.cat_total_big": 3000},
+        {"categories.label": "A", "sales.total_big": 300, "categories.cat_total_big": 500},
+        {"categories.label": "B", "sales.total_big": 800, "categories.cat_total_big": 1000},
     ]
 
     # 2. Short-name measure lookup also respects owning model's derived dims.
@@ -320,8 +322,8 @@ def test_joined_ownership_and_foreign_raw_column_isolation():
         "categories.label",
     )
     assert res_short == [
-        {"categories.label": "A", "total_big": 300, "cat_total_big": 1500},
-        {"categories.label": "B", "total_big": 800, "cat_total_big": 3000},
+        {"categories.label": "A", "total_big": 300, "cat_total_big": 500},
+        {"categories.label": "B", "total_big": 800, "cat_total_big": 1000},
     ]
 
     # 3. Grouping by sales.big while categories is NOT pruned still computes sales.big = 300/800.
@@ -333,6 +335,51 @@ def test_joined_ownership_and_foreign_raw_column_isolation():
         {"categories.label": "A", "sales.big": 300, "sales.n": 1},
         {"categories.label": "B", "sales.big": 800, "sales.n": 1},
     ]
+
+
+def test_joined_derived_dim_reads_raw_column_before_same_named_dimension():
+    # A dimension that names both a raw column and a dimension reads the raw
+    # column, on its own and once joined; grouping by it must not break the
+    # join between the pre-aggregated leaf and the grouped keys.
+    categories = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 2], "label": ["A", "B"], "revenue": [100, 200]}),
+            name="categories",
+        )
+        .with_dimensions(
+            label=lambda t: t.label,
+            revenue=lambda t: t.revenue * 3,
+            big=lambda t: t.revenue * 5,
+        )
+        .with_measures(cat_rev=lambda t: t.revenue.sum(), cat_big=lambda t: t.big.sum())
+    )
+    sales = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "amount": [15, 40]}), name="sales"
+    ).with_dimensions(amount=lambda t: t.amount)
+    expected = [
+        {"label": "A", "big": 500, "cat_rev": 100, "cat_big": 500},
+        {"label": "B", "big": 1000, "cat_rev": 200, "cat_big": 1000},
+    ]
+    assert (
+        _records(categories.group_by("label", "big").aggregate("cat_rev", "cat_big"), "label")
+        == expected
+    )
+    for joined in (sales.join_one(categories, on="id"), categories.join_one(sales, on="id")):
+        res = _records(
+            joined.group_by("categories.label", "categories.big").aggregate(
+                "categories.cat_rev", "categories.cat_big"
+            ),
+            "categories.label",
+        )
+        assert res == [
+            {
+                "categories.label": row["label"],
+                "categories.big": row["big"],
+                "categories.cat_rev": row["cat_rev"],
+                "categories.cat_big": row["cat_big"],
+            }
+            for row in expected
+        ]
 
 
 def test_joined_measure_cannot_silently_read_foreign_raw_column():
