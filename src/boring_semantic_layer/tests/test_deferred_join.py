@@ -486,15 +486,19 @@ class TestPrefixedFilterOnDeferredTable:
 class TestDeferredJoinTotalsAndInlineReductions:
     """t.all(...) totals and mixed inline reductions work on the deferred-join path (#314)."""
 
+    # Users 4 and 5 point at cost centers 103 and 104, which don't exist: a
+    # LEFT JOIN gives them NULL cost-center attributes.
+    FK_KEYS = ("users.cost_center_id", "cost_centers.cc_name")
+
     @pytest.fixture(scope="class")
     def tables_314(self, con):
         users_tbl = con.create_table(
             "dj_users_314",
             pd.DataFrame(
                 {
-                    "user_id": [1, 1, 2, 2, 3],
-                    "cost_center_id": [101, 101, 102, 102, 101],
-                    "amount": [10, 20, 30, 40, 50],
+                    "user_id": [1, 1, 2, 2, 3, 4, 5],
+                    "cost_center_id": [101, 101, 102, 102, 101, 103, 104],
+                    "amount": [10, 20, 30, 40, 50, 60, 90],
                 }
             ),
         )
@@ -549,10 +553,8 @@ class TestDeferredJoinTotalsAndInlineReductions:
         )
         return users.join_one(cc, on=lambda u, c: u.cost_center_id == c.cc_id)
 
-    @staticmethod
-    def run(model, *aggs, **inline_aggs):
-        # Grouping by the join key pins the entity grain, which deferral needs.
-        keys = ("users.cost_center_id", "cost_centers.cc_name")
+    @classmethod
+    def run(cls, model, *aggs, keys=FK_KEYS, **inline_aggs):
         return (
             model.group_by(*keys)
             .aggregate(*aggs, **inline_aggs)
@@ -571,10 +573,42 @@ class TestDeferredJoinTotalsAndInlineReductions:
         assert not deferred_calls
 
         pd.testing.assert_frame_equal(deferred_df, standard_df)
-        # cost center 101: amounts 10+20+50 over 3 rows; 102: 30+40 over 2 rows.
-        assert deferred_df["users.login_share"].tolist() == pytest.approx([0.6, 0.4])
-        assert deferred_df["users.inline_pct"].tolist() == pytest.approx([80 / 150, 70 / 150])
-        assert deferred_df["users.avg_amt"].tolist() == pytest.approx([80 / 3, 35.0])
+        # Grouped by the foreign key, each unmatched key keeps its own row.
+        # 101: 10+20+50 over 3 rows; 102: 30+40 over 2; 103: 60; 104: 90.
+        # All rows: 7, amounting to 300.
+        assert deferred_df["users.cost_center_id"].tolist() == [101, 102, 103, 104]
+        assert deferred_df["users.login_share"].tolist() == pytest.approx(
+            [3 / 7, 2 / 7, 1 / 7, 1 / 7]
+        )
+        assert deferred_df["users.inline_pct"].tolist() == pytest.approx(
+            [80 / 300, 70 / 300, 60 / 300, 90 / 300]
+        )
+        assert deferred_df["users.avg_amt"].tolist() == pytest.approx([80 / 3, 35.0, 60.0, 90.0])
+
+    def test_grouping_by_dimension_key_merges_unmatched_keys(self, tables_314, deferred_calls):
+        """Grouping by the dimension table's key must not defer.
+
+        The join gives every unmatched foreign key the same NULL key, so
+        their rows form one group. Aggregating by the foreign key first
+        kept one row per unmatched key, each with its own numbers.
+        """
+        aggs = ("users.login_count", "users.login_share", "users.inline_pct", "users.avg_amt")
+        keys = ("cost_centers.cc_id", "cost_centers.cc_name")
+        entity_df = self.run(self.make_joined(tables_314, with_entity=True), *aggs, keys=keys)
+        assert not deferred_calls
+
+        # 101: 3 rows amounting to 80; 102: 2 rows, 70; NULL: users 4 and 5,
+        # 2 rows amounting to 60+90. All rows: 7, amounting to 300.
+        assert entity_df["cost_centers.cc_name"].tolist() == ["Engineering", "Marketing", None]
+        assert entity_df["users.login_count"].tolist() == [3, 2, 2]
+        assert entity_df["users.login_share"].tolist() == pytest.approx([3 / 7, 2 / 7, 2 / 7])
+        assert entity_df["users.inline_pct"].tolist() == pytest.approx(
+            [80 / 300, 70 / 300, 150 / 300]
+        )
+        assert entity_df["users.avg_amt"].tolist() == pytest.approx([80 / 3, 35.0, 75.0])
+
+        standard_df = self.run(self.make_joined(tables_314, with_entity=False), *aggs, keys=keys)
+        pd.testing.assert_frame_equal(entity_df, standard_df)
 
     def test_inline_aggregate_over_dimension_table_column_is_not_deferred(
         self, tables_314, deferred_calls

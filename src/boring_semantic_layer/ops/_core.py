@@ -2478,6 +2478,36 @@ def _inline_to_base_op(node, leaf_types, target_tbl=None, guard=0):
     return node.__class__(**dict(zip(node.__argnames__, new_args, strict=False)))
 
 
+def _group_keys_pin_column(left, left_tbl, group_by_keys, column: str) -> bool:
+    """Whether a group key is exactly the column ``column`` of ``left_tbl``.
+
+    ``left`` is the semantic node ``left_tbl`` was built from; only its
+    dimensions (and its raw columns) can name a left-side column, so keys
+    of the table being joined never qualify.
+    """
+    left_roots = _find_all_root_models(left)
+    left_dims = _augment_dimensions_with_raw_columns(
+        _merge_fields_with_prefixing(
+            left_roots, lambda r: _get_field_dict(r, "dimensions"), source=left
+        ),
+        group_by_keys,
+        left_roots,
+        left,
+    )
+    for key in group_by_keys:
+        dim = left_dims.get(key)
+        if dim is None:
+            if key == column and column in left_tbl.columns:
+                return True
+            continue
+        try:
+            if _is_direct_physical_field(dim(left_tbl), left_tbl, column):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _find_deferrable_joins(
     join_op,
     group_by_keys: tuple[str, ...],
@@ -2491,6 +2521,7 @@ def _find_deferrable_joins(
     A join is deferrable when:
     - cardinality == "one"
     - Right table has is_entity dims matching the join key
+    - The request groups by the left join key itself
     - No measures from right table are used in the aggregation
     - No filters reference the right table's columns
     """
@@ -2601,23 +2632,16 @@ def _find_deferrable_joins(
         if not deferred_dims:
             return
 
-        # Deferral attaches dim labels to entity-grain rows WITHOUT
-        # re-aggregating, so it is only sound when the requested group keys
-        # already pin the entity grain. Grouping by a coarser attribute
-        # alone (e.g. customers.region) must go through the pre-agg path,
-        # which re-groups correctly; deferring it returns one row per
-        # entity with duplicated dim values.
-        left_key_names = frozenset(left_cols)
-
-        def _key_covers_entity(entity_name):
-            candidates = {entity_name, f"{right_name}.{entity_name}"}
-            for k in group_by_keys:
-                short = k.split(".", 1)[-1]
-                if k in candidates or short == entity_name or short in left_key_names:
-                    return True
-            return False
-
-        if not all(_key_covers_entity(e) for e in entity_dims):
+        # Deferral groups the left side by its join key and attaches the
+        # dimension row afterwards, WITHOUT re-aggregating. That equals
+        # grouping the joined rows only when the request groups by the left
+        # join key itself. Grouping by a coarser attribute (e.g.
+        # customers.region) would return one row per key with duplicated
+        # labels; grouping by the right table's key would keep unmatched
+        # keys apart where the join merges them into one NULL group.
+        if not all(
+            _group_keys_pin_column(node.left, left_tbl, group_by_keys, c) for c in left_cols
+        ):
             return
 
         deferrable.append(
