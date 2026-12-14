@@ -428,11 +428,11 @@ class SemanticTable(ir.Table):
 
         On a semantic model definition, derivations register as row-grain
         dimensions (ADR 0001). On a post-aggregate or post-index query
-        result wrapper (e.g. after ``filter()``, ``order_by()``, ``limit()``),
-        derivations are applied directly to the compiled Ibis table and
-        return a plain ``ibis.Table``. A model materialized with
-        ``as_table()`` is a semantic model again and stays on the
-        dimension path.
+        result wrapper (e.g. after ``filter()``, ``order_by()``, ``limit()``)
+        or a join of two results, derivations are applied directly to the
+        compiled Ibis table and return a plain ``ibis.Table``. A model
+        materialized with ``as_table()`` is a semantic model again and
+        stays on the dimension path.
         """
         from .ops import (
             SemanticGroupByOp,
@@ -459,11 +459,12 @@ class SemanticTable(ir.Table):
                 )
             node = getattr(node, "source", None)
 
-        # Only a wrapper over an aggregate or index result drops to ibis. A
-        # materialized as_table() model (where the walk stops at its
-        # SemanticTableOp) executes like a query result, but .mutate() on it
-        # registers dimensions so it can be queried again.
-        if isinstance(node, SemanticAggregateOp | SemanticIndexOp):
+        # Only a wrapper over an aggregate or index result, or over a join of
+        # two results, drops to ibis. A materialized as_table() model (where
+        # the walk stops at its SemanticTableOp) executes like a query
+        # result, but .mutate() on it registers dimensions so it can be
+        # queried again.
+        if not isinstance(node, SemanticTableOp) and _is_query_result(op):
             # Bind every derivation to the input table, as ibis' own
             # mutate does, so the result equals .to_ibis().mutate(...).
             tbl = self.to_ibis()

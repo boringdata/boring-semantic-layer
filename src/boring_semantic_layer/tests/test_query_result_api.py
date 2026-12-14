@@ -337,6 +337,31 @@ class TestResultStatusFollowsTheChain:
             "order_count": [2, 2],
         }
 
+    def test_mutate_on_a_join_of_results_is_row_math(self, orders):
+        revenue = orders.group_by("cust").aggregate("revenue").as_table()
+        counts = orders.group_by("cust").aggregate("order_count").as_table()
+        joined = revenue.join_one(counts, on="cust")
+        for expr, expected in (
+            (joined, [40, 60]),
+            (joined.order_by("cust"), [40, 60]),
+            (joined.filter(lambda t: t.revenue > 50), [60]),
+            (joined.order_by("cust").limit(1), [40]),
+        ):
+            res = expr.mutate(copy=lambda t: t.revenue)
+            assert isinstance(res, xo.Table)
+            assert not isinstance(res, SemanticTable)
+            assert sorted(res.execute()["copy"].tolist()) == expected
+
+    def test_mutate_on_a_join_with_a_definition_stays_semantic(self, orders, people):
+        result = orders.group_by("cust").aggregate("revenue").as_table()
+        mut = result.join_one(people, on="cust").mutate(copy=lambda t: t.cust)
+        assert isinstance(mut, SemanticModel)
+        assert "copy" in mut.dimensions
+        with pytest.raises(QueryError, match="definition, not a query"):
+            mut.execute()
+        df = mut.group_by("copy").aggregate().execute()
+        assert sorted(df["copy"].tolist()) == ["a", "b"]
+
 
 class TestAsTableAndComparePeriods:
     def test_select_on_as_table_from_aggregate_is_query_result(self, orders):
