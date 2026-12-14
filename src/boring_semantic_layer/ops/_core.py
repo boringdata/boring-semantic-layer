@@ -4661,15 +4661,10 @@ def _get_fields_to_index(
     merged_dimensions: dict,
     base_tbl: ir.Table,
 ) -> tuple[str, ...]:
+    # Only ``None`` selects every field (``_resolve_selector`` expands it to all
+    # columns); an explicitly empty selection indexes nothing.
     raw_fields = _resolve_selector(selector, base_tbl, known_fields=merged_dimensions.keys())
-
-    if not raw_fields:
-        result = list(merged_dimensions.keys())
-        result.extend(col for col in base_tbl.columns if col not in result)
-    else:
-        result = [col for col in raw_fields if col in merged_dimensions or col in base_tbl.columns]
-
-    return result
+    return [col for col in raw_fields if col in merged_dimensions or col in base_tbl.columns]
 
 
 class SemanticIndexOp(Relation):

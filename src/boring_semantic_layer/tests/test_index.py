@@ -390,9 +390,14 @@ class TestIndexEdgeCases:
             "DuckDB doesn't support creating tables with NULL typed columns from empty DataFrames"
         )
 
-    def test_index_no_matching_field_keeps_schema(self, flights_semantic):
-        """A selector naming no field returns an empty result with the index schema."""
-        result = flights_semantic.index(lambda t: t.carrier.name("not_a_field")).execute()
+    @pytest.mark.parametrize(
+        "selector",
+        [lambda t: t.carrier.name("not_a_field"), [], lambda t: []],
+        ids=["unknown_alias", "empty_list", "empty_lambda"],
+    )
+    def test_index_no_matching_field_keeps_schema(self, flights_semantic, selector):
+        """A selection naming no field returns an empty result with the index schema."""
+        result = flights_semantic.index(selector).execute()
 
         assert len(result) == 0
         assert list(result.columns) == [

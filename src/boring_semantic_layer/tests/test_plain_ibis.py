@@ -453,6 +453,11 @@ class TestPlainIbisIndex:
         all_idx = model.index().execute()
         assert {"carrier", "distance"} <= set(all_idx["fieldName"])
 
+        for empty_selection in ([], lambda t: []):
+            empty_idx = model.index(empty_selection).execute()
+            assert len(empty_idx) == 0
+            assert str(empty_idx["weight"].dtype) == "int64"
+
     def test_index_join_and_value_column_collision_on_plain_ibis(
         self, plain_ibis_con, flights_table, carriers_table, monkeypatch
     ):
