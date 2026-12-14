@@ -690,3 +690,99 @@ def test_cleared_callable_view_keeps_expression_api(flavored_flights_model):
         assert bound.schema == direct.schema
         assert list(bound.schema.names) == ["carrier", "flight_count"]
     assert sorted(bound.execute()["carrier"]) == ["AA", "DL", "UA"]
+
+
+def _carrier_counts(t):
+    return t.group_by("carrier").aggregate("flight_count")
+
+
+def _always(t):
+    return t.flight_count > 0
+
+
+@pytest.mark.parametrize(
+    ("builder", "rows"),
+    [
+        pytest.param(
+            lambda t: _carrier_counts(t).order_by("carrier").limit(1).limit(2),
+            ["AA"],
+            id="limit-then-limit",
+        ),
+        pytest.param(
+            lambda t: _carrier_counts(t)
+            .order_by("carrier")
+            .limit(1)
+            .order_by(ibis.desc("carrier")),
+            ["AA"],
+            id="order-limit-order",
+        ),
+        pytest.param(
+            lambda t: _carrier_counts(t).order_by("carrier").limit(2, offset=1),
+            ["DL", "UA"],
+            id="limit-with-offset",
+        ),
+        pytest.param(
+            lambda t: _carrier_counts(t).order_by(ibis.desc("flight_count"), "carrier").limit(2),
+            ["AA", "UA"],
+            id="order-limit",
+        ),
+    ],
+)
+def test_callable_view_noop_having_keeps_rows(flights_model, builder, rows):
+    """An always-true having inserts HAVING without reordering the view's steps."""
+    bound = flights_model.with_views(v=builder).view("v")
+    assert sorted(bound.execute()["carrier"]) == rows
+    assert sorted(bound.having(_always).execute()["carrier"]) == rows
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [
+        pytest.param(
+            lambda t: _carrier_counts(t).order_by("carrier").limit(1).limit(2), id="two-limits"
+        ),
+        pytest.param(
+            lambda t: _carrier_counts(t)
+            .order_by("carrier")
+            .limit(1)
+            .order_by(ibis.desc("carrier")),
+            id="order-after-limit",
+        ),
+    ],
+)
+def test_callable_view_override_refuses_ambiguous_chains(flights_model, builder):
+    bound = flights_model.with_views(v=builder).view("v")
+    for refine in (
+        lambda b: b.limit(None),
+        lambda b: b.limit(3),
+        lambda b: b.order_by("carrier"),
+        lambda b: b.refine(order_by=[("carrier", "desc")], limit=None),
+    ):
+        with pytest.raises(QueryError, match="no single trailing"):
+            refine(bound).execute()
+
+
+def test_callable_view_refuses_refinement_below_an_inner_limit(flights_model):
+    """A limit under the view's last step can't take HAVING or overrides faithfully."""
+    bound = flights_model.with_views(
+        v=lambda t: _carrier_counts(t).order_by("carrier").limit(1).filter(_always)
+    ).view("v")
+    assert list(bound.execute()["carrier"]) == ["AA"]
+    for refine in (
+        lambda b: b.having(_always),
+        lambda b: b.limit(None),
+        lambda b: b.order_by("carrier"),
+    ):
+        with pytest.raises(QueryError, match=r"applies a \.limit\(\) before its last step"):
+            refine(bound).execute()
+
+
+def test_callable_view_limit_override_keeps_offset(flights_model):
+    bound = flights_model.with_views(
+        v=lambda t: _carrier_counts(t).order_by("carrier").limit(1, offset=1)
+    ).view("v")
+    assert list(bound.execute()["carrier"]) == ["DL"]
+    assert list(bound.limit(2).execute()["carrier"]) == ["DL", "UA"]
+    assert list(bound.order_by(("carrier", "desc")).execute()["carrier"]) == ["DL"]
+    with pytest.raises(QueryError, match="an offset needs a limit"):
+        bound.limit(None).execute()

@@ -13,6 +13,7 @@ from ibis.common.collections import FrozenDict
 from .errors import DefinitionError, QueryError
 from .nested_compile import get_ibis_module
 from .ops import (
+    SemanticAggregateOp,
     SemanticLimitOp,
     SemanticOrderByOp,
     _CallableWrapper,
@@ -322,6 +323,50 @@ def _all_simple_order_keys(keys: Sequence[Any]) -> bool:
     )
 
 
+def _step_name(op: Any) -> str:
+    return ".limit()" if isinstance(op, SemanticLimitOp) else ".order_by()"
+
+
+def _limit_below(op: Any) -> Any:
+    """Return the first SemanticLimitOp between ``op`` and its aggregation, if any."""
+    while op is not None and not isinstance(op, SemanticAggregateOp):
+        if isinstance(op, SemanticLimitOp):
+            return op
+        op = getattr(op, "source", None)
+    return None
+
+
+def _check_refinable_chain(name: str, base: Any, chain: Sequence[Any], overrides: bool) -> None:
+    """Refuse refinements a callable view's chain can't take without changing its rows.
+
+    HAVING goes right below the trailing order_by/limit steps, so a limit
+    under them (e.g. ``.limit(5).mutate(...)``) would filter after the limit.
+    An order_by/limit override replaces the trailing steps, which is faithful
+    only when they read ``.order_by(...)* .limit(n)?``.
+    """
+    if _limit_below(base) is not None:
+        raise QueryError(
+            f"Cannot refine callable view {name!r} with having, order_by or limit: "
+            "it applies a .limit() before its last step, so the refinement would act "
+            "on the limited rows. End the callable with its .order_by(...).limit(...)."
+        )
+    limits = [i for i, step in enumerate(chain) if isinstance(step, SemanticLimitOp)]
+    if overrides and (len(limits) > 1 or (limits and limits[0] != len(chain) - 1)):
+        steps = "".join(_step_name(step) for step in chain)
+        raise QueryError(
+            f"Cannot override order_by or limit on callable view {name!r}: it ends "
+            f"with {steps}, which has no single trailing .order_by(...).limit(n) to "
+            "replace. End the callable with at most one .limit(), after its .order_by()."
+        )
+
+
+def _replay_step(expr: Any, step: Any) -> Any:
+    """Re-apply a peeled order_by/limit step to ``expr``."""
+    if isinstance(step, SemanticLimitOp):
+        return expr.limit(step.n, offset=step.offset)
+    return expr.order_by(*(_unwrap(k) for k in step.keys))
+
+
 @frozen(slots=True)
 class BoundSemanticView:
     """A ``SemanticView`` bound to a ``SemanticTable``, supporting immutable refinement and execution."""
@@ -509,24 +554,18 @@ class BoundSemanticView:
                 else fn_view(filtered_source)
             )
 
-            need_peel = (
-                bool(self._extra_having)
-                or self._order_by_override is not _UNSET
-                or self._limit_override is not _UNSET
-            )
-            if not need_peel:
+            overrides = self._order_by_override is not _UNSET or self._limit_override is not _UNSET
+            if not (self._extra_having or overrides):
                 return res
 
-            saved_orders: list[tuple[Any, ...]] = []
-            saved_limit: tuple[int, int] | None = None
+            # Peel the trailing order_by/limit steps (innermost first), insert
+            # HAVING below them, then rebuild without reordering any step.
+            chain: list[Any] = []
             op = res.op()
             while isinstance(op, (SemanticLimitOp, SemanticOrderByOp)):
-                if isinstance(op, SemanticLimitOp):
-                    if saved_limit is None:
-                        saved_limit = (op.n, op.offset)
-                elif isinstance(op, SemanticOrderByOp):
-                    saved_orders.append(op.keys)
+                chain.insert(0, op)
                 op = op.source
+            _check_refinable_chain(self.name, op, chain, overrides)
             base_expr = self.source._from_op(op)
 
             if self._extra_having:
@@ -542,20 +581,34 @@ class BoundSemanticView:
                     )
                     base_expr = base_expr.filter(h_fn)
 
+            if not overrides:
+                for step in chain:
+                    base_expr = _replay_step(base_expr, step)
+                return base_expr
+
+            # _check_refinable_chain() ensured the chain is order_by* limit?.
+            last_limit = chain[-1] if chain and isinstance(chain[-1], SemanticLimitOp) else None
             if self._order_by_override is not _UNSET:
                 if self._order_by_override:
                     order_keys = [_normalize_order_key_for_op(k) for k in self._order_by_override]
                     base_expr = base_expr.order_by(*order_keys)
             else:
-                for keys in reversed(saved_orders):
-                    base_expr = base_expr.order_by(*(_unwrap(k) for k in keys))
+                for step in chain:
+                    if isinstance(step, SemanticOrderByOp):
+                        base_expr = _replay_step(base_expr, step)
 
-            if self._limit_override is not _UNSET:
-                if self._limit_override is not None:
-                    base_expr = base_expr.limit(self._limit_override)
-            elif saved_limit is not None:
-                n, offset = saved_limit
-                base_expr = base_expr.limit(n, offset=offset)
+            if self._limit_override is _UNSET:
+                if last_limit is not None:
+                    base_expr = _replay_step(base_expr, last_limit)
+            elif self._limit_override is not None:
+                offset = last_limit.offset if last_limit is not None else 0
+                base_expr = base_expr.limit(self._limit_override, offset=offset)
+            elif last_limit is not None and last_limit.offset:
+                raise QueryError(
+                    f"Cannot clear the limit of callable view {self.name!r}: it ends with "
+                    f".limit({last_limit.n}, offset={last_limit.offset}), and an offset "
+                    "needs a limit. Pass a row count to .limit() instead."
+                )
 
             return base_expr
 
