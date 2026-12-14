@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from boring_semantic_layer._xorq import HAS_XORQ
 from boring_semantic_layer.profile import (
     ProfileError,
     get_connection,
@@ -303,8 +304,8 @@ class TestPlainIbisFallback:
         assert con is fake_con
         assert captured == {"project_id": "my-gcp-project", "dataset_id": "analytics"}
 
-    def test_unhashable_kwargs_fall_back_to_plain_ibis(self, monkeypatch):
-        """List/dict profile kwargs (unhashable for XorqProfile) fall back to plain ibis."""
+    def test_list_kwargs_reach_plain_ibis_unchanged(self, monkeypatch):
+        """List profile kwargs reach plain ibis connect() unchanged on fallback."""
         import types
 
         import ibis
@@ -328,13 +329,19 @@ class TestPlainIbisFallback:
         assert con is fake_con
         assert captured["scopes"] == ["https://www.googleapis.com/auth/bigquery"]
 
+    @pytest.mark.skipif(not HAS_XORQ, reason="requires xorq")
+    def test_list_kwargs_stay_on_xorq_for_supported_backend(self):
+        """xorq accepts list kwargs for a backend it ships, so there is no fallback."""
+        con = get_connection({"type": "duckdb", "database": ":memory:", "extensions": ["json"]})
+        assert type(con).__module__.startswith("xorq.")
+
     def test_unknown_backend_in_both_xorq_and_ibis_raises_profile_error(self):
         """A backend unknown to both xorq and plain ibis still raises ProfileError."""
         with pytest.raises(ProfileError, match="Unknown backend type"):
             get_connection({"type": "totally_nonexistent_backend_xyz"})
 
-    def test_non_unknown_backend_value_error_in_get_con_is_not_swallowed(self, monkeypatch):
-        """A ValueError from xorq_profile.get_con() unrelated to Unknown backend must propagate."""
+    def test_value_error_in_get_con_is_not_swallowed(self, monkeypatch):
+        """A ValueError from xorq_profile.get_con() (e.g. bad options) must propagate."""
         from boring_semantic_layer import profile as profile_mod
 
         class _FakeXorqProfile:

@@ -169,24 +169,19 @@ def _create_connection_from_config(config: dict) -> BaseBackend:
 
     if HAS_XORQ:
         # Try xorq first (handles env var substitution automatically).
-        # Fall back to plain ibis when xorq rejects the backend name
-        # (ValueError/AssertionError) or unhashable backend kwargs (TypeError).
-        xorq_profile = None
+        # XorqProfile raises ValueError for a backend xorq does not ship
+        # (e.g. BigQuery): fall back to plain ibis. Errors from get_con()
+        # itself (bad options, failed connection) propagate.
         try:
             kwargs_tuple = tuple(sorted((k, v) for k, v in config.items() if k != "type"))
             xorq_profile = XorqProfile(con_name=conn_type, kwargs_tuple=kwargs_tuple)
-        except (AssertionError, ValueError, TypeError):
+        except (AssertionError, ValueError):
             connection = _connect_plain_ibis(ibis, config, conn_type)
         else:
             try:
                 connection = xorq_profile.get_con()
             except AssertionError:
                 connection = _connect_plain_ibis(ibis, config, conn_type)
-            except ValueError as exc:
-                if "Unknown backend" in str(exc):
-                    connection = _connect_plain_ibis(ibis, config, conn_type)
-                else:
-                    raise
     else:
         connection = _connect_plain_ibis(ibis, config, conn_type)
 
