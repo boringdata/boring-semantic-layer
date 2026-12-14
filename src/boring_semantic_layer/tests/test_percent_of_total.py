@@ -40,14 +40,16 @@ def test_percent_of_total_grand_total():
 
 
 def test_all_totals_postgres_avoids_first_aggregate():
-    """Postgres dialect compiles Tier 1 .all(...) totals to OVER () and Tier 2 to MIN(), never FIRST() (#281)."""
+    """Postgres compiles .all(...) totals to MIN() carries or OVER (), never FIRST() (#281).
+
+    A Sum total (Tier 2) is a window over the base rows carried through the
+    GROUP BY with MIN(); a Count total (Tier 1) re-sums the per-group counts
+    with OVER () after the GROUP BY.
+    """
     from boring_semantic_layer import from_config
     from boring_semantic_layer._xorq import ibis as xibis
 
-    tbl = ibis.table(
-        {"phase": "string", "target_cells": "int64", "user_id": "string"},
-        name="target_phase_cells",
-    )
+    tbl = ibis.table({"phase": "string", "target_cells": "int64"}, name="target_phase_cells")
     models = from_config(
         {
             "target_phase_cells": {
@@ -55,32 +57,32 @@ def test_all_totals_postgres_avoids_first_aggregate():
                 "dimensions": {"phase": "_.phase"},
                 "measures": {
                     "target_cells": "_.target_cells.sum()",
-                    "unique_users": "_.user_id.nunique()",
+                    "phase_rows": "_.count()",
                 },
                 "calculated_measures": {
                     "pct_of_all_target_cells": "_.target_cells / _.all(_.target_cells) * 100",
-                    "pct_of_all_users": "_.unique_users / _.all(_.unique_users) * 100",
+                    "pct_of_all_rows": "_.phase_rows / _.all(_.phase_rows) * 100",
                 },
             }
         },
         tables={"target_phase_cells": tbl},
     )
-    # Tier 1 (Sum): post-agg SUM(...) OVER (), no MIN() and no FIRST()
-    q_tier1 = models["target_phase_cells"].query(
+    # Tier 2 (Sum): pre-agg SUM(...) OVER () carried via MIN(), never FIRST()
+    q_tier2 = models["target_phase_cells"].query(
         dimensions=("phase",), measures=("pct_of_all_target_cells",)
+    )
+    sql_tier2 = xibis.to_sql(q_tier2.to_untagged(), dialect="postgres")
+    assert "FIRST(" not in sql_tier2.upper()
+    assert "MIN(" in sql_tier2.upper()
+
+    # Tier 1 (Count): post-agg SUM(...) OVER (), no MIN() and no FIRST()
+    q_tier1 = models["target_phase_cells"].query(
+        dimensions=("phase",), measures=("pct_of_all_rows",)
     )
     sql_tier1 = xibis.to_sql(q_tier1.to_untagged(), dialect="postgres")
     assert "FIRST(" not in sql_tier1.upper()
     assert "MIN(" not in sql_tier1.upper()
     assert "OVER" in sql_tier1.upper()
-
-    # Tier 2 (CountDistinct): pre-agg OVER () carried via MIN(), never FIRST()
-    q_tier2 = models["target_phase_cells"].query(
-        dimensions=("phase",), measures=("pct_of_all_users",)
-    )
-    sql_tier2 = xibis.to_sql(q_tier2.to_untagged(), dialect="postgres")
-    assert "FIRST(" not in sql_tier2.upper()
-    assert "MIN(" in sql_tier2.upper()
 
 
 def test_all_totals_boolean_measure_postgres_uses_bool_or():
@@ -102,7 +104,11 @@ def test_all_totals_boolean_measure_postgres_uses_bool_or():
 
 
 def test_all_totals_decomposable_agg_ops():
-    """Tier 1 post-agg OVER () supports Sum, Count, CountStar, Min, Max, Any, All, and Mean."""
+    """Grouped .all() totals are right for every reduction.
+
+    Count, CountStar, Min, Max, Any and All use post-agg OVER (); Sum and
+    Mean use the pre-agg window.
+    """
     con = ibis.duckdb.connect(":memory:")
     df = pd.DataFrame(
         {
@@ -156,8 +162,6 @@ def test_all_totals_decomposable_agg_ops():
         .order_by("grp")
         .execute()
     )
-    # Hidden __bsl_mean_* columns must be pruned from output.
-    assert not any(c.startswith("__bsl_mean_") for c in out.columns)
     assert not any(c.startswith("__bsl_totals__") for c in out.columns)
 
     assert (out["all_sum"] == 60).all()
@@ -192,7 +196,7 @@ def test_all_totals_nested_idempotent():
 
 
 def test_all_totals_ungrouped():
-    """Ungrouped t.all(t.m) works for both Sum/Count and Mean without OVER()."""
+    """Ungrouped t.all(t.m) equals the measure itself for Sum, Mean and Count."""
     con = ibis.duckdb.connect(":memory:")
     df = pd.DataFrame({"val": [10, 20, 30]})
     tbl = con.create_table("ungrouped_all", df)
@@ -202,15 +206,18 @@ def test_all_totals_ungrouped():
         .with_measures(
             total_val=lambda t: t.val.sum(),
             avg_val=lambda t: t.val.mean(),
+            rows=lambda t: t.count(),
         )
         .with_measures(
             sum_ratio=lambda t: t.total_val / t.all(t.total_val),
             mean_ratio=lambda t: t.avg_val / t.all(t.avg_val),
+            count_ratio=lambda t: t.rows / t.all(t.rows),
         )
     )
-    out = model.aggregate("sum_ratio", "mean_ratio").execute()
+    out = model.aggregate("sum_ratio", "mean_ratio", "count_ratio").execute()
     assert pytest.approx(out["sum_ratio"].iloc[0]) == 1.0
     assert pytest.approx(out["mean_ratio"].iloc[0]) == 1.0
+    assert pytest.approx(out["count_ratio"].iloc[0]) == 1.0
 
 
 def test_all_totals_decimal_mean_keeps_mean_dtype():
@@ -287,44 +294,66 @@ def test_all_totals_integer_division_dialects():
         assert "DOUBLE PRECISION" in sql.upper(), f"Expected float cast in {dialect}: {sql}"
 
 
-def test_all_totals_float_sum_and_mean_do_not_cancel_across_groups():
-    """Grouped float Sum / Mean totals equal SUM / AVG over the base rows.
+def _connect(backend):
+    return ibis.duckdb.connect(":memory:") if backend == "duckdb" else ibis.sqlite.connect()
 
-    Re-summing per-group float subtotals cancels ``1e16 + 1.0`` against
-    ``-1e16`` (total 0, mean 0, shares +-inf), so float totals stay on
-    the pre-aggregation window path.
+
+@pytest.mark.parametrize("backend", ["duckdb", "sqlite"])
+@pytest.mark.parametrize("col_type", ["DOUBLE", "BIGINT"])
+def test_all_totals_sum_and_mean_do_not_cancel_across_groups(backend, col_type):
+    """Grouped Sum / Mean totals equal SUM / AVG over the base rows.
+
+    Re-summing per-group partial sums cancels ``1e16 + 1`` against
+    ``-1e16`` (DOUBLE total 0; a BIGINT mean whose numerator is summed
+    as float64 gives mean 0), turning shares into +-inf or NULL, so Sum
+    and Mean totals stay on the pre-aggregation window path.
     """
-    con = ibis.duckdb.connect(":memory:")
-    con.raw_sql("CREATE TABLE float_cancel (g INTEGER, v DOUBLE)")
-    con.raw_sql("INSERT INTO float_cancel VALUES (1, 1e16), (2, -1e16), (1, 1.0)")
-    [(base_sum, base_avg)] = con.raw_sql("SELECT SUM(v), AVG(v) FROM float_cancel").fetchall()
-    group_sums = dict(con.raw_sql("SELECT g, SUM(v) FROM float_cancel GROUP BY g").fetchall())
-    assert base_sum == 1.0  # the fixture only bites if the base total is not 0
+    con = _connect(backend)
+    con.raw_sql(f"CREATE TABLE cancel (g INTEGER, v {col_type})")
+    con.raw_sql("INSERT INTO cancel VALUES (1, 10000000000000000), (2, -10000000000000000), (1, 1)")
+    [(base_sum, base_avg)] = con.raw_sql("SELECT SUM(v), AVG(v) FROM cancel").fetchall()
+    group_stats = {
+        g: (s_, a_)
+        for g, s_, a_ in con.raw_sql("SELECT g, SUM(v), AVG(v) FROM cancel GROUP BY g").fetchall()
+    }
+    assert base_sum == 1  # the fixture only bites if the base total is not 0
 
     model = (
-        to_semantic_table(con.table("float_cancel"), "float_cancel")
+        to_semantic_table(con.table("cancel"), "cancel")
         .with_dimensions(g=lambda t: t.g)
         .with_measures(v_sum=lambda t: t.v.sum(), v_mean=lambda t: t.v.mean())
         .with_measures(
             all_sum=lambda t: t.all(t.v_sum),
             all_mean=lambda t: t.all(t.v_mean),
             share=lambda t: t.v_sum / t.all(t.v_sum),
+            mean_ratio=lambda t: t.v_mean / t.all(t.v_mean),
         )
     )
-    out = model.group_by("g").aggregate("all_sum", "all_mean", "share").order_by("g").execute()
+    out = (
+        model.group_by("g")
+        .aggregate("all_sum", "all_mean", "share", "mean_ratio")
+        .order_by("g")
+        .execute()
+    )
     assert out["all_sum"].tolist() == [base_sum, base_sum]
     assert out["all_mean"].tolist() == pytest.approx([base_avg, base_avg])
     assert out["share"].tolist() == pytest.approx(
-        [group_sums[1] / base_sum, group_sums[2] / base_sum]
+        [group_stats[1][0] / base_sum, group_stats[2][0] / base_sum]
+    )
+    assert out["mean_ratio"].tolist() == pytest.approx(
+        [group_stats[1][1] / base_avg, group_stats[2][1] / base_avg]
     )
 
 
-def test_all_totals_mean_hidden_columns_keep_user_measures():
-    """Hidden Mean sum/count columns never replace or drop a user measure of the same name."""
-    con = ibis.duckdb.connect(":memory:")
+@pytest.mark.parametrize("backend", ["duckdb", "sqlite"])
+def test_all_totals_mean_hidden_columns_keep_user_measures(backend):
+    """User measures named like internal Mean columns, in any case, never change a Mean total."""
+    con = _connect(backend)
     con.raw_sql("CREATE TABLE mean_collide (g VARCHAR, v BIGINT, keep BOOLEAN)")
     con.raw_sql("INSERT INTO mean_collide VALUES ('a', 1, true), ('a', 2, false), ('b', 3, NULL)")
-    [(kept_avg,)] = con.raw_sql("SELECT AVG(v) FILTER (WHERE keep) FROM mean_collide").fetchall()
+    [(kept_avg, all_avg)] = con.raw_sql(
+        "SELECT AVG(v) FILTER (WHERE keep), AVG(v) FROM mean_collide"
+    ).fetchall()
     per_group = con.raw_sql(
         "SELECT g, MAX(v), MIN(v) FROM mean_collide GROUP BY g ORDER BY g"
     ).fetchall()
@@ -334,25 +363,30 @@ def test_all_totals_mean_hidden_columns_keep_user_measures():
         .with_dimensions(g=lambda t: t.g)
         .with_measures(
             a=lambda t: t.v.mean(where=t.keep),
+            b=lambda t: t.v.mean(),
             __bsl_mean_sum_a=lambda t: t.v.max(),
-            __bsl_mean_cnt_a=lambda t: t.v.min(),
+            __BSL_MEAN_CNT_B=lambda t: t.v.min(),
         )
-        .with_measures(c=lambda t: t["__bsl_mean_sum_a"] + t.all(t.a))
+        .with_measures(
+            c=lambda t: t["__bsl_mean_sum_a"] + t.all(t.a),
+            all_b=lambda t: t.all(t.b),
+        )
     )
     out = (
         model.group_by("g")
-        .aggregate("c", "__bsl_mean_sum_a", "__bsl_mean_cnt_a")
+        .aggregate("c", "all_b", "__bsl_mean_sum_a", "__BSL_MEAN_CNT_B")
         .order_by("g")
         .execute()
     )
     assert out["__bsl_mean_sum_a"].tolist() == [mx for _, mx, _ in per_group]
-    assert out["__bsl_mean_cnt_a"].tolist() == [mn for _, _, mn in per_group]
+    assert out["__BSL_MEAN_CNT_B"].tolist() == [mn for _, _, mn in per_group]
     assert out["c"].tolist() == pytest.approx([mx + kept_avg for _, mx, _ in per_group])
-    assert list(out.columns) == ["g", "c", "__bsl_mean_sum_a", "__bsl_mean_cnt_a"]
+    assert out["all_b"].tolist() == pytest.approx([all_avg, all_avg])
+    assert list(out.columns) == ["g", "c", "all_b", "__bsl_mean_sum_a", "__BSL_MEAN_CNT_B"]
 
 
 def test_all_totals_integer_mean_sqlite_does_not_overflow():
-    """Integer Mean totals sum float64 partials, so SQLite's ``SUM(integer)`` cannot overflow."""
+    """Integer Mean totals use the base-row AVG, so SQLite's ``SUM(integer)`` cannot overflow."""
     con = ibis.sqlite.connect()
     big = 5_000_000_000_000_000_000
     con.raw_sql("CREATE TABLE big_mean (g TEXT, v INTEGER, small INTEGER)")
@@ -373,12 +407,13 @@ def test_all_totals_integer_mean_sqlite_does_not_overflow():
     assert out["all_small"].tolist() == [avg_small, avg_small]
 
 
-def test_all_totals_resummed_integer_totals_keep_bigint_on_postgres():
-    """Re-summed count / int32-sum / Mean-count totals are cast back to BIGINT on Postgres.
+def test_all_totals_resummed_count_totals_keep_bigint_on_postgres():
+    """Re-summed count totals are cast back to BIGINT on Postgres; Sum / Mean are not re-summed.
 
     Postgres types ``SUM(bigint) OVER ()`` as ``numeric``, while ibis keeps
     typing the total as int64, so ``total & 1`` would fail with
-    ``operator does not exist: numeric & integer``.
+    ``operator does not exist: numeric & integer``. Sum and Mean totals
+    are windows over the base rows carried with ``MIN()``.
     """
     import re
 
@@ -388,23 +423,140 @@ def test_all_totals_resummed_integer_totals_keep_bigint_on_postgres():
     model = (
         to_semantic_table(tbl, "int_totals")
         .with_dimensions(g=lambda t: t.g)
-        .with_measures(n=lambda t: t.count(), s=lambda t: t.v.sum(), m=lambda t: t.v.mean())
+        .with_measures(
+            n=lambda t: t.count(),
+            nv=lambda t: t.v.count(),
+            s=lambda t: t.v.sum(),
+            m=lambda t: t.v.mean(),
+        )
         .with_measures(
             all_n=lambda t: t.all(t.n),
+            all_nv=lambda t: t.all(t.nv),
             all_s=lambda t: t.all(t.s),
             all_m=lambda t: t.all(t.m),
         )
     )
-    expr = model.group_by("g").aggregate("all_n", "all_s", "all_m").to_untagged()
+    expr = model.group_by("g").aggregate("all_n", "all_nv", "all_s", "all_m").to_untagged()
     schema = expr.schema()
     assert schema["all_n"].is_int64()
+    assert schema["all_nv"].is_int64()
     assert schema["all_s"].is_int64()
     assert schema["all_m"].is_float64()
 
     sql = " ".join(xibis.to_sql(expr, dialect="postgres").split())
     window = r"OVER \(ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING\)"
-    for col in ("n", "s", "__bsl_mean_cnt_m"):
+    for col in ("n", "nv"):
         cast = rf'CAST\(SUM\("\w+"\."{col}"\) {window} AS BIGINT\)'
         assert re.search(cast, sql), f"no BIGINT cast of the re-summed {col!r}: {sql}"
-    # The Mean numerator is summed as DOUBLE PRECISION, never as an integer.
-    assert re.search(r'SUM\(CAST\("\w+"\."v" AS DOUBLE PRECISION\)\) AS "__bsl_mean_sum_m"', sql)
+    for col, fn in (("s", "SUM"), ("m", "AVG")):
+        assert re.search(rf'{fn}\("\w+"\."v"\) {window} AS "__bsl_totals__{col}"', sql), sql
+        assert re.search(rf'MIN\("\w+"\."__bsl_totals__{col}"\)', sql), sql
+    assert not re.search(r'SUM\("\w+"\."[sm]"\) OVER', sql), sql
+    assert "__bsl_mean" not in sql
+    assert "FIRST(" not in sql.upper()
+
+
+@pytest.mark.parametrize(
+    ("backend", "col_type", "rows"),
+    [
+        # DuckDB widens SUM(BIGINT / UBIGINT) to HUGEINT; a cast back to the
+        # column type would fail with "INT128 ... out of range".
+        ("duckdb", "BIGINT", "(1, 5000000000000000000), (2, 5000000000000000000)"),
+        ("duckdb", "UBIGINT", "(1, 10000000000000000000), (2, 10000000000000000000)"),
+        # SQLite SUM(integer) raises "integer overflow" when per-group sums
+        # are re-summed in group order (B + B) instead of row order.
+        (
+            "sqlite",
+            "INTEGER",
+            "(1, 5000000000000000000), (3, -5000000000000000000), (2, 5000000000000000000)",
+        ),
+    ],
+)
+def test_all_totals_integer_sum_matches_native_sum(backend, col_type, rows):
+    """Grouped integer Sum totals equal the native SUM over the base rows."""
+    con = _connect(backend)
+    con.raw_sql(f"CREATE TABLE big_sum (g INTEGER, v {col_type})")
+    con.raw_sql(f"INSERT INTO big_sum VALUES {rows}")
+    [(native_sum,)] = con.raw_sql("SELECT SUM(v) FROM big_sum").fetchall()
+    group_sums = dict(con.raw_sql("SELECT g, SUM(v) FROM big_sum GROUP BY g").fetchall())
+
+    model = (
+        to_semantic_table(con.table("big_sum"), "big_sum")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(s=lambda t: t.v.sum())
+        .with_measures(all_s=lambda t: t.all(t.s), share=lambda t: t.s / t.all(t.s))
+    )
+    out = model.group_by("g").aggregate("all_s", "share").order_by("g").execute()
+    assert [int(x) for x in out["all_s"]] == [native_sum] * len(group_sums)
+    assert out["share"].tolist() == pytest.approx(
+        [float(group_sums[g]) / float(native_sum) for g in sorted(group_sums)]
+    )
+
+
+def _sql_without_casts(node):
+    """``node``'s SQL with every CAST unwrapped, however deeply nested."""
+    from sqlglot import exp
+
+    node = node.copy()
+    while (cast := node.find(exp.Cast)) is not None:
+        if cast is node:
+            node = cast.this
+        else:
+            cast.replace(cast.this)
+    return node.sql()
+
+
+def _datafusion_module():
+    for name in ("xorq_datafusion", "datafusion"):
+        try:
+            return __import__(name)
+        except ImportError:
+            continue
+    return None
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64", "uint64", "float64", "boolean"])
+def test_all_totals_sum_and_mean_together_compile_without_duplicate_aggregates(dtype):
+    """``all(sum(v))`` and ``all(mean(v))`` together run on DataFusion.
+
+    DataFusion rejects a projection whose aggregates share an unqualified
+    name (``SUM(v)`` next to ``SUM(CAST(v AS DOUBLE))`` are both
+    ``sum(t1.v)``), so no SELECT may repeat an aggregate up to casts.
+    Executes on DataFusion when it is installed.
+    """
+    import pyarrow as pa
+    import sqlglot
+    from sqlglot import exp
+
+    from boring_semantic_layer._xorq import ibis as xibis
+
+    tbl = ibis.table({"g": "int32", "v": dtype}, name="typed")
+    model = (
+        to_semantic_table(tbl, "typed")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(s=lambda t: t.v.sum(), a=lambda t: t.v.mean())
+        .with_measures(all_s=lambda t: t.all(t.s), all_a=lambda t: t.all(t.a))
+    )
+    expr = model.group_by("g").aggregate("all_s", "all_a").order_by("g").to_untagged()
+    sql = str(xibis.to_sql(expr, dialect="datafusion"))
+
+    for select in sqlglot.parse_one(sql, read="postgres").find_all(exp.Select):
+        aggs = [
+            _sql_without_casts(agg)
+            for proj in select.expressions
+            for agg in proj.find_all(exp.AggFunc)
+            if agg.find_ancestor(exp.Select) is select and not agg.find_ancestor(exp.Window)
+        ]
+        assert len(aggs) == len(set(aggs)), f"duplicate aggregates {aggs} in: {sql}"
+
+    df_mod = _datafusion_module()
+    if df_mod is None:
+        return
+    ctx = df_mod.SessionContext()
+    values = [True, False, True, None] if dtype == "boolean" else [1, 2, 6, None]
+    arrow = pa.table({"g": [1, 1, 2, 3], "v": values}, schema=tbl.schema().to_pyarrow())
+    ctx.register_record_batches("typed", [arrow.to_batches()])
+    result = ctx.sql(sql).to_pylist()
+    expected_sum, expected_mean = (2, 2 / 3) if dtype == "boolean" else (9, 3.0)
+    assert [r["all_s"] for r in result] == [expected_sum] * 3
+    assert [r["all_a"] for r in result] == pytest.approx([expected_mean] * 3)

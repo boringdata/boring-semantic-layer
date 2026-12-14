@@ -62,12 +62,6 @@ aggregation; calc-measure compilation rewrites
 ``Field(totals_vt, name)`` references to point at these prefixed
 columns."""
 
-MEAN_SUM_PREFIX = "__bsl_mean_sum_"
-"""Hidden column prefix for decomposed Mean numerator (SUM) specs."""
-
-MEAN_CNT_PREFIX = "__bsl_mean_cnt_"
-"""Hidden column prefix for decomposed Mean denominator (COUNT) specs."""
-
 
 _EMPTY_VT_SCHEMA: dict[str, str] = {"__bsl_unused__": "int64"}
 """Placeholder schema used when a virtual aggregated table would
@@ -139,18 +133,14 @@ def _to_op(x):
     return op() if callable(op) else x
 
 
-def _drop_totals_columns(
-    tbl, totals_prefix: str = TOTALS_PREFIX, hidden_columns: Iterable[str] = ()
-):
-    """Project ``tbl`` to columns that are neither totals nor ``hidden_columns``.
+def _drop_totals_columns(tbl, totals_prefix: str = TOTALS_PREFIX):
+    """Project ``tbl`` to columns that do not carry the totals prefix.
 
-    Used after a calc-measure ``mutate`` so the user-visible result no
-    longer exposes the synthetic totals columns, nor the decomposed Mean
-    columns named in ``hidden_columns`` (dropped by exact name, so a user
-    measure that happens to share their prefix is kept).
+    Used after a calc-measure ``mutate`` on a cross-joined
+    ``real_with_totals`` table so the user-visible result no longer
+    exposes the synthetic totals columns.
     """
-    hidden = frozenset(hidden_columns)
-    return tbl.select([c for c in tbl.columns if not (c.startswith(totals_prefix) or c in hidden)])
+    return tbl.select([c for c in tbl.columns if not c.startswith(totals_prefix)])
 
 
 class IbisCalcScope:
@@ -694,43 +684,29 @@ def _carry_constant_total_col(col_expr):
         ) from exc
 
 
-def _make_mean_sum_spec(fn):
-    """Return an agg-spec producing ``SUM(CAST(arg AS float64), where=...)`` for a Mean spec.
+_POST_AGG_TOTALS_METHODS: dict[type, str] = {
+    cls: method
+    for cls_name, method in (
+        ("Count", "sum"),
+        ("CountStar", "sum"),
+        ("Min", "min"),
+        ("Max", "max"),
+        ("Any", "any"),
+        ("All", "all"),
+    )
+    if (cls := getattr(ibis_ops, cls_name, None)) is not None
+}
+"""Reduction op type → method that turns per-group values into the
+``.all()`` total over the grouped rows (Tier 1).
 
-    The numerator is summed as float64 (the mean is float64 anyway) so
-    re-summing the per-group sums cannot overflow an integer type, as
-    SQLite's ``SUM(integer)`` does where its ``AVG`` would not.
-    """
-
-    def _spec(tbl):
-        op = _to_op(fn(tbl))
-        arg = op.arg.to_expr()
-        if arg.type().is_boolean():
-            arg = arg.cast("int32")
-        return ibis_ops.Sum(_to_op(arg.cast("float64")), where=op.where).to_expr()
-
-    return _spec
-
-
-def _make_mean_cnt_spec(fn):
-    """Return an agg-spec producing ``COUNT(arg, where=...)`` for a Mean spec."""
-
-    def _spec(tbl):
-        op = _to_op(fn(tbl))
-        return ibis_ops.Count(op.arg, where=op.where).to_expr()
-
-    return _spec
-
-
-def _allocate_hidden_name(preferred: str, occupied: set[str]) -> str:
-    """Return ``preferred`` (or ``preferred_2``, ...) not in ``occupied``, and reserve it."""
-    candidate = preferred
-    suffix = 2
-    while candidate in occupied:
-        candidate = f"{preferred}_{suffix}"
-        suffix += 1
-    occupied.add(candidate)
-    return candidate
+Only reductions whose re-aggregation cannot cancel, overflow or change
+type: a re-summed count is a row count (cast back to the count's type,
+which always fits), and min / max / any / all do not depend on order.
+``Sum`` and ``Mean`` are deliberately absent: re-summing partial sums in
+another order or type cancels (``1e16 + 1`` and ``-1e16`` in different
+groups), overflows (SQLite ``SUM(integer)``) or widens past the
+measure's type (DuckDB ``HUGEINT``), so their totals stay on the
+pre-aggregation window path (Tier 2)."""
 
 
 def prepare_totals_specs(
@@ -738,62 +714,34 @@ def prepare_totals_specs(
     regular_specs: dict[str, Any],
     totals_for_base: Iterable[str],
     has_group_by: bool,
-    reserved_names: Iterable[str] = (),
-) -> tuple[dict[str, str | None], dict[str, tuple[str, str]], list[str]]:
+) -> tuple[dict[str, str | None], list[str]]:
     """Partition ``totals_for_base`` into Tier 1 (post-agg) and Tier 2 (pre-agg).
 
-    Tier 1 covers decomposable base measures in ``_WINDOW_REAGG_METHODS``
-    (``Sum``, ``Count``, ``CountStar``, ``Min``, ``Max``, ``Any``, ``All``)
-    plus ``Mean`` (decomposed into hidden ``__bsl_mean_sum_<m>`` and
-    ``__bsl_mean_cnt_<m>`` specs in ``regular_specs`` when grouped). The
-    hidden names avoid ``reserved_names`` and every key of
-    ``regular_specs``; callers drop exactly the names in ``tier1_mean``.
-    Tier 2 covers remaining non-decomposable measures (``Median``,
-    ``Quantile``, ``CountDistinct``, ``StandardDev``, ``Variance``, etc.)
-    which use pre-group-by ``attach_windowed_totals``. Grouped
-    floating-point ``Sum`` and non-integer ``Mean`` totals stay in Tier 2
-    too: re-summing per-group float subtotals can cancel catastrophically
-    (``1e16 + 1`` and ``-1e16`` in different groups sum to ``0``), and
-    SUM / COUNT would turn a decimal mean's total into float64.
+    Tier 1 maps each measure whose reduction is in
+    ``_POST_AGG_TOTALS_METHODS`` (``Count``, ``CountStar``, ``Min``,
+    ``Max``, ``Any``, ``All``) to its re-aggregation method, or to
+    ``None`` when ungrouped (the single aggregated row is the total);
+    :func:`attach_post_agg_totals` attaches those. Tier 2 lists every
+    other measure (``Sum``, ``Mean``, ``Median``, ``CountDistinct``, ...),
+    whose total :func:`attach_windowed_totals` computes over the base
+    rows before ``GROUP BY``.
     """
     tier1_reagg: dict[str, str | None] = {}
-    tier1_mean: dict[str, tuple[str, str]] = {}
     tier2_names: list[str] = []
-    mean_cls = getattr(ibis_ops, "Mean", None)
-    occupied = set(reserved_names) | set(regular_specs)
-
     for name in sorted(totals_for_base):
         if name not in regular_specs:
             continue
         try:
-            agg_expr = regular_specs[name](base_tbl)
-            op = _to_op(agg_expr)
+            op = _to_op(regular_specs[name](base_tbl))
         except Exception:
             tier2_names.append(name)
             continue
-
-        reagg_method = _WINDOW_REAGG_METHODS.get(type(op))
-        if reagg_method is not None:
-            if has_group_by and reagg_method == "sum" and op.dtype.is_floating():
-                tier2_names.append(name)
-            else:
-                tier1_reagg[name] = reagg_method if has_group_by else None
-        elif mean_cls is not None and type(op) is mean_cls:
-            arg_dtype = op.arg.dtype
-            if not has_group_by:
-                tier1_reagg[name] = None
-            elif arg_dtype.is_integer() or arg_dtype.is_boolean():
-                sum_col = _allocate_hidden_name(f"{MEAN_SUM_PREFIX}{name}", occupied)
-                cnt_col = _allocate_hidden_name(f"{MEAN_CNT_PREFIX}{name}", occupied)
-                regular_specs[sum_col] = _make_mean_sum_spec(regular_specs[name])
-                regular_specs[cnt_col] = _make_mean_cnt_spec(regular_specs[name])
-                tier1_mean[name] = (sum_col, cnt_col)
-            else:
-                tier2_names.append(name)
-        else:
+        reagg_method = _POST_AGG_TOTALS_METHODS.get(type(op))
+        if reagg_method is None:
             tier2_names.append(name)
-
-    return tier1_reagg, tier1_mean, tier2_names
+        else:
+            tier1_reagg[name] = reagg_method if has_group_by else None
+    return tier1_reagg, tier2_names
 
 
 def _cast_keeping_sql(expr, dtype):
@@ -808,39 +756,24 @@ def _cast_keeping_sql(expr, dtype):
 def attach_post_agg_totals(
     real_agg_tbl,
     tier1_reagg: dict[str, str | None],
-    tier1_mean: dict[str, tuple[str, str]],
-    has_group_by: bool,
     totals_prefix: str = TOTALS_PREFIX,
 ):
-    """Attach ``__bsl_totals__<m>`` columns via post-agg ``OVER ()`` mutate.
+    """Attach ``__bsl_totals__<m>`` columns for Tier 1 totals.
 
-    A re-summed total is cast back to the measure's type: Postgres widens
+    A measure with a re-aggregation method gets that method ``OVER ()``
+    the grouped rows; one without (ungrouped) reads its own value. A
+    re-summed count is cast back to the count's type: Postgres widens
     ``SUM(bigint)`` to ``numeric`` (DuckDB to ``HUGEINT``) while ibis
-    still types it as the measure's integer type.
+    still types it as the count's integer type.
     """
     mutates: dict[str, Any] = {}
     for name, reagg_method in tier1_reagg.items():
-        col = f"{totals_prefix}{name}"
-        if has_group_by and reagg_method is not None:
-            total = getattr(real_agg_tbl[name], reagg_method)().over(ibis_mod.window())
+        total = real_agg_tbl[name]
+        if reagg_method is not None:
+            total = getattr(total, reagg_method)().over(ibis_mod.window())
             if reagg_method == "sum":
                 total = _cast_keeping_sql(total, real_agg_tbl[name].type())
-            mutates[col] = total
-        else:
-            mutates[col] = real_agg_tbl[name]
-
-    for name, (sum_col, cnt_col) in tier1_mean.items():
-        col = f"{totals_prefix}{name}"
-        if has_group_by:
-            sum_over = real_agg_tbl[sum_col].sum().over(ibis_mod.window())
-            cnt_over = _cast_keeping_sql(
-                real_agg_tbl[cnt_col].sum().over(ibis_mod.window()),
-                real_agg_tbl[cnt_col].type(),
-            ).nullif(0)
-            mutates[col] = sum_over / cnt_over
-        else:
-            mutates[col] = real_agg_tbl[name]
-
+        mutates[f"{totals_prefix}{name}"] = total
     if mutates:
         real_agg_tbl = real_agg_tbl.mutate(**mutates)
     return real_agg_tbl

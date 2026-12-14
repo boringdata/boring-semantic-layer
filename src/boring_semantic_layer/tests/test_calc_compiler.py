@@ -648,33 +648,37 @@ def test_lift_inline_reductions_routes_window_to_totals():
 
 
 def test_prepare_totals_specs_partitions_tier1_and_tier2():
-    """Tier 1 decomposable ops + Mean stay out of Tier 2; non-decomposable ops go to Tier 2."""
-    from boring_semantic_layer.calc_compiler import (
-        MEAN_CNT_PREFIX,
-        MEAN_SUM_PREFIX,
-        prepare_totals_specs,
-    )
+    """Count/Min/Max/Any/All go to Tier 1; Sum, Mean and non-decomposable ops to Tier 2."""
+    from boring_semantic_layer.calc_compiler import prepare_totals_specs
 
     base = xibis.table({"g": "string", "v": "int64", "flag": "boolean"}, "tier_part")
     regular_specs = {
         "v_sum": lambda t: t.v.sum(),
-        "v_cnt": lambda t: t.count(),
-        "v_mean": lambda t: t.v.mean(),
+        "v_rows": lambda t: t.count(),
+        "v_cnt": lambda t: t.v.count(),
+        "v_min": lambda t: t.v.min(),
+        "v_max": lambda t: t.v.max(),
         "v_any": lambda t: t.flag.any(),
+        "v_all": lambda t: t.flag.all(),
+        "v_mean": lambda t: t.v.mean(),
         "v_median": lambda t: t.v.median(),
         "v_nunique": lambda t: t.g.nunique(),
     }
-    tier1_reagg, tier1_mean, tier2_names = prepare_totals_specs(
-        base,
-        regular_specs,
-        ["v_sum", "v_cnt", "v_mean", "v_any", "v_median", "v_nunique"],
-        has_group_by=True,
+    specs_before = dict(regular_specs)
+    tier1_reagg, tier2_names = prepare_totals_specs(
+        base, regular_specs, list(regular_specs), has_group_by=True
     )
-    assert tier1_reagg == {"v_sum": "sum", "v_cnt": "sum", "v_any": "any"}
-    assert tier1_mean == {"v_mean": (f"{MEAN_SUM_PREFIX}v_mean", f"{MEAN_CNT_PREFIX}v_mean")}
-    assert f"{MEAN_SUM_PREFIX}v_mean" in regular_specs
-    assert f"{MEAN_CNT_PREFIX}v_mean" in regular_specs
-    assert set(tier2_names) == {"v_median", "v_nunique"}
+    assert tier1_reagg == {
+        "v_rows": "sum",
+        "v_cnt": "sum",
+        "v_min": "min",
+        "v_max": "max",
+        "v_any": "any",
+        "v_all": "all",
+    }
+    assert set(tier2_names) == {"v_sum", "v_mean", "v_median", "v_nunique"}
+    # No hidden helper specs are added for any measure.
+    assert regular_specs == specs_before
 
 
 @pytest.mark.parametrize(
@@ -727,59 +731,40 @@ def test_ibis_calc_scope_nested_all_is_idempotent():
     assert expr_compound_single.op() == expr_compound_nested.op()
 
 
-def test_prepare_totals_specs_keeps_float_sum_and_non_integer_mean_pre_agg():
-    """Grouped float Sum and float/decimal Mean stay in Tier 2; ungrouped they read the column."""
+@pytest.mark.parametrize("has_group_by", [True, False])
+def test_prepare_totals_specs_keeps_every_sum_and_mean_pre_agg(has_group_by):
+    """Sum and Mean totals of every type stay in Tier 2, grouped or not.
+
+    Re-summing per-group partial sums in another order or type cancels
+    (``1e16 + 1`` and ``-1e16`` in different groups), overflows (SQLite
+    ``SUM(integer)``) or widens past the measure's type (DuckDB
+    ``HUGEINT``), so only order- and type-safe reductions are Tier 1.
+    Ungrouped, a Tier 1 total reads the measure itself (method ``None``).
+    """
     from boring_semantic_layer.calc_compiler import prepare_totals_specs
 
     base = xibis.table(
-        {"g": "string", "i": "int64", "f": "float64", "d": "decimal(10, 2)"}, "tier_float"
+        {
+            "g": "string",
+            "i": "int64",
+            "u": "uint64",
+            "f": "float64",
+            "d": "decimal(10, 2)",
+            "b": "boolean",
+        },
+        "tier_types",
     )
-
-    def specs():
-        return {
-            "i_sum": lambda t: t.i.sum(),
-            "d_sum": lambda t: t.d.sum(),
-            "f_sum": lambda t: t.f.sum(),
-            "f_min": lambda t: t.f.min(),
-            "f_mean": lambda t: t.f.mean(),
-            "d_mean": lambda t: t.d.mean(),
-        }
-
-    grouped_specs = specs()
-    tier1_reagg, tier1_mean, tier2_names = prepare_totals_specs(
-        base, grouped_specs, list(grouped_specs), has_group_by=True
+    sum_mean = {
+        f"{col}_{agg}": (lambda t, _c=col, _a=agg: getattr(t[_c], _a)())
+        for col in ("i", "u", "f", "d", "b")
+        for agg in ("sum", "mean")
+    }
+    regular_specs = {**sum_mean, "f_min": lambda t: t.f.min(), "rows": lambda t: t.count()}
+    tier1_reagg, tier2_names = prepare_totals_specs(
+        base, regular_specs, list(regular_specs), has_group_by=has_group_by
     )
-    assert tier1_reagg == {"i_sum": "sum", "d_sum": "sum", "f_min": "min"}
-    assert tier1_mean == {}
-    assert set(tier2_names) == {"f_sum", "f_mean", "d_mean"}
-
-    ungrouped_specs = specs()
-    tier1_reagg, tier1_mean, tier2_names = prepare_totals_specs(
-        base, ungrouped_specs, list(ungrouped_specs), has_group_by=False
-    )
-    assert tier1_reagg == dict.fromkeys(ungrouped_specs)
-    assert tier1_mean == {}
-    assert tier2_names == []
-
-
-def test_prepare_totals_specs_hidden_mean_names_avoid_reserved_names():
-    """Decomposed Mean columns get fresh names instead of replacing a user spec."""
-    from boring_semantic_layer.calc_compiler import prepare_totals_specs
-
-    base = xibis.table({"g": "string", "v": "int64"}, "tier_names")
-
-    def user_spec(t):
-        return t.v.max()
-
-    regular_specs = {"m": lambda t: t.v.mean(), "__bsl_mean_sum_m": user_spec}
-    _, tier1_mean, _ = prepare_totals_specs(
-        base,
-        regular_specs,
-        ["m"],
-        has_group_by=True,
-        reserved_names={"__bsl_mean_cnt_m", "__bsl_mean_sum_m_2"},
-    )
-    sum_col, cnt_col = tier1_mean["m"]
-    assert (sum_col, cnt_col) == ("__bsl_mean_sum_m_3", "__bsl_mean_cnt_m_2")
-    assert regular_specs["__bsl_mean_sum_m"] is user_spec
-    assert {sum_col, cnt_col} <= set(regular_specs)
+    assert set(tier2_names) == set(sum_mean)
+    if has_group_by:
+        assert tier1_reagg == {"f_min": "min", "rows": "sum"}
+    else:
+        assert tier1_reagg == {"f_min": None, "rows": None}

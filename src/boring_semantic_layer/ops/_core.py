@@ -1800,15 +1800,15 @@ def _compile_aggregation(
             regular_specs[name] = fn
 
     # --- Attach totals (Tier 1 post-agg OVER(), Tier 2 pre-agg) ------
-    # Tier 1: decomposable base measures (Sum, Count, CountStar, Min,
-    # Max, Any, All, plus an integer Mean decomposed into hidden
-    # sum/count) are re-aggregated post-GROUP BY via ``OVER ()`` (or read
-    # directly when ungrouped).
-    # Tier 2: non-decomposable measures (Median, Quantile, CountDistinct,
-    # StandardDev, Variance, etc.), and grouped float Sum / non-integer
-    # Mean (re-summing float subtotals can cancel), compute the window
-    # function over the base before GROUP BY and carry it through via
-    # ``min()`` / ``any()``.
+    # Tier 1: Count, CountStar, Min, Max, Any and All base measures are
+    # re-aggregated post-GROUP BY via ``OVER ()`` (or read directly when
+    # ungrouped); re-aggregating them cannot cancel, overflow or change
+    # type.
+    # Tier 2: every other measure (Sum, Mean, Median, Quantile,
+    # CountDistinct, StandardDev, Variance, etc.) computes the window
+    # function over the base before GROUP BY and carries it through via
+    # ``min()`` / ``any()``: re-summing per-group Sum / Mean partials in
+    # another order or type can cancel, overflow or widen the type.
     #
     # Calc-of-calc-AllOf (an AllOf-using calc that references a calc,
     # not a base measure — e.g. ``t.all(t.avg_distance)`` where
@@ -1818,7 +1818,6 @@ def _compile_aggregation(
     # value via :func:`attach_calc_totals`.
     totals_carry_specs: dict[str, Callable] = {}
     tier1_reagg: dict[str, str | None] = {}
-    tier1_mean: dict[str, tuple[str, str]] = {}
     if needs_totals and regular_specs and not nested_marker_specs:
         totals_for_base: set[str] = set()
         # Transitive expansion: for AllOf-using calcs, follow calc deps
@@ -1847,18 +1846,8 @@ def _compile_aggregation(
                     work.append(d)
 
         if totals_for_base:
-            tier1_reagg, tier1_mean, tier2_totals = prepare_totals_specs(
-                base_tbl,
-                regular_specs,
-                totals_for_base,
-                has_group_by=bool(by_cols),
-                reserved_names=(
-                    set(agg_specs)
-                    | set(calc_specs)
-                    | set(known_measures)
-                    | set(by_cols)
-                    | set(base_tbl.columns)
-                ),
+            tier1_reagg, tier2_totals = prepare_totals_specs(
+                base_tbl, regular_specs, totals_for_base, has_group_by=bool(by_cols)
             )
             if tier2_totals:
                 base_tbl, totals_carry_specs = attach_windowed_totals(
@@ -1899,14 +1888,8 @@ def _compile_aggregation(
         real_agg_tbl = real_agg_tbl.mutate(**{name: fn(real_agg_tbl)})
 
     # --- Attach Tier 1 post-agg OVER () totals -----------------------
-    if tier1_reagg or tier1_mean:
-        real_agg_tbl = attach_post_agg_totals(
-            real_agg_tbl,
-            tier1_reagg,
-            tier1_mean,
-            has_group_by=bool(by_cols),
-            totals_prefix=TOTALS_PREFIX,
-        )
+    if tier1_reagg:
+        real_agg_tbl = attach_post_agg_totals(real_agg_tbl, tier1_reagg, TOTALS_PREFIX)
 
     # --- Derive calc-of-calc totals ----------------------------------
     # If any AllOf-using calc references another calc (transitively),
@@ -1914,7 +1897,7 @@ def _compile_aggregation(
     # ``real_agg_tbl`` has those base totals as columns, we evaluate
     # each needed calc lambda against the totals columns to derive the
     # calc's totals value (constant across rows).
-    has_totals = bool(totals_carry_specs or tier1_reagg or tier1_mean)
+    has_totals = bool(totals_carry_specs or tier1_reagg)
     if calc_specs and has_totals:
         real_agg_tbl = attach_calc_totals(real_agg_tbl, calc_specs, classifications, TOTALS_PREFIX)
 
@@ -2032,11 +2015,7 @@ def _compile_aggregation(
     # Drop the synthetic ``__bsl_totals__<name>`` columns so the
     # result schema only carries user-requested measures.
     if calc_specs:
-        real_agg_tbl = _drop_totals_columns(
-            real_agg_tbl,
-            TOTALS_PREFIX,
-            hidden_columns=[c for cols in tier1_mean.values() for c in cols],
-        )
+        real_agg_tbl = _drop_totals_columns(real_agg_tbl, TOTALS_PREFIX)
 
     if requested_measures is not None:
         select_cols = list(
