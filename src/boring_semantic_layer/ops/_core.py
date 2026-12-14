@@ -2234,6 +2234,43 @@ def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
     )
 
 
+def _join_predicate_op(on, left_tbl, right_tbl):
+    """Evaluate the join predicate ``on`` over the two tables; return its op."""
+    from ..convert import _Resolver
+
+    predicate = on(_Resolver(left_tbl), _Resolver(right_tbl))
+    _reject_bool_resolution(predicate, on)
+    return predicate.op()
+
+
+def _is_field_equijoin(predicate_op, left_rel, right_rel) -> bool:
+    """Whether a join predicate is a conjunction of direct field equalities.
+
+    Each equality must pair a field of ``left_rel`` with a field of
+    ``right_rel``. Inequalities, OR, casts and other transformed keys can
+    match one row to several, so callers relying on key pairing reject them.
+    """
+
+    def _is_field(node) -> bool:
+        return type(node).__name__ == "Field"
+
+    node_name = type(predicate_op).__name__
+    if node_name == "And":
+        return _is_field_equijoin(predicate_op.left, left_rel, right_rel) and _is_field_equijoin(
+            predicate_op.right, left_rel, right_rel
+        )
+    if node_name != "Equals":
+        return False
+    left_arg, right_arg = predicate_op.left, predicate_op.right
+    if not (_is_field(left_arg) and _is_field(right_arg)):
+        return False
+    left_arg_rel = getattr(left_arg, "rel", None)
+    right_arg_rel = getattr(right_arg, "rel", None)
+    return (left_arg_rel is left_rel and right_arg_rel is right_rel) or (
+        left_arg_rel is right_rel and right_arg_rel is left_rel
+    )
+
+
 def _validate_preaggregation_join_predicates(join_op: SemanticJoinOp) -> None:
     """Require source-preaggregated joins to be plain field equijoins.
 
@@ -2244,27 +2281,6 @@ def _validate_preaggregation_join_predicates(join_op: SemanticJoinOp) -> None:
     accessed column names produces a different row set from the actual join, so
     fail closed until the planner carries the complete predicate expression.
     """
-    from ..convert import _Resolver
-
-    def _is_field(node) -> bool:
-        return type(node).__name__ == "Field"
-
-    def _valid(node, left_rel, right_rel) -> bool:
-        node_name = type(node).__name__
-        if node_name == "And":
-            return _valid(node.left, left_rel, right_rel) and _valid(
-                node.right, left_rel, right_rel
-            )
-        if node_name != "Equals":
-            return False
-        left_arg, right_arg = node.left, node.right
-        if not (_is_field(left_arg) and _is_field(right_arg)):
-            return False
-        left_arg_rel = getattr(left_arg, "rel", None)
-        right_arg_rel = getattr(right_arg, "rel", None)
-        return (left_arg_rel is left_rel and right_arg_rel is right_rel) or (
-            left_arg_rel is right_rel and right_arg_rel is left_rel
-        )
 
     def _walk(node) -> None:
         if not isinstance(node, SemanticJoinOp):
@@ -2290,16 +2306,14 @@ def _validate_preaggregation_join_predicates(join_op: SemanticJoinOp) -> None:
             else _to_untagged(node.right)
         )
         try:
-            predicate = node.on(_Resolver(left_tbl), _Resolver(right_tbl))
-            _reject_bool_resolution(predicate, node.on)
-            predicate_op = predicate.op()
+            predicate_op = _join_predicate_op(node.on, left_tbl, right_tbl)
         except Exception as exc:
             raise ValueError(
                 "Could not validate join predicate for source-aware aggregation. "
                 "Use a conjunction of direct field equalities such as "
                 "`lambda left, right: left.id == right.id`."
             ) from exc
-        if not _valid(predicate_op, _to_op(left_tbl), _to_op(right_tbl)):
+        if not _is_field_equijoin(predicate_op, _to_op(left_tbl), _to_op(right_tbl)):
             raise ValueError(
                 "Source-aware aggregation supports only conjunctions of direct "
                 "field equijoins. Inequality, OR, cast, and transformed join "
@@ -2593,13 +2607,50 @@ def _find_deferrable_joins(
 
     A join is deferrable when:
     - cardinality == "one"
+    - The join predicate is a conjunction of direct field equalities
     - Right table has is_entity dims matching the join key
     - The request groups by the left join key itself
+    - Every requested right-side key is a declared dimension that is
+      exactly a column of the right table
     - Nothing the aggregation computes reads the right table
-    - No filters reference the right table's columns
+    - No filters reference the right table's columns, and every filter
+      resolves against the left side alone
     """
     filters = filters or []
     deferrable: list[_DeferrableJoin] = []
+    merged_dimensions: dict | None = None
+
+    def _filters_resolve_on(tbl) -> bool:
+        """Whether every filter resolves against ``tbl`` as the deferred compiler applies it."""
+        nonlocal merged_dimensions
+        if not filters:
+            return True
+        from ..convert import _Resolver
+
+        if merged_dimensions is None:
+            merged_dimensions = _augment_dimensions_with_raw_columns(
+                _get_merged_fields(all_roots, "dimensions", source=join_op),
+                group_by_keys,
+                all_roots,
+                join_op,
+            )
+        try:
+            for pred in filters:
+                _resolve_expr(_unwrap(pred), _Resolver(tbl, merged_dimensions))
+        except Exception:
+            return False
+        return True
+
+    def _is_column_dimension(dims, name: str, tbl) -> bool:
+        """Whether ``name`` is a declared dimension that is exactly a column of ``tbl``."""
+        dim = dims.get(name)
+        if dim is None:
+            return False
+        try:
+            expr = dim(tbl)
+            return _is_direct_physical_field(expr, tbl, _to_op(expr).name)
+        except Exception:
+            return False
 
     def _filter_references_table(table_name, table_op):
         """Check if any filter predicate references columns from this table."""
@@ -2670,6 +2721,16 @@ def _find_deferrable_joins(
                 else _to_untagged(node.left)
             )
             right_tbl = _to_untagged(right)
+            # Deferral joins the dimension row onto one aggregated row per
+            # left key; a predicate that can match several right rows (an
+            # inequality, a transformed key) would fan out after the totals
+            # were taken.
+            if not _is_field_equijoin(
+                _join_predicate_op(node.on, left_tbl, right_tbl),
+                _to_op(left_tbl),
+                _to_op(right_tbl),
+            ):
+                return
             join_keys_result = _extract_join_key_columns(node.on, left_tbl, right_tbl)
             if not join_keys_result.is_success():
                 return
@@ -2677,11 +2738,27 @@ def _find_deferrable_joins(
         except Exception:
             return
 
+        # Check: deferral filters the left rows before the right table is
+        # joined back, so each filter must resolve against the left side
+        # alone. One that also reads the right table can't be applied.
+        if not _filters_resolve_on(left_tbl):
+            return
+
         # Identify which group-by dimensions from the right table will be deferred
         deferred_dims = tuple(k for k in group_by_keys if k.startswith(f"{right_name}."))
 
         # Only deferrable if there are dims to add post-agg
         if not deferred_dims:
+            return
+
+        # The deferred compiler joins the right table's rows back and reads
+        # each key as one of its columns. A derived dimension (e.g.
+        # ``label.fill_null("unknown")``) would be computed before that left
+        # join and read NULL for unmatched keys, and an undeclared raw column
+        # has no dimension to read, so both take the standard path.
+        if not all(
+            _is_column_dimension(right_dims, k.split(".", 1)[1], right_tbl) for k in deferred_dims
+        ):
             return
 
         # Deferral groups the left side by its join key and attaches the

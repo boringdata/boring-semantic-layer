@@ -161,38 +161,15 @@ def to_untagged_with_deferred_joins(
         # (avoids mismatch from independently sorting left/right keys)
         join_preds = d.on_predicate(result, dim_tbl)
 
-        # Compute deferred dimension columns on the dimension table.
-        # For direct columns (e.g., cc_name) this is a no-op rename.
-        # For derived expressions (e.g., cc_name.upper()) this materializes
-        # the computed column so it's available after the join.
-        dim_cols_to_add = []
+        # _find_deferrable_joins defers only declared dimensions that are
+        # exactly a column of the dimension table, so each one reads that
+        # column after the LEFT JOIN (NULL for unmatched keys, as in the
+        # joined rows).
         right_dims = d.table_op.get_dimensions()
-        for dim_name in d.deferred_dims:
-            short = dim_name.split(".", 1)[1] if "." in dim_name else dim_name
-            if short in right_dims:
-                dim_fn = right_dims[short]
-                if callable(dim_fn):
-                    try:
-                        expr = dim_fn(dim_tbl)
-                    except Exception:
-                        # Derived dims may reference other derived dims;
-                        # materialize dependencies first. Failures beyond
-                        # that raise — silently dropping the requested
-                        # dimension returned unlabeled rows at a hidden
-                        # grain.
-                        dim_tbl = _mutate_dimensions_with_dependencies(dim_tbl, [short], right_dims)
-                        dim_cols_to_add.append((dim_name, short))
-                        continue
-                    col_name = expr.get_name()
-                    if col_name in dim_tbl.columns:
-                        # Direct column — use as-is
-                        dim_cols_to_add.append((dim_name, col_name))
-                    else:
-                        # Derived expression — mutate onto dim table
-                        # Use a temp name to avoid collisions
-                        temp_name = f"__deferred_{short}"
-                        dim_tbl = dim_tbl.mutate(**{temp_name: expr})
-                        dim_cols_to_add.append((dim_name, temp_name))
+        dim_cols_to_add = [
+            (dim_name, right_dims[dim_name.split(".", 1)[1]](dim_tbl).get_name())
+            for dim_name in d.deferred_dims
+        ]
 
         if dim_cols_to_add:
             # Perform the LEFT JOIN

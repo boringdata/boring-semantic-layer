@@ -700,3 +700,133 @@ class TestDeferredJoinTotalsAndInlineReductions:
         # centers 103 and 104 don't exist, so they have no budget.
         name = aggs[0] if aggs else next(iter(inline))
         assert df[name].tolist() == pytest.approx(expected, nan_ok=True)
+
+
+class TestDeferralFallsBackWhenUnsound:
+    """Deferral is an optimisation: whatever it can't reproduce takes the standard path."""
+
+    @pytest.fixture(scope="class")
+    def tables(self, con):
+        # Facts 3 and 4 have no dimension row.
+        facts = con.create_table(
+            "dj_guard_facts",
+            pd.DataFrame({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]}),
+        )
+        dims = con.create_table(
+            "dj_guard_dims",
+            pd.DataFrame(
+                {
+                    "id": [1, 2],
+                    "label": ["a", "b"],
+                    "budget": [1000, 5000],
+                    "raw": ["aa", "bb"],
+                }
+            ),
+        )
+        return facts, dims
+
+    @pytest.fixture
+    def deferred_calls(self, monkeypatch):
+        from boring_semantic_layer.ops._core import SemanticAggregateOp
+
+        calls = []
+        original = SemanticAggregateOp._to_untagged_with_deferred_joins
+
+        def spy(self, *args, **kwargs):
+            calls.append(self)
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(SemanticAggregateOp, "_to_untagged_with_deferred_joins", spy)
+        return calls
+
+    @staticmethod
+    def make_joined(tables, on=lambda u, v: u.k == v.id):
+        facts, dims = tables
+        u = (
+            to_semantic_table(facts, name="u")
+            # ``fk`` names the join key under another name.
+            .with_dimensions(k=lambda t: t.k, fk=lambda t: t.k)
+            .with_measures(n=lambda t: t.count())
+            .with_measures(p=lambda t: t.n / t.all(t.n))
+        )
+        v = to_semantic_table(dims, name="v").with_dimensions(
+            id=Dimension(expr=lambda t: t.id, is_entity=True),
+            label=lambda t: t.label,
+            lab=lambda t: t.label.fill_null("unknown"),
+        )
+        return u.join_one(v, on=on)
+
+    @staticmethod
+    def run(model, keys, *aggs):
+        return model.group_by(*keys).aggregate(*aggs).execute().sort_values(list(keys))
+
+    @pytest.mark.parametrize("left_key", ["u.k", "u.fk"])
+    def test_column_dimension_still_defers(self, tables, deferred_calls, left_key):
+        df = self.run(self.make_joined(tables), (left_key, "v.label"), "u.n")
+        assert deferred_calls
+        assert df[left_key].tolist() == [1, 2, 3, 4]
+        assert df["v.label"].tolist() == ["a", "b", None, None]
+        assert df["u.n"].tolist() == [2, 1, 1, 1]
+
+    @pytest.mark.parametrize("left_key", ["u.k", "u.fk"])
+    @pytest.mark.parametrize(
+        ("right_key", "expected"),
+        [
+            # Computed on the joined rows, so unmatched facts read "unknown".
+            ("v.lab", ["a", "b", "unknown", "unknown"]),
+            # A raw column with no declared dimension.
+            ("v.raw", ["aa", "bb", None, None]),
+        ],
+        ids=["derived", "raw-column"],
+    )
+    def test_right_key_that_is_not_a_column_dimension_is_not_deferred(
+        self, tables, deferred_calls, left_key, right_key, expected
+    ):
+        df = self.run(self.make_joined(tables), (left_key, right_key), "u.n")
+        assert not deferred_calls
+        assert df[left_key].tolist() == [1, 2, 3, 4]
+        assert df[right_key].tolist() == expected
+        assert df["u.n"].tolist() == [2, 1, 1, 1]
+
+    def test_filter_reading_both_tables_is_not_deferred(self, tables, deferred_calls):
+        # x > 15 keeps facts 20, 70, 100, 200; budget > 100 keeps the two
+        # facts with a dimension row: k=1 (x=20) and k=2 (x=70).
+        model = self.make_joined(tables).filter(lambda t: (t.x > 15) & (t.budget > 100))
+        df = self.run(model, ("u.fk", "v.label"), "u.n")
+        assert not deferred_calls
+        assert df["u.fk"].tolist() == [1, 2]
+        assert df["v.label"].tolist() == ["a", "b"]
+        assert df["u.n"].tolist() == [1, 1]
+
+    def test_filter_on_the_left_table_still_defers(self, tables, deferred_calls):
+        model = self.make_joined(tables).filter(lambda t: t.x > 15)
+        df = self.run(model, ("u.fk", "v.label"), "u.n")
+        assert deferred_calls
+        assert df["u.fk"].tolist() == [1, 2, 3, 4]
+        assert df["u.n"].tolist() == [1, 1, 1, 1]
+
+    @pytest.mark.parametrize(
+        ("on", "groups", "shares"),
+        [
+            # k >= id: k=1 matches a; k=2, 3 and 4 match a and b. 8 joined rows.
+            (
+                lambda u, v: u.k >= v.id,
+                [(1, "a"), (2, "a"), (2, "b"), (3, "a"), (3, "b"), (4, "a"), (4, "b")],
+                [2 / 8, 1 / 8, 1 / 8, 1 / 8, 1 / 8, 1 / 8, 1 / 8],
+            ),
+            # id % 1 + 1 is 1 for both rows: the two k=1 facts match a and b.
+            (
+                lambda u, v: u.k == v.id % 1 + 1,
+                [(1, "a"), (1, "b"), (2, None), (3, None), (4, None)],
+                [2 / 7, 2 / 7, 1 / 7, 1 / 7, 1 / 7],
+            ),
+        ],
+        ids=["inequality", "transformed-key"],
+    )
+    def test_join_that_is_not_a_field_equijoin_is_not_deferred(
+        self, tables, deferred_calls, on, groups, shares
+    ):
+        df = self.run(self.make_joined(tables, on=on), ("u.fk", "v.label"), "u.p")
+        assert not deferred_calls
+        assert list(zip(df["u.fk"], df["v.label"], strict=True)) == groups
+        assert df["u.p"].tolist() == pytest.approx(shares)
