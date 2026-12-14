@@ -6,10 +6,11 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from difflib import get_close_matches
 from functools import reduce
+from types import FunctionType
 from typing import TYPE_CHECKING, Any
 
 import ibis
-from attrs import field, frozen
+from attrs import evolve, field, frozen
 from ibis.common.deferred import Deferred
 from ibis.expr import datatypes as dt
 from ibis.expr import operations as ibis_ops
@@ -2106,6 +2107,29 @@ def make_bare_ref_lambda(name: str):
     fn = lambda t, _n=name: t[_n]  # noqa: E731
     fn._bsl_bare_ref = name
     return fn
+
+
+def _mark_declared_measure(measure: Measure) -> Measure:
+    """Tag a base measure that ``with_measures`` stored under a qualified name.
+
+    A joined model inherits every leaf measure as ``<leaf>.<name>``, and the
+    pre-aggregation path evaluates those names with the leaf's own stored
+    definition. A measure declared on the model under that same qualified
+    name (``with_measures(**{"b.braw": ...})``) replaces it; the tag tells the
+    planner to keep the declared expression instead of the leaf's.
+    """
+
+    def expr(table, _inner=measure.expr):
+        return _inner.resolve(table) if _is_deferred(_inner) else _inner(table)
+
+    expr._bsl_declared_measure = True
+    return evolve(measure, expr=expr)
+
+
+def _is_declared_measure(measure: Any) -> bool:
+    """True for a measure tagged by :func:`_mark_declared_measure`."""
+    expr = getattr(measure, "expr", None) if isinstance(measure, Measure) else None
+    return isinstance(expr, FunctionType) and expr.__dict__.get("_bsl_declared_measure") is True
 
 
 # ---------------------------------------------------------------------------

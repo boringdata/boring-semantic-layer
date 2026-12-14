@@ -317,6 +317,7 @@ def serialize_dimensions(dimensions: Mapping[str, Any]) -> Result[dict, Exceptio
 
 
 def serialize_measures(measures: Mapping[str, Any]) -> Result[dict, Exception]:
+    from ..ops import _is_declared_measure
     from .codec import expr_to_structured
 
     @safe
@@ -338,6 +339,8 @@ def serialize_measures(measures: Mapping[str, Any]) -> Result[dict, Exception]:
                     entry["expr_struct"] = struct_result.unwrap()
                 case _:
                     raise ValueError(f"Measure '{name}': failed to serialize expression")
+            if _is_declared_measure(meas):
+                entry["declared"] = True
             meas_metadata[name] = entry
         return meas_metadata
 
