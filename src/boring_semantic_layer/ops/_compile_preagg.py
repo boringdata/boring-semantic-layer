@@ -36,6 +36,7 @@ from ._core import (
     _build_join_column_lineage,
     _compile_evaluated_measure_table,
     _compile_exact_measure_table,
+    _declared_over_literal_columns,
     _detect_bare_name_lambda,
     _exact_filter_fields,
     _exact_grain_preagg,
@@ -398,6 +399,15 @@ def _build_plan(scope: _PreaggScope):
     return plan
 
 
+def _evaluation_table(scope: _PreaggScope, tbl):
+    """The joined table that joined-row measures and calc measures read."""
+    if tbl is None:
+        return None
+    return _declared_over_literal_columns(
+        tbl, scope.merged_dimensions, scope.join_tree_info.table_ops
+    )
+
+
 def _lift_calc_inline_reductions(scope: _PreaggScope, plan):
     """Phase 2b: pre-aggregate the inline reductions inside calc measures.
 
@@ -413,7 +423,7 @@ def _lift_calc_inline_reductions(scope: _PreaggScope, plan):
     if tbl is None or not plan.calc_specs:
         return plan
     base = _mutate_measure_dimension_deps(
-        tbl,
+        _evaluation_table(scope, tbl),
         plan.agg_specs,
         scope.merged_dimensions,
         calc_specs=plan.calc_specs,
@@ -430,6 +440,11 @@ def _lift_calc_inline_reductions(scope: _PreaggScope, plan):
             base_rel_to_table[key] = tname if seen == tname else "__ambiguous__"
 
     agg_specs, calc_specs = dict(plan.agg_specs), dict(plan.calc_specs)
+    fan_out_tables = {
+        table_name
+        for table_name, cardinality in scope.join_tree_info.table_cardinalities.items()
+        if cardinality in ("many", "cross")
+    }
     counter = 0
     for name, calc in plan.calc_specs.items():
         try:
@@ -456,6 +471,19 @@ def _lift_calc_inline_reductions(scope: _PreaggScope, plan):
                     "ambiguous in this join, so it cannot be aggregated without "
                     "fan-out. Declare the reduction as a measure on its model and "
                     "reference it by name."
+                )
+            unread_fan_out = sorted(fan_out_tables - owners) if len(owners) > 1 else ()
+            if unread_fan_out:
+                # Read at joined-row grain, the reduction would repeat each
+                # combination of the tables it reads once per row of a table
+                # it does not read.
+                raise ValueError(
+                    f"Calc measure {name!r} reduces columns of several tables "
+                    f"({', '.join(sorted(owners))}) inline, which reads the joined "
+                    "rows, but the join also fans out through "
+                    f"{', '.join(unread_fan_out)}: their rows would repeat inside "
+                    "the reduction. Aggregate it on a join of only the tables it "
+                    "reads, or declare measures on each model and combine those."
                 )
             owner = next(iter(owners)) if len(owners) == 1 else None
             while True:
@@ -611,7 +639,7 @@ def _preaggregate_sources(
                 )
             if tbl is not None:
                 tbl = _mutate_measure_dimension_deps(
-                    tbl,
+                    _evaluation_table(scope, tbl),
                     measures,
                     merged_dimensions,
                     calc_specs=plan.calc_specs,
@@ -1415,7 +1443,7 @@ def _apply_calc_phase(scope: _PreaggScope, plan, acc: _PreaggAccumulators, resul
         result = _apply_calc_specs(
             result,
             plan,
-            tbl,
+            _evaluation_table(scope, tbl),
             totals_builder=_fanout_safe_totals,
             dimensions=scope.merged_dimensions,
             known_measures=(*scope.merged_base_measures, *scope.merged_calc_measures),
@@ -1662,6 +1690,34 @@ def _apply_calc_specs(
         agg_specs=dict(plan.agg_specs),
         totals_base_builder=totals_builder,
     )
+
+
+def calc_reads_non_root_source(
+    op,
+    all_roots: list,
+    join_op: SemanticJoinOp,
+    join_tree_info: _JoinTreeInfo,
+    filters: list | None = None,
+) -> bool:
+    """Whether a requested calc measure aggregates rows of a non-root table.
+
+    Such a calc, an inline ``t.b.score.sum()`` or a reference to a measure of
+    ``b``, is fan-out-safe only through pre-aggregation. Choosing the route
+    from the requested output names alone sent it to the flattened join on
+    ``join_one`` unless a sibling output named a non-root table, so its value
+    changed with its siblings. Build the plan the pre-aggregation path runs,
+    with inline reductions lifted, and check what its calcs read.
+    """
+    try:
+        scope = _build_scope(op, all_roots, join_op, join_tree_info, filters)
+        plan = _build_plan(scope)
+    except Exception:
+        return False  # the flattened path reports its own errors
+    if not plan.calc_specs:
+        return False
+    plan = _lift_calc_inline_reductions(scope, plan)
+    roots = {name for name, card in join_tree_info.table_cardinalities.items() if card == "root"}
+    return any("." in name and name.split(".", 1)[0] not in roots for name in plan.agg_specs)
 
 
 def to_untagged_with_preagg(

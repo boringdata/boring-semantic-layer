@@ -617,6 +617,37 @@ def _with_derived_dimensions(
     return tbl
 
 
+def _names_other_model(column: str, owner: str, model_names: Iterable[str]) -> bool:
+    """True for a column of ``owner`` literally named ``<other model>.<field>``."""
+    prefix = column.split(".", 1)[0]
+    return "." in column and prefix != owner and prefix in model_names
+
+
+def _declared_over_literal_columns(
+    tbl: ir.Table,
+    dimensions: Mapping[str, Any],
+    table_ops: Mapping[str, Any],
+) -> ir.Table:
+    """Let a model's declared ``model.field`` dimensions win over literal columns.
+
+    Another joined model may hold a physical column literally named
+    ``"b.score"``. Measure and calc scopes read ``t.b.score`` as
+    ``tbl["b.score"]``, so on the joined table that column would stand in for
+    model b's declared ``score``. As in filters and dimensions, the declared
+    dimension wins: it is materialized over the literal column.
+    """
+    literal = {
+        column
+        for name, table_op in table_ops.items()
+        for column in _to_untagged(table_op).columns
+        if _names_other_model(column, name, table_ops)
+    }
+    shadowed = [name for name in dimensions if name in literal and name in tbl.columns]
+    if not shadowed:
+        return tbl
+    return _mutate_dimensions_with_dependencies(tbl, shadowed, dimensions)
+
+
 def _mutate_measure_dimension_deps(
     tbl: ir.Table,
     agg_specs: Mapping[str, Callable],
@@ -3010,6 +3041,7 @@ def _infer_join_wrapper_measure_owner(
         def probe(_t, value=original):
             return value
 
+    table_names = frozenset(join_tree_info.table_ops)
     for table_name, table_op in join_tree_info.table_ops.items():
         try:
             raw_tbl = _to_untagged(table_op)
@@ -3017,9 +3049,15 @@ def _infer_join_wrapper_measure_owner(
             table_blocked = frozenset(_get_field_dict(table_op, "measures")) | frozenset(
                 _get_field_dict(table_op, "calc_measures")
             )
+            # A column literally named "b.score" on this leaf does not make
+            # ``t.b.score`` this leaf's field: the qualified name means model
+            # b, as it does in filters and dimensions.
+            own_columns = frozenset(
+                c for c in raw_tbl.columns if not _names_other_model(c, table_name, table_names)
+            )
             scoped_tbl = _RootLexicalScope(
                 raw_tbl,
-                frozenset(raw_tbl.columns),
+                own_columns,
                 table_dims,
                 blocked_dims=table_blocked,
                 prefix=table_name,
@@ -3447,6 +3485,19 @@ class SemanticAggregateOp(Relation):
             requested_wrapper_base = any(
                 "." not in name and name in merged_base_for_routing for name in self.aggs
             )
+            if not (
+                join_tree_info.has_join_many or requested_from_non_root or requested_wrapper_base
+            ) and any(
+                ref is None or _resolve_short_name(ref, {}, merged_calc_for_routing)
+                for ref in (_detect_bare_name_lambda(_unwrap(fn)) for fn in self.aggs.values())
+            ):
+                # A calc reading a non-root table must pre-aggregate whatever
+                # else is requested beside it.
+                requested_from_non_root = _compile_module(
+                    "_compile_preagg"
+                ).calc_reads_non_root_source(
+                    self, all_roots, join_op, join_tree_info, filters=collected_filters
+                )
             if join_tree_info.has_join_many or requested_from_non_root or requested_wrapper_base:
                 return self._to_untagged_with_preagg(
                     all_roots,
@@ -4645,14 +4696,17 @@ class _OrderKeyScope:
     def __init__(self, tbl):
         object.__setattr__(self, "_scope", ColumnScope(_tbl=tbl))
 
-    def __getattr__(self, name: str):
-        tbl = self._scope.tbl
-        if name in tbl.columns:
-            return tbl[name]
-        return getattr(self._scope, name)
+    def __getattribute__(self, name: str):
+        # Result columns win even over this scope's own ``_scope`` slot.
+        scope = object.__getattribute__(self, "_scope")
+        if name in scope.tbl.columns:
+            return scope.tbl[name]
+        if name.startswith("__") and name.endswith("__"):
+            return object.__getattribute__(self, name)
+        return getattr(scope, name)
 
     def __getitem__(self, name: str):
-        return self._scope[name]
+        return object.__getattribute__(self, "_scope")[name]
 
 
 class SemanticLimitOp(_SourcePassThroughOp, Relation):

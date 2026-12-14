@@ -983,3 +983,65 @@ def test_joined_qualified_measure_override_survives_serialization(join):
     assert restored.aggregate("b.braw").execute()["b.braw"].tolist() == [3]
     query = from_tagged(to_tagged(counted.aggregate("b.braw", "b.bsum")))
     assert query.execute().to_dict("records") == [{"b.braw": 3, "b.bsum": 60}]
+
+
+def _scored_models():
+    a = (
+        to_semantic_table(
+            ibis.memtable({"id": [1, 1, 2], "score": [5, 6, 7], "g": ["x", "x", "y"]}), name="a"
+        )
+        .with_dimensions(id=_.id, g=_.g, score=_.score)
+        .with_measures(ac=_.count())
+    )
+    b = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "score": [10, 20]}), name="b")
+        .with_dimensions(score=_.score)
+        .with_measures(bc=_.count())
+    )
+    return a, b
+
+
+# DuckDB over a(id, score, g) = (1, 5, x), (1, 6, x), (2, 7, y) and
+# b(id, score) = (1, 10), (2, 20), per a.g:
+#   SUM(b.score) over b's rows that join a           -> x 10,  y 20
+#   that share of SUM(b.score) over all of them (30)  -> x 1/3, y 2/3
+#   COUNT(a rows), SUM(a.score)                       -> x 2/11, y 1/7
+_CALC_CASES = {
+    "pct": (lambda t: t.b.score.sum() / t.all(t.b.score.sum()), {"x": 1 / 3, "y": 2 / 3}),
+    "cross": (lambda t: t.b.score.sum() / t.a.ac, {"x": 5.0, "y": 20.0}),
+    "mix": (lambda t: t.b.score.sum() + t.b.bc, {"x": 11.0, "y": 21.0}),
+    "twot": (lambda t: t.b.score.sum() + t.a.score.sum() + t.a.ac, {"x": 23.0, "y": 28.0}),
+}
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("case", sorted(_CALC_CASES))
+@pytest.mark.parametrize("siblings", [(), ("b.bc",)], ids=["alone", "with_sibling"])
+def test_joined_calc_value_does_not_depend_on_sibling_outputs(join, case, siblings):
+    a, b = _scored_models()
+    calc, expected = _CALC_CASES[case]
+    q = getattr(a, join)(b, on="id").with_measures(w=calc).group_by("a.g")
+    rows = _records(q.aggregate("w", *siblings), "a.g")
+    assert {r["a.g"]: r["w"] for r in rows} == pytest.approx(expected)
+
+
+def test_joined_inline_reduction_over_several_tables_refuses_unrelated_fan_out():
+    a, b = _scored_models()
+    c = (
+        to_semantic_table(ibis.memtable({"id": [1, 1, 1, 2], "z": [1, 2, 3, 4]}), name="c")
+        .with_dimensions(z=_.z)
+        .with_measures(cc=_.count())
+    )
+    k = a.join_one(b, on="id").join_many(c, on="id")
+    # The reduction reads a and b only, yet c's rows repeat every a-b row:
+    # over the joined rows it is 332 for x, while a JOIN b gives
+    # 10 * (5 + 6) + 2 = 112. It must raise rather than pick one silently.
+    q = k.with_measures(w=lambda t: (t.b.score * t.a.score).sum() + t.a.ac)
+    with pytest.raises(ValueError, match="fan"):
+        q.group_by("a.g").aggregate("w").execute()
+    # Reading every table that fans the join out stays allowed:
+    # SELECT g, SUM(b.score * c.z) FROM a JOIN b USING (id) JOIN c USING (id)
+    # GROUP BY g -> x 2 * 10 * (1 + 2 + 3) = 120, y 20 * 4 = 80.
+    ok = k.with_measures(w=lambda t: (t.b.score * t.c.z).sum())
+    rows = _records(ok.group_by("a.g").aggregate("w"), "a.g")
+    assert {r["a.g"]: r["w"] for r in rows} == {"x": 120, "y": 80}

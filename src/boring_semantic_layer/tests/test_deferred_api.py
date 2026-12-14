@@ -1640,6 +1640,29 @@ def test_dotted_prefix_filter_prefers_declared_dimension_over_literal_dotted_col
     assert df["x"].tolist() == [20, 40]
 
 
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_dotted_prefix_calc_prefers_declared_dimension_over_literal_dotted_column(join):
+    # The left model has a physical column literally named "b.score"; in
+    # measures declared on the join, t.b.score still means b's ``score``.
+    left = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "b.score": [99, 0], "score": [1, 2]}), "l"
+    ).with_measures(cnt=_.count())
+    right = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "score": [10, 20]}), "b")
+        .with_dimensions(score=_.score)
+        .with_measures(bc=_.count())
+    )
+    joined = getattr(left, join)(right, on="id")
+    # SELECT SUM(score), COUNT(*) FROM b -> 30, 2.
+    calc = joined.with_measures(w=lambda t: t.b.score.sum() + t.b.bc)
+    assert calc.aggregate("w").execute()["w"].tolist() == [32]
+    by_id = calc.group_by("l.id").aggregate("w").execute().sort_values("l.id")
+    assert by_id["w"].tolist() == [11, 21]
+    for measure in (_.b.score.sum(), lambda t: t.b.score.sum()):
+        base = joined.with_measures(w=measure)
+        assert base.aggregate("w").execute()["w"].tolist() == [30]
+
+
 def test_unjoined_model_named_like_its_column_filters_on_the_column():
     model = to_semantic_table(
         ibis.memtable({"score": [1, 2], "id": [1, 2]}), name="score"
@@ -1648,7 +1671,7 @@ def test_unjoined_model_named_like_its_column_filters_on_the_column():
         assert model.filter(predicate).aggregate("cnt").execute()["cnt"].tolist() == [1]
 
 
-@pytest.mark.parametrize("name", ["tbl", "extra_prefixes", "all", "columns"])
+@pytest.mark.parametrize("name", ["tbl", "extra_prefixes", "all", "columns", "_scope"])
 def test_order_by_column_named_like_scope_internals(name):
     model = (
         to_semantic_table(ibis.memtable({name: [1, 2]}), name="sales")
