@@ -137,9 +137,11 @@ def free_totals_prefix(names: Iterable[str]) -> str:
     """Return a totals-column prefix that none of ``names`` starts with.
 
     ``TOTALS_PREFIX`` unless a name already starts with it, in which case
-    ``__bsl_totals1__``, ``__bsl_totals2__``, and so on.
+    ``__bsl_totals1__``, ``__bsl_totals2__``, and so on. Letter case is
+    ignored: backends such as DuckDB resolve quoted names regardless of
+    case, so ``__BSL_TOTALS__n`` would clash with ``__bsl_totals__n``.
     """
-    names = tuple(names)
+    names = tuple(name.casefold() for name in names)
     prefix, n = TOTALS_PREFIX, 0
     while any(name.startswith(prefix) for name in names):
         n += 1
@@ -1120,7 +1122,8 @@ def lift_inline_reductions(
     enclosing aggregation: measures, calc measures, group keys and names
     lifted from an earlier calc. Lifted names skip them, so a lifted column
     never shares a name with another column (which would silently read or
-    overwrite the wrong value).
+    overwrite the wrong value). They are compared regardless of letter
+    case, as backends such as DuckDB resolve quoted names.
 
     Returns ``(rewritten_expr, new_vt, new_totals_vt, lifted)`` where
     ``lifted`` maps anonymous names to the original scalar reduction
@@ -1165,6 +1168,7 @@ def lift_inline_reductions(
 
     name_to_reduction: dict[str, Any] = {}
     reduction_to_name: dict[int, str] = {}
+    reserved = frozenset(name.casefold() for name in reserved_names)
     counter = 0
     for r in base_reductions:
         if id(r) in reduction_to_name:
@@ -1172,7 +1176,7 @@ def lift_inline_reductions(
         while True:
             anon = f"__bsl_inline_{type(r).__name__.lower()}_{counter}"
             counter += 1
-            if anon not in reserved_names:
+            if anon not in reserved:
                 break
         name_to_reduction[anon] = r
         reduction_to_name[id(r)] = anon

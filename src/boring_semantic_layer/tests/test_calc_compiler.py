@@ -788,6 +788,38 @@ def test_lifted_reduction_name_skips_user_calc_names(order):
 
 
 @pytest.mark.parametrize(
+    "order",
+    [("__BSL_INLINE_SUM_0", "r"), ("r", "__BSL_INLINE_SUM_0")],
+    ids=["colliding-measure-first", "colliding-measure-last"],
+)
+def test_lifted_reduction_name_skips_user_names_in_any_case(order):
+    """A lifted reduction must not take a user's name in another letter case.
+
+    DuckDB resolves quoted names regardless of case, so a lifted
+    ``__bsl_inline_sum_0`` beside a base measure ``__BSL_INLINE_SUM_0``
+    read one column for both: ``r`` divided ``max(x)`` instead of ``sum(x)``.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.duckdb.connect().create_table(
+        "lifted_names", ibis.memtable({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]})
+    )
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count(), __BSL_INLINE_SUM_0=lambda t: t.x.max())
+        .with_measures(r=lambda t: t.x.sum() / t.n)
+    )
+
+    df = model.group_by("k").aggregate(*order).execute().sort_values("k")
+    # k=1: x=10+20 over 2 rows, max 20; k=2,3,4: one row each.
+    assert df["r"].tolist() == pytest.approx([15.0, 70.0, 100.0, 200.0])
+    assert df["__BSL_INLINE_SUM_0"].tolist() == [20, 70, 100, 200]
+
+
+@pytest.mark.parametrize(
     ("calc", "on_empty", "on_all_rows"),
     [
         # SQL: count(*) + count(x) is 0 over no rows, and 5 + 5 over all.
@@ -865,13 +897,15 @@ def test_all_reads_inline_reductions_over_all_rows(calc, on_all_rows, on_filtere
     assert filtered["c"].tolist() == pytest.approx([on_filtered] * 4)
 
 
+@pytest.mark.parametrize("name", ["__bsl_totals__n", "__BSL_TOTALS__n"], ids=["lower", "upper"])
 @pytest.mark.parametrize("source", ["column", "measure"])
-def test_totals_columns_keep_clear_of_user_names(source):
+def test_totals_columns_keep_clear_of_user_names(source, name):
     """A user column or measure named like a totals column keeps its own values.
 
     The total of ``n`` was attached as ``__bsl_totals__n`` over a physical
     column of that name, so ``t["__bsl_totals__n"].max()`` read the count
-    instead of the column.
+    instead of the column. DuckDB resolves quoted names regardless of
+    case, so ``__BSL_TOTALS__n`` clashes with it too.
     """
     import ibis
 
@@ -880,17 +914,20 @@ def test_totals_columns_keep_clear_of_user_names(source):
     x = [10, 20, 70, 100, 200]
     data = {"k": [1, 1, 2, 3, 4], "x": x}
     if source == "column":
-        data["__bsl_totals__n"] = x
+        data[name] = x
+    # A DuckDB table, not a memtable: only the table's real column names
+    # resolve case-insensitively.
+    tbl = ibis.duckdb.connect().create_table("totals_names", ibis.memtable(data))
     model = (
-        to_semantic_table(ibis.memtable(data), name="s")
+        to_semantic_table(tbl, name="s")
         .with_dimensions(k=lambda t: t.k)
         .with_measures(n=lambda t: t.count())
     )
     if source == "column":
-        model = model.with_measures(test=lambda t: t.all(t.n) + t["__bsl_totals__n"].max())
+        model = model.with_measures(test=lambda t: t.all(t.n) + t[name].max())
     else:
-        model = model.with_measures(__bsl_totals__n=lambda t: t.x.max())
-        model = model.with_measures(test=lambda t: t.all(t.n) + t["__bsl_totals__n"])
+        model = model.with_measures(**{name: lambda t: t.x.max()})
+        model = model.with_measures(test=lambda t: t.all(t.n) + t[name])
 
     # 5 rows in all, plus each group's max(x): 20, 70, 100 and 200.
     df = model.group_by("k").aggregate("test").execute().sort_values("k")
