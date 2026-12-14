@@ -4567,12 +4567,7 @@ def _get_weight_measure(
         return lambda tbl, *keep: (tbl, tbl.count())
 
     measure = merged_measures[by_measure]
-    owner = by_measure.split(".", 1)[0] if "." in by_measure else None
-    columns = (
-        _build_join_column_lineage(source)[0].get(owner, {})
-        if owner is not None and source is not None
-        else {}
-    )
+    columns = _weight_measure_columns(by_measure, all_roots, source)
 
     def bind(scope, keep):
         # The measure must not see the ``keep`` columns (a measure may read
@@ -4598,6 +4593,33 @@ def _get_weight_measure(
         return scope, bind(scope, keep)
 
     return weigh
+
+
+def _weight_measure_columns(
+    by_measure: str,
+    all_roots: Sequence[Any],
+    source: Relation | None,
+) -> dict[str, str]:
+    """Map the columns ``by_measure`` was defined on to ``source``'s flattened names."""
+    if source is None:
+        return {}
+    lineage = _build_join_column_lineage(source)[0]
+    if "." in by_measure:
+        return lineage.get(by_measure.split(".", 1)[0], {})
+    # An unprefixed measure of a wrapped join (``a.join_one(b).with_measures``)
+    # reads that join's flattened columns, which an outer join may rename again.
+    for root in all_roots:
+        source_join = getattr(root, "_source_join", None)
+        if root.name or source_join is None or by_measure not in root.get_measures():
+            continue
+        defined_on = {
+            name: lineage.get(table, {}).get(column)
+            for table, names in _build_join_column_lineage(source_join)[0].items()
+            for column, name in names.items()
+        }
+        if all(defined_on.get(c) for c in root.table.columns):
+            return {c: defined_on[c] for c in root.table.columns}
+    return {}
 
 
 def _build_string_index_fragment(

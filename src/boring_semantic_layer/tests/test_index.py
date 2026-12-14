@@ -438,6 +438,36 @@ class TestIndexOnJoin:
             expected_all = column_sensitive_weights(rows[list(b_df.columns)])[by]
             assert numeric["weight"].tolist() == [expected_all], by
 
+    def test_index_weighted_by_wrapped_join_measure_inside_another_join(self, con):
+        """A wrapped join's measure keeps reading its own columns when joined again."""
+        a_df = pd.DataFrame(
+            {"id": [1, 2, 3], "cost": [1, 2, 3], "n": [5, 7, 9], "cat": ["x", "y", "z"]}
+        )
+        b_df = pd.DataFrame({"id": [1, 2, 3], "cost": [100, 200, 300]})
+        c_df = pd.DataFrame({"id": [1, 2, 3], "cost": [1000, 2000, 3000]})
+        a = to_semantic_table(
+            con.create_table("idx_wrap_a", a_df, overwrite=True), name="a"
+        ).with_dimensions(n=lambda t: t.n, cat=lambda t: t.cat)
+        b = to_semantic_table(con.create_table("idx_wrap_b", b_df, overwrite=True), name="b")
+        c = to_semantic_table(con.create_table("idx_wrap_c", c_df, overwrite=True), name="c")
+        on = lambda l, r: l.id == r.id  # noqa: E731
+        wrapped = a.join_one(b, on=on).with_measures(both=lambda t: (t.cost + t.cost_right).sum())
+
+        # Expected weights computed independently in pandas: A's cost plus B's.
+        rows = a_df.merge(b_df, on="id", suffixes=("", "_b"))
+        per_cat = (rows["cost"] + rows["cost_b"]).groupby(rows["cat"]).sum()
+        models = {
+            "wrapped": wrapped,
+            "c_join_wrapped": c.join_one(wrapped, on=on),
+            "wrapped_join_c": wrapped.join_one(c, on=on),
+        }
+        for shape, model in models.items():
+            string = model.index("a.cat", by="both").execute()
+            weights = dict(zip(string["fieldValue"], string["weight"], strict=True))
+            assert weights == per_cat.to_dict(), shape
+            numeric = model.index("a.n", by="both").execute()
+            assert numeric["weight"].tolist() == [per_cat.sum()], shape
+
     def test_index_join_with_order_and_limit(self, flights_semantic, airports_semantic):
         """Test index on join with order_by and limit."""
         joined = flights_semantic.join_one(airports_semantic, lambda f, a: f.origin == a.code)
