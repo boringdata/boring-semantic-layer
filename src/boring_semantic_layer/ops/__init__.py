@@ -37,7 +37,6 @@ from ._core import (
     _get_merged_fields,
     _has_prior_aggregate,
     _is_deferred,
-    _is_join_table,
     _make_schema,
     _resolve_expr,
     _RootLexicalScope,
@@ -89,7 +88,6 @@ __all__ = [
     "_resolve_expr",
     "_RootLexicalScope",
     "_unwrap",
-    "_is_join_table",
     "_with_derived_dimensions",
     "make_bare_ref_lambda",
 ]
