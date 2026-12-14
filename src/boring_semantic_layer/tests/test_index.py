@@ -206,6 +206,7 @@ class TestIndexWithCustomWeights:
         q = model.index(selector, by=by)
 
         assert str(q.schema["weight"]) == dtype
+        assert str(q.values["weight"].dtype) == dtype
         assert str(q.to_untagged().schema()["weight"]) == dtype
         result = q.execute()
         assert str(result["weight"].dtype) == dtype
@@ -503,6 +504,7 @@ class TestIndexEdgeCases:
         q = model.index(selector, by="weighted")
 
         assert str(q.schema["weight"]) == dtype
+        assert str(q.values["weight"].dtype) == dtype
         assert str(q.to_untagged().schema()["weight"]) == dtype
         result = q.execute()
         assert len(result) == 0

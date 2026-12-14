@@ -4737,7 +4737,7 @@ class SemanticIndexOp(Relation):
                 "fieldPath": _xibis.literal("").op(),
                 "fieldType": _xibis.literal("").op(),
                 "fieldValue": _xibis.literal("").op(),
-                "weight": _xibis.literal(0).op(),
+                "weight": _xibis.literal(None, type=str(self.schema["weight"])).op(),
             },
         )
 
