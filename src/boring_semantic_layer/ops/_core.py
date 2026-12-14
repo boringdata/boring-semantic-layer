@@ -4540,19 +4540,90 @@ def _get_field_type_str(field_type: Any) -> str:
     )
 
 
-def _get_weight_expr(
-    base_tbl: Any,
+def _allocate_index_value_alias(base_tbl: Any) -> str:
+    """Return a collision-free column alias for index() fragment values."""
+    occupied = frozenset(getattr(base_tbl, "columns", ()))
+    preferred = "__bsl_index_value"
+    candidate = preferred
+    suffix = 2
+    while candidate in occupied:
+        candidate = f"{preferred}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _get_weight_measure(
     by_measure: str | None,
     all_roots: list,
-    is_string: bool,
-) -> Any:
-    from .._xorq import api as xo
+    source: Relation | None = None,
+) -> Callable[..., tuple[Any, Any]]:
+    """Return ``weigh(tbl, *keep) -> (scope, weight)`` for index() weights.
 
-    if not by_measure:
-        return xo._.count()
+    ``weight`` is the ``by`` measure, or a row count, bound to ``scope``: the
+    table to aggregate in place of ``tbl``, keeping its ``keep`` columns.
+    """
+    merged_measures = _get_merged_fields(all_roots, "measures") if by_measure else {}
+    if by_measure not in merged_measures:
+        return lambda tbl, *keep: (tbl, tbl.count())
 
-    merged_measures = _get_merged_fields(all_roots, "measures")
-    return merged_measures[by_measure](base_tbl) if by_measure in merged_measures else xo._.count()
+    measure = merged_measures[by_measure]
+    columns = _weight_measure_columns(by_measure, all_roots, source)
+
+    def bind(scope, keep):
+        # The measure must not see the ``keep`` columns (a measure may read
+        # ``t.columns``): evaluate it without them, then rebind to ``scope``.
+        if not keep:
+            return measure(scope)
+        view = scope.drop(*keep)
+        return measure(view).op().replace({view.op(): scope.op()}).to_expr()
+
+    if all(joined == name for name, joined in columns.items()):
+        return lambda tbl, *keep: (tbl, bind(tbl, keep))
+
+    # A joined measure reads its owning root's columns, which the flattened
+    # join may have suffixed (``cost`` -> ``cost_right``). Evaluate the whole
+    # measure on those columns under their original names: a renaming proxy
+    # redirects ``t.cost`` but not the table a nested predicate such as
+    # ``t.count(where=lambda r: r.cost > 50)`` receives.
+    def weigh(tbl, *keep):
+        scope = tbl.select(
+            *keep,
+            **{name: tbl[joined] for name, joined in columns.items() if joined in tbl.columns},
+        )
+        return scope, bind(scope, keep)
+
+    return weigh
+
+
+def _weight_measure_columns(
+    by_measure: str,
+    all_roots: Sequence[Any],
+    source: Relation | None,
+) -> dict[str, str]:
+    """Map the columns ``by_measure`` was defined on to ``source``'s flattened names."""
+    if source is None:
+        return {}
+    lineage = _build_join_column_lineage(source)[0]
+    if "." in by_measure:
+        return lineage.get(by_measure.split(".", 1)[0], {})
+    # An unprefixed measure of a wrapped join (``a.join_one(b).with_measures``)
+    # reads that join's flattened columns, which an outer join may rename again.
+    # Unprefixed measures merge last-definition-wins, so map the last owner's.
+    owner = next(
+        (r for r in reversed(all_roots) if not r.name and by_measure in r.get_measures()),
+        None,
+    )
+    source_join = getattr(owner, "_source_join", None)
+    if source_join is None:
+        return {}
+    defined_on = {
+        name: lineage.get(table, {}).get(column)
+        for table, names in _build_join_column_lineage(source_join)[0].items()
+        for column, name in names.items()
+    }
+    if all(defined_on.get(c) for c in owner.table.columns):
+        return {c: defined_on[c] for c in owner.table.columns}
+    return {}
 
 
 def _build_string_index_fragment(
@@ -4561,20 +4632,20 @@ def _build_string_index_fragment(
     field_name: str,
     field_path: str,
     type_str: str,
-    weight_expr: Any,
+    weigh: Callable[..., tuple[Any, Any]],
 ) -> Any:
-    from .._xorq import api as xo
+    from .._xorq import get_ibis_module
 
-    return (
-        base_tbl.group_by(field_expr.name("value"))
-        .aggregate(weight=weight_expr)
-        .select(
-            fieldName=xo.literal(field_name.split(".")[-1]),
-            fieldPath=xo.literal(field_path),
-            fieldType=xo.literal(type_str),
-            fieldValue=xo._["value"].cast("string"),
-            weight=xo._["weight"],
-        )
+    val_col = _allocate_index_value_alias(base_tbl)
+    scope, weight = weigh(base_tbl.mutate(**{val_col: field_expr}), val_col)
+    aggregated = scope.group_by(val_col).aggregate(weight=weight)
+    ibis_mod = get_ibis_module(aggregated)
+    return aggregated.select(
+        fieldName=ibis_mod.literal(field_name.split(".")[-1]),
+        fieldPath=ibis_mod.literal(field_path),
+        fieldType=ibis_mod.literal(type_str),
+        fieldValue=aggregated[val_col].cast("string"),
+        weight=aggregated["weight"],
     )
 
 
@@ -4584,25 +4655,27 @@ def _build_numeric_index_fragment(
     field_name: str,
     field_path: str,
     type_str: str,
-    weight_expr: Any,
+    weigh: Callable[..., tuple[Any, Any]],
 ) -> Any:
-    from .._xorq import api as xo
+    from .._xorq import get_ibis_module
 
-    return (
-        base_tbl.select(field_expr.name("value"))
-        .filter(xo._["value"].notnull())
-        .aggregate(
-            min_val=xo._["value"].min(),
-            max_val=xo._["value"].max(),
-            weight=weight_expr,
-        )
-        .select(
-            fieldName=xo.literal(field_name.split(".")[-1]),
-            fieldPath=xo.literal(field_path),
-            fieldType=xo.literal(type_str),
-            fieldValue=(xo._["min_val"].cast("string") + " to " + xo._["max_val"].cast("string")),
-            weight=xo._["weight"],
-        )
+    val_col = _allocate_index_value_alias(base_tbl)
+    values = base_tbl.mutate(**{val_col: field_expr}).filter(lambda t, _c=val_col: t[_c].notnull())
+    scope, weight = weigh(values, val_col)
+    aggregated = scope.aggregate(
+        min_val=scope[val_col].min(),
+        max_val=scope[val_col].max(),
+        weight=weight,
+    )
+    ibis_mod = get_ibis_module(aggregated)
+    return aggregated.select(
+        fieldName=ibis_mod.literal(field_name.split(".")[-1]),
+        fieldPath=ibis_mod.literal(field_path),
+        fieldType=ibis_mod.literal(type_str),
+        fieldValue=(
+            aggregated["min_val"].cast("string") + " to " + aggregated["max_val"].cast("string")
+        ),
+        weight=aggregated["weight"],
     )
 
 
@@ -4641,18 +4714,10 @@ def _get_fields_to_index(
     merged_dimensions: dict,
     base_tbl: ir.Table,
 ) -> tuple[str, ...]:
-    if selector is None:
-        selector = s.all()
-
+    # Only ``None`` selects every field (``_resolve_selector`` expands it to all
+    # columns); an explicitly empty selection indexes nothing.
     raw_fields = _resolve_selector(selector, base_tbl, known_fields=merged_dimensions.keys())
-
-    if not raw_fields:
-        result = list(merged_dimensions.keys())
-        result.extend(col for col in base_tbl.columns if col not in result)
-    else:
-        result = [col for col in raw_fields if col in merged_dimensions or col in base_tbl.columns]
-
-    return result
+    return [col for col in raw_fields if col in merged_dimensions or col in base_tbl.columns]
 
 
 class SemanticIndexOp(Relation):
@@ -4699,27 +4764,34 @@ class SemanticIndexOp(Relation):
 
     @property
     def values(self) -> FrozenOrderedDict[str, Any]:
-        from .._xorq import api as xo
+        from .._xorq import ibis as _xibis
 
         return FrozenOrderedDict(
             {
-                "fieldName": xo.literal("").op(),
-                "fieldPath": xo.literal("").op(),
-                "fieldType": xo.literal("").op(),
-                "fieldValue": xo.literal("").op(),
-                "weight": xo.literal(0).op(),
+                "fieldName": _xibis.literal("").op(),
+                "fieldPath": _xibis.literal("").op(),
+                "fieldType": _xibis.literal("").op(),
+                "fieldValue": _xibis.literal("").op(),
+                "weight": _xibis.literal(None, type=str(self.schema["weight"])).op(),
             },
         )
 
     @property
     def schema(self) -> Schema:
+        # Row counts are int64; a ``by`` measure keeps its own dtype (e.g. a
+        # mean is float64). str(): an xorq-backed source has xorq dtypes.
+        weight_dtype = "int64"
+        if self.by is not None:
+            all_roots = _find_all_root_models(self.source)
+            weigh = _get_weight_measure(self.by, all_roots, self.source)
+            weight_dtype = str(weigh(_to_untagged(self.source))[1].type())
         return Schema(
             {
                 "fieldName": "string",
                 "fieldPath": "string",
                 "fieldType": "string",
                 "fieldValue": "string",
-                "weight": "int64",
+                "weight": weight_dtype,
             },
         )
 
@@ -4745,19 +4817,22 @@ class SemanticIndexOp(Relation):
             merged_dimensions,
             base_tbl,
         )
+        weigh = _get_weight_measure(self.by, all_roots, self.source)
 
         if not fields_to_index:
-            from .._xorq import api as xo
+            from .._xorq import get_ibis_module
 
-            return xo.memtable(
-                {
-                    "fieldName": [],
-                    "fieldPath": [],
-                    "fieldType": [],
-                    "fieldValue": [],
-                    "weight": [],
-                },
-            )
+            # Typed NULLs over no rows: a memtable of untyped empty lists
+            # cannot be converted to e.g. a decimal weight column.
+            ibis_mod = get_ibis_module(base_tbl)
+            text = ibis_mod.literal(None, type="string")
+            return base_tbl.select(
+                fieldName=text,
+                fieldPath=text,
+                fieldType=text,
+                fieldValue=text,
+                weight=ibis_mod.literal(None, type=weigh(base_tbl)[1].type()),
+            ).limit(0)
 
         def build_fragment(field_name: str) -> Any:
             field_expr = (
@@ -4767,31 +4842,22 @@ class SemanticIndexOp(Relation):
             )
             field_type = field_expr.type()
             type_str = _get_field_type_str(field_type)
-            weight_expr = _get_weight_expr(
+            if field_type.is_string() or not field_type.is_numeric():
+                return _build_string_index_fragment(
+                    base_tbl,
+                    field_expr,
+                    field_name,
+                    field_name,
+                    type_str,
+                    weigh,
+                )
+            return _build_numeric_index_fragment(
                 base_tbl,
-                self.by,
-                all_roots,
-                field_type.is_string(),
-            )
-
-            return (
-                _build_string_index_fragment(
-                    base_tbl,
-                    field_expr,
-                    field_name,
-                    field_name,
-                    type_str,
-                    weight_expr,
-                )
-                if field_type.is_string() or not field_type.is_numeric()
-                else _build_numeric_index_fragment(
-                    base_tbl,
-                    field_expr,
-                    field_name,
-                    field_name,
-                    type_str,
-                    weight_expr,
-                )
+                field_expr,
+                field_name,
+                field_name,
+                type_str,
+                weigh,
             )
 
         fragments = [build_fragment(f) for f in fields_to_index]
