@@ -760,3 +760,26 @@ def test_prepare_totals_specs_keeps_float_sum_and_non_integer_mean_pre_agg():
     assert tier1_reagg == dict.fromkeys(ungrouped_specs)
     assert tier1_mean == {}
     assert tier2_names == []
+
+
+def test_prepare_totals_specs_hidden_mean_names_avoid_reserved_names():
+    """Decomposed Mean columns get fresh names instead of replacing a user spec."""
+    from boring_semantic_layer.calc_compiler import prepare_totals_specs
+
+    base = xibis.table({"g": "string", "v": "int64"}, "tier_names")
+
+    def user_spec(t):
+        return t.v.max()
+
+    regular_specs = {"m": lambda t: t.v.mean(), "__bsl_mean_sum_m": user_spec}
+    _, tier1_mean, _ = prepare_totals_specs(
+        base,
+        regular_specs,
+        ["m"],
+        has_group_by=True,
+        reserved_names={"__bsl_mean_cnt_m", "__bsl_mean_sum_m_2"},
+    )
+    sum_col, cnt_col = tier1_mean["m"]
+    assert (sum_col, cnt_col) == ("__bsl_mean_sum_m_3", "__bsl_mean_cnt_m_2")
+    assert regular_specs["__bsl_mean_sum_m"] is user_spec
+    assert {sum_col, cnt_col} <= set(regular_specs)

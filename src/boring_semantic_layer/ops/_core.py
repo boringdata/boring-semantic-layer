@@ -1848,7 +1848,17 @@ def _compile_aggregation(
 
         if totals_for_base:
             tier1_reagg, tier1_mean, tier2_totals = prepare_totals_specs(
-                base_tbl, regular_specs, totals_for_base, has_group_by=bool(by_cols)
+                base_tbl,
+                regular_specs,
+                totals_for_base,
+                has_group_by=bool(by_cols),
+                reserved_names=(
+                    set(agg_specs)
+                    | set(calc_specs)
+                    | set(known_measures)
+                    | set(by_cols)
+                    | set(base_tbl.columns)
+                ),
             )
             if tier2_totals:
                 base_tbl, totals_carry_specs = attach_windowed_totals(
@@ -2022,7 +2032,11 @@ def _compile_aggregation(
     # Drop the synthetic ``__bsl_totals__<name>`` columns so the
     # result schema only carries user-requested measures.
     if calc_specs:
-        real_agg_tbl = _drop_totals_columns(real_agg_tbl, TOTALS_PREFIX)
+        real_agg_tbl = _drop_totals_columns(
+            real_agg_tbl,
+            TOTALS_PREFIX,
+            hidden_columns=[c for cols in tier1_mean.values() for c in cols],
+        )
 
     if requested_measures is not None:
         select_cols = list(

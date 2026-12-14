@@ -317,3 +317,35 @@ def test_all_totals_float_sum_and_mean_do_not_cancel_across_groups():
     assert out["share"].tolist() == pytest.approx(
         [group_sums[1] / base_sum, group_sums[2] / base_sum]
     )
+
+
+def test_all_totals_mean_hidden_columns_keep_user_measures():
+    """Hidden Mean sum/count columns never replace or drop a user measure of the same name."""
+    con = ibis.duckdb.connect(":memory:")
+    con.raw_sql("CREATE TABLE mean_collide (g VARCHAR, v BIGINT, keep BOOLEAN)")
+    con.raw_sql("INSERT INTO mean_collide VALUES ('a', 1, true), ('a', 2, false), ('b', 3, NULL)")
+    [(kept_avg,)] = con.raw_sql("SELECT AVG(v) FILTER (WHERE keep) FROM mean_collide").fetchall()
+    per_group = con.raw_sql(
+        "SELECT g, MAX(v), MIN(v) FROM mean_collide GROUP BY g ORDER BY g"
+    ).fetchall()
+
+    model = (
+        to_semantic_table(con.table("mean_collide"), "mean_collide")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(
+            a=lambda t: t.v.mean(where=t.keep),
+            __bsl_mean_sum_a=lambda t: t.v.max(),
+            __bsl_mean_cnt_a=lambda t: t.v.min(),
+        )
+        .with_measures(c=lambda t: t["__bsl_mean_sum_a"] + t.all(t.a))
+    )
+    out = (
+        model.group_by("g")
+        .aggregate("c", "__bsl_mean_sum_a", "__bsl_mean_cnt_a")
+        .order_by("g")
+        .execute()
+    )
+    assert out["__bsl_mean_sum_a"].tolist() == [mx for _, mx, _ in per_group]
+    assert out["__bsl_mean_cnt_a"].tolist() == [mn for _, _, mn in per_group]
+    assert out["c"].tolist() == pytest.approx([mx + kept_avg for _, mx, _ in per_group])
+    assert list(out.columns) == ["g", "c", "__bsl_mean_sum_a", "__bsl_mean_cnt_a"]

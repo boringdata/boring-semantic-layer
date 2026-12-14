@@ -139,24 +139,18 @@ def _to_op(x):
     return op() if callable(op) else x
 
 
-def _drop_totals_columns(tbl, totals_prefix: str = TOTALS_PREFIX):
-    """Project ``tbl`` to columns that do not carry synthetic totals prefixes.
+def _drop_totals_columns(
+    tbl, totals_prefix: str = TOTALS_PREFIX, hidden_columns: Iterable[str] = ()
+):
+    """Project ``tbl`` to columns that are neither totals nor ``hidden_columns``.
 
     Used after a calc-measure ``mutate`` so the user-visible result no
-    longer exposes synthetic ``__bsl_totals__`` or decomposed
-    ``__bsl_mean_sum_`` / ``__bsl_mean_cnt_`` columns.
+    longer exposes the synthetic totals columns, nor the decomposed Mean
+    columns named in ``hidden_columns`` (dropped by exact name, so a user
+    measure that happens to share their prefix is kept).
     """
-    return tbl.select(
-        [
-            c
-            for c in tbl.columns
-            if not (
-                c.startswith(totals_prefix)
-                or c.startswith(MEAN_SUM_PREFIX)
-                or c.startswith(MEAN_CNT_PREFIX)
-            )
-        ]
-    )
+    hidden = frozenset(hidden_columns)
+    return tbl.select([c for c in tbl.columns if not (c.startswith(totals_prefix) or c in hidden)])
 
 
 class IbisCalcScope:
@@ -720,18 +714,32 @@ def _make_mean_cnt_spec(fn):
     return _spec
 
 
+def _allocate_hidden_name(preferred: str, occupied: set[str]) -> str:
+    """Return ``preferred`` (or ``preferred_2``, ...) not in ``occupied``, and reserve it."""
+    candidate = preferred
+    suffix = 2
+    while candidate in occupied:
+        candidate = f"{preferred}_{suffix}"
+        suffix += 1
+    occupied.add(candidate)
+    return candidate
+
+
 def prepare_totals_specs(
     base_tbl,
     regular_specs: dict[str, Any],
     totals_for_base: Iterable[str],
     has_group_by: bool,
+    reserved_names: Iterable[str] = (),
 ) -> tuple[dict[str, str | None], dict[str, tuple[str, str]], list[str]]:
     """Partition ``totals_for_base`` into Tier 1 (post-agg) and Tier 2 (pre-agg).
 
     Tier 1 covers decomposable base measures in ``_WINDOW_REAGG_METHODS``
     (``Sum``, ``Count``, ``CountStar``, ``Min``, ``Max``, ``Any``, ``All``)
     plus ``Mean`` (decomposed into hidden ``__bsl_mean_sum_<m>`` and
-    ``__bsl_mean_cnt_<m>`` specs in ``regular_specs`` when grouped).
+    ``__bsl_mean_cnt_<m>`` specs in ``regular_specs`` when grouped). The
+    hidden names avoid ``reserved_names`` and every key of
+    ``regular_specs``; callers drop exactly the names in ``tier1_mean``.
     Tier 2 covers remaining non-decomposable measures (``Median``,
     ``Quantile``, ``CountDistinct``, ``StandardDev``, ``Variance``, etc.)
     which use pre-group-by ``attach_windowed_totals``. Grouped
@@ -744,6 +752,7 @@ def prepare_totals_specs(
     tier1_mean: dict[str, tuple[str, str]] = {}
     tier2_names: list[str] = []
     mean_cls = getattr(ibis_ops, "Mean", None)
+    occupied = set(reserved_names) | set(regular_specs)
 
     for name in sorted(totals_for_base):
         if name not in regular_specs:
@@ -766,8 +775,8 @@ def prepare_totals_specs(
             if not has_group_by:
                 tier1_reagg[name] = None
             elif arg_dtype.is_integer() or arg_dtype.is_boolean():
-                sum_col = f"{MEAN_SUM_PREFIX}{name}"
-                cnt_col = f"{MEAN_CNT_PREFIX}{name}"
+                sum_col = _allocate_hidden_name(f"{MEAN_SUM_PREFIX}{name}", occupied)
+                cnt_col = _allocate_hidden_name(f"{MEAN_CNT_PREFIX}{name}", occupied)
                 regular_specs[sum_col] = _make_mean_sum_spec(regular_specs[name])
                 regular_specs[cnt_col] = _make_mean_cnt_spec(regular_specs[name])
                 tier1_mean[name] = (sum_col, cnt_col)
