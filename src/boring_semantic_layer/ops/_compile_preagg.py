@@ -7,6 +7,8 @@ along its ``# --- N.`` phase markers is the follow-up.
 
 from __future__ import annotations
 
+import functools
+import operator
 from dataclasses import dataclass
 from typing import Any
 
@@ -341,6 +343,28 @@ def _restrict_to_joined_rows(raw_tbl, tbl):
     return raw_tbl.filter(one.isin(any_row[marker]))
 
 
+def _semi_join_null_safe(raw_tbl, key_bridge, keys):
+    """``raw_tbl``'s rows whose ``keys`` match a row of ``key_bridge``, NULL matching NULL.
+
+    Rows without a NULL key match by plain equality, which every backend
+    runs as a hash join; only rows with a NULL key are compared NULL-safely,
+    against the bridge rows that have one. (DataFusion runs a NULL-safe
+    equality as a nested-loop join, and misplans ``identical_to`` on several
+    keys.) The bridge is distinct, so each row matches at most once.
+    """
+    matched = raw_tbl.inner_join(key_bridge, [raw_tbl[k] == key_bridge[k] for k in keys])
+
+    def has_null(t):
+        return functools.reduce(operator.or_, (t[k].isnull() for k in keys))
+
+    raw_nulls = raw_tbl.filter(has_null(raw_tbl))
+    bridge_nulls = key_bridge.filter(has_null(key_bridge))
+    null_matched = raw_nulls.inner_join(
+        bridge_nulls, [null_safe_equal(raw_nulls[k], bridge_nulls[k]) for k in keys]
+    )
+    return matched.select(raw_tbl).union(null_matched.select(raw_nulls))
+
+
 def _preaggregate_sources(
     scope: _PreaggScope,
     plan,
@@ -457,6 +481,8 @@ def _preaggregate_sources(
         #   exist: an empty or filtered-out side removes all of them.
         # Keyed restrictions go through a join-key bridge from the filtered
         # joined table, keyless ones through whether that table has a row.
+        # A join_cross nested on the right of a keyed join is not keyless
+        # here: its models need a join key, or their measures raise.
         keyless = table_name in join_tree_info.keyless_tables
         needs_participation = join_tree_info.table_cardinalities.get(table_name) != "root" and bool(
             measures
@@ -475,9 +501,29 @@ def _preaggregate_sources(
                     key_bridge = tbl.select(
                         [tbl[joined].name(raw) for raw, joined in shared]
                     ).distinct()
-                    preds = [raw_tbl[raw] == key_bridge[raw] for raw, _joined in shared]
-                    raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
+                    if table_name in join_tree_info.unpadded_tables:
+                        # No LEFT JOIN pads this model, so it keeps its rows
+                        # whose key is NULL: a NULL key on the joined rows is
+                        # one of them.
+                        raw_tbl = _semi_join_null_safe(
+                            raw_tbl, key_bridge, [raw for raw, _joined in shared]
+                        )
+                    else:
+                        # A NULL key on the joined rows was added by a LEFT
+                        # JOIN; this model's NULL-key rows never matched.
+                        preds = [raw_tbl[raw] == key_bridge[raw] for raw, _joined in shared]
+                        raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
                 elif not shared and not keyless:
+                    if table_name in join_tree_info.nested_cross_tables:
+                        raise ValueError(
+                            f"Measures on {table_name!r} cannot be restricted "
+                            "to rows that participate in its join: it is "
+                            "joined by join_cross inside the right side of a "
+                            "keyed join (join_one/join_many), so its rows take "
+                            "part only where that join's key matched, and it "
+                            "has no join key to show which. Join it by a key, "
+                            "or cross join it at the top level of the join."
+                        )
                     raise ValueError(
                         f"Measures on {table_name!r} cannot be restricted "
                         "to rows that participate in its join: no "

@@ -848,3 +848,213 @@ def test_round_trip_keeps_the_ordering_of_a_flattened_model(sql, join):
             for model in (ordered, from_tagged(to_tagged(ordered))):
                 top = model.limit(1).as_table().aggregate(mx=lambda t: t.id.max())
                 assert _value(top, "mx") == [expected]
+
+
+# -- a cross join nested in a keyed join cannot show which rows take part ------
+
+ZS = pd.DataFrame({"z": [8, 9]})
+
+
+@pytest.fixture(scope="module")
+def nested_sql():
+    con = duckdb.connect()
+    tables = {"a": A, "z": ZS, "p1": pd.DataFrame({"id": [1]}), "p34": pd.DataFrame({"id": [3, 4]})}
+    for name, df in tables.items():
+        con.register(name, df)
+
+    def run(query):
+        rows = con.execute(query).fetchall()
+        return rows[0][0] if len(rows) == 1 and len(rows[0]) == 1 else dict(rows)
+
+    yield run
+    con.close()
+
+
+def _nested(p_ids):
+    """``a`` joined many to ``p`` cross joined with ``c``: c has no key to a."""
+    p = (
+        to_semantic_table(ibis.memtable(pd.DataFrame({"id": list(p_ids)})), name="p")
+        .with_dimensions(id=_.id)
+        .with_measures(pc=_.count())
+    )
+    c = to_semantic_table(ibis.memtable(ZS), name="c").with_measures(cs=_.z.sum())
+    return _a().join_many(p.join_cross(c), on="id")
+
+
+# c's rows take part only next to an a row whose id p matched.
+_NESTED = {
+    "filtered": (
+        lambda n: n.filter(_["a.g"] == "y").aggregate("c.cs"),
+        (1,),
+        "SELECT SUM(z) FROM z WHERE EXISTS (SELECT 1 FROM a JOIN p1 USING (id) WHERE a.g = 'y')",
+        None,
+    ),
+    "grouped": (
+        lambda n: n.group_by("a.g").aggregate("c.cs"),
+        (1,),
+        "SELECT g, (SELECT SUM(z) FROM z WHERE EXISTS "
+        "(SELECT 1 FROM a a2 JOIN p1 USING (id) WHERE a2.g = ga.g)) "
+        "FROM (SELECT DISTINCT g FROM a) ga",
+        {"x": 17, "y": None},
+    ),
+    "unmatched": (
+        lambda n: n.aggregate("c.cs"),
+        (3, 4),
+        "SELECT SUM(z) FROM z WHERE EXISTS (SELECT 1 FROM a JOIN p34 USING (id))",
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_NESTED))
+def test_cross_join_nested_in_a_keyed_join_refuses_its_keyless_model(nested_sql, case):
+    # The previous head of this PR gave 17 for every one of them (and 17 for
+    # every group): any joined row, matched or not, counted as c taking part.
+    query, p_ids, expected_sql, expected = _NESTED[case]
+    assert nested_sql(expected_sql) == expected
+    with pytest.raises(ValueError, match="join_cross inside the right side of a keyed join"):
+        query(_nested(p_ids)).execute()
+
+
+_NESTED_KEYED = {
+    "matched": ((1,), "TRUE", "p1", 1),
+    "filtered": ((1,), "a.g = 'y'", "p1", 0),
+    "unmatched": ((3, 4), "TRUE", "p34", 0),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_NESTED_KEYED))
+def test_keyed_model_inside_a_nested_cross_join_still_aggregates(nested_sql, case):
+    # p has the join key: its rows take part where that key matched an a row.
+    # main and the previous head of this PR give the same values.
+    p_ids, where, table, expected = _NESTED_KEYED[case]
+    query = f"SELECT COUNT(*) FROM {table} WHERE id IN (SELECT id FROM a WHERE {where})"
+    assert nested_sql(query) == expected
+    nested = _nested(p_ids)
+    if where != "TRUE":
+        nested = nested.filter(_["a.g"] == "y")
+    assert _value(nested.aggregate("p.pc"), "p.pc") == [expected]
+
+
+# -- rows of a model no LEFT JOIN pads keep a NULL join key ---------------------
+
+D = pd.DataFrame({"id": pd.array([1, 1, None], dtype="Int64")})
+
+
+@pytest.fixture(scope="module")
+def null_key_sql():
+    con = duckdb.connect()
+    for name, df in {"d": D, "b": B, "fees": B.rename(columns={"score": "fee"}), "z": ZS}.items():
+        con.register(name, df)
+    yield lambda query: con.execute(query).fetchone()[0]
+    con.close()
+
+
+def _null_key_models(backend):
+    """d(id) = 1, 1, NULL; b(id, score); c(z); bf(id, fee): b with ``fee``."""
+    frames = {"d": D, "b": B, "c": ZS, "bf": B.rename(columns={"score": "fee"})}
+    if backend == "memtable":
+        tables = {name: ibis.memtable(df) for name, df in frames.items()}
+    else:
+        con = ibis.duckdb.connect()
+        tables = {name: con.create_table(name, df) for name, df in frames.items()}
+    d = (
+        to_semantic_table(tables["d"], name="d")
+        .with_dimensions(id=_.id)
+        .with_measures(dc=_.count())
+    )
+    b = to_semantic_table(tables["b"], name="b").with_dimensions(score=_.score)
+    c = to_semantic_table(tables["c"], name="c").with_dimensions(z=_.z)
+    bf = to_semantic_table(tables["bf"], name="b").with_dimensions(fee=_.fee)
+    return d, b, c, bf
+
+
+# Count d's rows that take part in the filtered join, by row number.
+_D_ROWS = "SELECT COUNT(DISTINCT rid) FROM (SELECT row_number() OVER () AS rid, id FROM d) d "
+
+_NULL_KEY = {
+    "cross_filter": (
+        lambda d, b, c, bf: d.join_one(b, on="id").join_cross(c).filter(_["c.z"] > 8),
+        _D_ROWS + "LEFT JOIN b USING (id) CROSS JOIN z WHERE z.z > 8",
+        3,
+    ),
+    "left_spine_cross": (
+        lambda d, b, c, bf: d.join_cross(c).join_one(b, on="id").filter(_["c.z"] > 8),
+        _D_ROWS + "CROSS JOIN z LEFT JOIN b USING (id) WHERE z.z > 8",
+        3,
+    ),
+    "unmatched_filter": (
+        lambda d, b, c, bf: d.join_many(bf, on="id").filter(_["b.fee"].isnull()),
+        _D_ROWS + "LEFT JOIN fees USING (id) WHERE fees.fee IS NULL",
+        1,
+    ),
+}
+
+_DATAFUSION_CROSS = pytest.mark.xfail(
+    HAS_XORQ,
+    reason="DataFusion's schema check fails on this cross join of pandas frames; "
+    "pre-existing on main",
+    raises=ValueError,
+    strict=True,
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "backend"),
+    [
+        ("cross_filter", "plain_ibis"),
+        pytest.param("cross_filter", "memtable", marks=_DATAFUSION_CROSS),
+        ("left_spine_cross", "plain_ibis"),
+        ("unmatched_filter", "plain_ibis"),
+        ("unmatched_filter", "memtable"),
+    ],
+)
+def test_root_rows_with_a_null_join_key_keep_taking_part(null_key_sql, case, backend):
+    # main gave 3, 3 and 0; the previous head of this PR gave 2, 2 and 0.
+    query, expected_sql, expected = _NULL_KEY[case]
+    assert null_key_sql(expected_sql) == expected
+    model = query(*_null_key_models(backend))
+    assert _value(model.aggregate("d.dc"), "d.dc") == [expected]
+
+
+# -- a filtered flattened join round-trips -------------------------------------
+
+
+def _b_with(column):
+    frame = B.rename(columns={"score": column})
+    return (
+        to_semantic_table(ibis.memtable(frame), name="b")
+        .with_dimensions(**{column: getattr(_, column)})
+        .with_measures(braw=getattr(_, column).sum())
+    )
+
+
+_FLAT_ROUND_TRIP = {
+    # b's rows that take part next to an a row with id > 1.
+    "join_one": "SELECT SUM(score) FROM b WHERE id IN (SELECT id FROM a WHERE id > 1)",
+    "join_many": "SELECT SUM(score) FROM b WHERE id IN (SELECT id FROM a WHERE id > 1)",
+    "join_cross": "SELECT SUM(score) FROM b WHERE EXISTS (SELECT 1 FROM a WHERE id > 1)",
+}
+
+
+@pytest.mark.parametrize("join", sorted(_FLAT_ROUND_TRIP))
+@pytest.mark.parametrize("column", ["score", "fee"], ids=["shared_column", "own_column"])
+def test_filtered_flattened_join_round_trips(sql, join, column):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    # On join_one and join_many main gave a.ac 1, and b.braw 7 (a's score) or
+    # 20 (an own column); on join_cross DataFusion raised. The previous head of
+    # this PR raised "Filter #0 does not resolve" after the round trip.
+    expected_ac = sql("SELECT COUNT(*) FROM a WHERE id > 1")
+    expected_b = sql(_FLAT_ROUND_TRIP[join])
+    assert (expected_ac, expected_b) == (1, 30 if join == "join_cross" else 20)
+    a, b = _a(), _b_with(column)
+    joined = a.join_cross(b) if join == "join_cross" else getattr(a, join)(b, on="id")
+    flat = joined.filter(_["a.id"] > 1).as_table()
+    declared = flat.with_measures(w=lambda t, c=column: t.b[c].sum())
+    for model in (flat, from_tagged(to_tagged(flat))):
+        row = model.aggregate("a.ac", "b.braw").execute().to_dict("records")
+        assert row == [{"a.ac": expected_ac, "b.braw": expected_b}]
+    for model in (declared, from_tagged(to_tagged(declared))):
+        assert _value(model.aggregate("w"), "w") == [expected_b]

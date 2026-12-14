@@ -348,6 +348,7 @@ def _get_merged_fields(
     all_roots: list,
     field_type: str,
     source: Relation | None = None,
+    bind_join_namespace: bool = True,
 ) -> dict:
     merged = (
         _merge_fields_with_prefixing(
@@ -360,7 +361,7 @@ def _get_merged_fields(
         if all_roots
         else {}
     )
-    if field_type == "dimensions":
+    if field_type == "dimensions" and bind_join_namespace:
         return _bind_wrapper_dimensions(merged, all_roots)
     return merged
 
@@ -2186,10 +2187,19 @@ class _JoinTreeInfo:
     table_cardinalities: dict  # table_name → "one"|"many"|"cross"|"root"
     table_join_keys: dict  # table_name → {raw_col_names}
     table_ops: dict  # table_name → SemanticTableOp
-    # Models on either side of a join_cross. Each of their rows meets every
-    # row of the other side, so it takes part in the joined rows exactly when
-    # those rows exist: an empty (or filtered-out) side removes the other.
+    # Models on either side of a join_cross that no keyed join holds on its
+    # right side. Each of their rows meets every row of the other side in
+    # the joined rows, so it takes part exactly when those rows exist: an
+    # empty (or filtered-out) side removes the other. A join_cross nested on
+    # the right of a keyed join only meets the rows its key matched, so its
+    # models are not listed and need a join key to be restricted.
     keyless_tables: frozenset = frozenset()
+    # Models on either side of a join_cross nested on the right of a keyed join.
+    nested_cross_tables: frozenset = frozenset()
+    # Models that no keyed join holds on its right side. A LEFT JOIN keeps
+    # every one of their rows, so a NULL in one of their columns on the
+    # joined rows is their own value, never one the join added.
+    unpadded_tables: frozenset = frozenset()
 
 
 def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
@@ -2197,25 +2207,34 @@ def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
     table_cardinalities: dict[str, str] = {}
     table_ops: dict[str, SemanticTableOp] = {}
     keyless_tables: set[str] = set()
+    nested_cross_tables: set[str] = set()
+    unpadded_tables: set[str] = set()
 
-    def walk(node, inherited_cardinality: str | None = None) -> set[str]:
-        """Register the models under ``node``; return their names."""
+    def walk(node, inherited_cardinality: str | None = None, padded: bool = False) -> set[str]:
+        """Register the models under ``node``; return their names.
+
+        ``padded``: ``node`` is on the right side of a keyed (left) join.
+        """
         if isinstance(node, SemanticJoinOp):
-            names = walk(node.left, inherited_cardinality=inherited_cardinality)
+            names = walk(node.left, inherited_cardinality=inherited_cardinality, padded=padded)
             if inherited_cardinality == "many" or node.cardinality == "many":
                 right_cardinality = "many"
             elif inherited_cardinality == "cross" or node.cardinality == "cross":
                 right_cardinality = "cross"
             else:
                 right_cardinality = "one"
-            names |= walk(node.right, inherited_cardinality=right_cardinality)
+            names |= walk(
+                node.right,
+                inherited_cardinality=right_cardinality,
+                padded=padded or node.cardinality != "cross",
+            )
             if node.cardinality == "cross":
-                keyless_tables.update(names)
+                (nested_cross_tables if padded else keyless_tables).update(names)
             return names
         if isinstance(node, SemanticTableOp):
             source_join = getattr(node, "_source_join", None)
             if source_join is not None:
-                return walk(source_join, inherited_cardinality=inherited_cardinality)
+                return walk(source_join, inherited_cardinality=inherited_cardinality, padded=padded)
             name = node.name
             if not name:
                 return set()
@@ -2225,7 +2244,7 @@ def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
                 return set()
             roots = _find_all_root_models(node)
             if not (len(roots) == 1 and roots[0].name):
-                return walk(source, inherited_cardinality=inherited_cardinality)
+                return walk(source, inherited_cardinality=inherited_cardinality, padded=padded)
             # A pass-through wrapper used as a join operand (notably a
             # pre-join filter) is the executable source for this leg.
             # Retain it instead of silently replacing it with the raw leaf.
@@ -2235,6 +2254,8 @@ def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
             table_cardinalities[name] = inherited_cardinality
         elif name not in table_cardinalities:
             table_cardinalities[name] = "one"
+        if not padded:
+            unpadded_tables.add(name)
         return {name}
 
     walk(join_op)
@@ -2265,6 +2286,8 @@ def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
         table_join_keys=table_join_keys,
         table_ops=table_ops,
         keyless_tables=frozenset(keyless_tables),
+        nested_cross_tables=frozenset(nested_cross_tables),
+        unpadded_tables=frozenset(unpadded_tables),
     )
 
 

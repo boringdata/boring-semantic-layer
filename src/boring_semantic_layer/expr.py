@@ -899,22 +899,27 @@ def _join_query_as_table(op) -> SemanticTable | None:
     if join is None or _has_prior_aggregate(op):
         return None
     roots = _find_all_root_models(op)
-    dims, measures, calcs = (
-        _get_merged_fields(roots, kind, source=op)
-        for kind in ("dimensions", "measures", "calc_measures")
+    measures, calcs = (
+        _get_merged_fields(roots, kind, source=op) for kind in ("measures", "calc_measures")
     )
     node = op
     while node is not join and not isinstance(node, SemanticTableOp):
         if isinstance(node, SemanticLimitOp):
             return SemanticModel(
                 table=op.to_untagged(),
-                dimensions=dims,
+                dimensions=_get_merged_fields(roots, "dimensions", source=op),
                 measures={name: _refused_after_limit(name) for name in (*measures, *calcs)},
                 calc_measures={},
             )
         node = node.source
+    # The flattened model keeps the join as its provenance: it reads its
+    # dimensions in the join's namespace when it is queried, as the model it
+    # was built from does, so they stay as written (and serialize). With the
+    # join's own dimensions, each filter keeps its predicate as written: it
+    # reads the same fields, and serializes like a filter on the join itself.
+    dims = _get_merged_fields(roots, "dimensions", source=op, bind_join_namespace=False)
     return _replace_metadata_preserving_filters(
-        op, dimensions=dims, measures=measures, calc_measures=calcs
+        op, dimensions=dims, measures=measures, calc_measures=calcs, rebind_filters=False
     )
 
 
@@ -924,6 +929,7 @@ def _replace_metadata_preserving_filters(
     dimensions: Mapping[str, Dimension | Callable | dict],
     measures: Mapping[str, Measure | Callable],
     calc_measures: Mapping[str, Any],
+    rebind_filters: bool = True,
 ) -> SemanticTable:
     """Replace metadata without collapsing filters into a flat table.
 
@@ -935,6 +941,9 @@ def _replace_metadata_preserving_filters(
     route each predicate to its owning source before pre-aggregation. The
     orderings, which change no row, sort the underlying table in the order
     they were written; a filter keeps the rows' order.
+
+    With ``rebind_filters=False`` the new metadata keeps every dimension the
+    filters read, so each filter keeps its predicate unchanged.
     """
     predicates: list[
         tuple[
@@ -945,6 +954,7 @@ def _replace_metadata_preserving_filters(
             Callable | None,
         ]
     ] = []
+    kept_predicates: list = []
     orderings: list[tuple] = []
     source = op
     while isinstance(source, SemanticFilterOp | SemanticOrderByOp):
@@ -952,6 +962,7 @@ def _replace_metadata_preserving_filters(
             orderings.append(source.keys)
             source = source.source
             continue
+        kept_predicates.append(source.predicate)
         predicate_source = source.source
         get_dimensions = getattr(predicate_source, "get_dimensions", None)
         predicate_dims = dict(get_dimensions()) if get_dimensions else {}
@@ -1002,6 +1013,10 @@ def _replace_metadata_preserving_filters(
             else ()
         ),
     )
+    if not rebind_filters:
+        for predicate in reversed(kept_predicates):
+            rebuilt = SemanticFilter(source=rebuilt.op(), predicate=predicate)
+        return rebuilt
     for (
         predicate,
         predicate_dims,
@@ -1738,11 +1753,13 @@ class SemanticFilter(SemanticTable):
             kind, value = _classify_measure(fn_or_expr, scope, name, namespace=namespace)
             _store_classified_measure(name, kind, value, new_base_meas, new_calc_meas)
 
+        # The dimensions are unchanged, so each filter keeps its predicate.
         return _replace_metadata_preserving_filters(
             self.op(),
             dimensions=existing_dims,
             measures=new_base_meas,
             calc_measures=new_calc_meas,
+            rebind_filters=False,
         )
 
     def join_one(
