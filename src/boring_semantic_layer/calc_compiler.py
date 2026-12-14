@@ -1010,7 +1010,7 @@ def _topological_order(
 
 
 def lift_inline_reductions(
-    expr, virtual_agg_tbl, base_tbl, totals_virtual_agg_tbl=None, group_keys=()
+    expr, virtual_agg_tbl, base_tbl, totals_virtual_agg_tbl=None, group_keys=(), reserved_names=()
 ):
     """Lift inline reductions over the base table out of a calc expression.
 
@@ -1043,6 +1043,11 @@ def lift_inline_reductions(
 
     ``group_keys`` is the set of group-by column names of the enclosing
     aggregation; it gates the non-empty-window rewrite above.
+
+    ``reserved_names`` holds column names already taken in the enclosing
+    aggregation (e.g. anonymous names lifted from an earlier calc). Lifted
+    names skip them, so two calcs lifting different reductions of the same
+    kind never share an anonymous column.
 
     Returns ``(rewritten_expr, new_vt, new_totals_vt, lifted)`` where
     ``lifted`` maps anonymous names to the original scalar reduction
@@ -1091,8 +1096,11 @@ def lift_inline_reductions(
     for r in base_reductions:
         if id(r) in reduction_to_name:
             continue
-        anon = f"__bsl_inline_{type(r).__name__.lower()}_{counter}"
-        counter += 1
+        while True:
+            anon = f"__bsl_inline_{type(r).__name__.lower()}_{counter}"
+            counter += 1
+            if anon not in reserved_names:
+                break
         name_to_reduction[anon] = r
         reduction_to_name[id(r)] = anon
 

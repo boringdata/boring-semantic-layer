@@ -1735,6 +1735,7 @@ def _compile_aggregation(
                     base_tbl,
                     totals_virtual_agg_tbl=totals_vt,
                     group_keys=by_cols,
+                    reserved_names=agg_specs,
                 )
                 analysis = analyze_calc_expr(
                     new_expr,

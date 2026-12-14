@@ -688,3 +688,43 @@ def test_calc_measure_mixing_inline_reduction_and_measure_ref():
 
     ungrouped = model.aggregate("r").execute()
     assert ungrouped["r"].iloc[0] == pytest.approx(20.0)
+
+
+def test_calcs_lifting_same_reduction_kind_keep_distinct_columns():
+    """Two calcs lifting different reductions of the same kind must not share a column.
+
+    Each calc's lift numbers its anonymous reductions from zero, so
+    ``amount.sum()`` in one calc and ``price.sum()`` in another were both
+    named ``__bsl_inline_sum_0`` and the second calc silently read the
+    first one's column.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable(
+        {"amount": [10, 20, 30, 40], "price": [1, 2, 3, 100], "cat": ["a", "b", "a", "b"]}
+    )
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(cat=lambda t: t.cat)
+        .with_measures(n=lambda t: t.count())
+        .with_measures(
+            amount_per_row=lambda t: t.amount.sum() / t.n,
+            price_per_row=lambda t: t.price.sum() / t.n,
+            amount_pct=lambda t: t.amount.sum() / t.all(t.amount.sum()),
+            price_pct=lambda t: t.price.sum() / t.all(t.price.sum()),
+        )
+    )
+
+    df = (
+        model.group_by("cat")
+        .aggregate("amount_per_row", "price_per_row", "amount_pct", "price_pct")
+        .execute()
+        .sort_values("cat")
+    )
+    # cat='a': amount=40, price=4, n=2; cat='b': amount=60, price=102, n=2
+    assert df["amount_per_row"].tolist() == pytest.approx([20.0, 30.0])
+    assert df["price_per_row"].tolist() == pytest.approx([2.0, 51.0])
+    assert df["amount_pct"].tolist() == pytest.approx([40 / 100, 60 / 100])
+    assert df["price_pct"].tolist() == pytest.approx([4 / 106, 102 / 106])
