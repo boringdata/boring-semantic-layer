@@ -360,6 +360,24 @@ def _check_refinable_chain(name: str, base: Any, chain: Sequence[Any], overrides
         )
 
 
+def _reject_measure_filter(spec: Any, source: Any, query_mod: Any) -> None:
+    """Point a dict ``.filter()`` on a measure (not a column) at ``.having()``."""
+    raw = spec.filter if isinstance(spec, query_mod.Filter) else spec
+    if not isinstance(raw, dict):
+        return
+    measures = set(source.get_measures()) | set(source.get_calculated_measures())
+    dims = set(source.get_dimensions())
+    physical = set(source.to_untagged().columns)
+    model_name = getattr(source, "name", None)
+    for field_name in query_mod._extract_filter_fields(raw):
+        name = query_mod._normalize_field_name(field_name, measures | dims, model_name)
+        if name in measures and name not in dims and name.rsplit(".", 1)[-1] not in physical:
+            raise QueryError(
+                f"Cannot .filter() on measure {name!r}: a bound view's .filter() runs "
+                "before aggregation. Use .having() to filter on a measure."
+            )
+
+
 def _replay_step(expr: Any, step: Any) -> Any:
     """Re-apply a peeled order_by/limit step to ``expr``."""
     if isinstance(step, SemanticLimitOp):
@@ -541,12 +559,15 @@ class BoundSemanticView:
         _normalize_filter = query_mod._normalize_filter
         _normalize_post_agg_filter = query_mod._normalize_post_agg_filter
 
-        if self.spec.expr is not None:
-            filtered_source = self.source
-            for pred in self._extra_filters:
-                fn = _normalize_filter(_unfreeze_value(pred))
-                filtered_source = filtered_source.filter(fn)
+        # .filter() predicates always run on the source, before aggregation:
+        # query(filters=...) would route a dict naming a measure to HAVING.
+        filtered_source = self.source
+        for pred in self._extra_filters:
+            spec = _unfreeze_value(pred)
+            _reject_measure_filter(spec, self.source, query_mod)
+            filtered_source = filtered_source.filter(_normalize_filter(spec))
 
+        if self.spec.expr is not None:
             fn_view = _unwrap(self.spec.expr)
             res = (
                 fn_view.resolve(filtered_source)
@@ -615,7 +636,7 @@ class BoundSemanticView:
         # Declarative view
         dims = list(self.dimensions)
         meas = list(self.measures)
-        all_filters = [_unfreeze_value(f) for f in (*self.spec.filters, *self._extra_filters)]
+        all_filters = [_unfreeze_value(f) for f in self.spec.filters]
         all_having = [_unfreeze_value(h) for h in (*self.spec.having, *self._extra_having)]
 
         eff_time_range = (
@@ -646,7 +667,7 @@ class BoundSemanticView:
             else None
         )
 
-        res = self.source.query(
+        res = filtered_source.query(
             dimensions=dims or None,
             measures=meas or None,
             filters=all_filters or None,

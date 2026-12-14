@@ -786,3 +786,50 @@ def test_callable_view_limit_override_keeps_offset(flights_model):
     assert list(bound.order_by(("carrier", "desc")).execute()["carrier"]) == ["DL"]
     with pytest.raises(QueryError, match="an offset needs a limit"):
         bound.limit(None).execute()
+
+
+@pytest.fixture
+def amounts_model():
+    """Measure ``amount`` sums the physical column ``amount`` it shares a name with."""
+    con = ibis.duckdb.connect(":memory:")
+    tbl = con.create_table("sales", ibis.memtable({"day": [1, 1, 2], "amount": [6, 6, 20]}))
+    return (
+        to_semantic_table(tbl, name="sales")
+        .with_dimensions(day=lambda t: t.day)
+        .with_measures(amount=lambda t: t.amount.sum(), n=lambda t: t.count())
+        .with_views(
+            declarative=SemanticView(dimensions=["day"], measures=["amount"]),
+            shorthand={"dimensions": ["day"], "measures": ["amount"]},
+            callable=lambda t: t.group_by("day").aggregate("amount"),
+        )
+    )
+
+
+@pytest.mark.parametrize("view_name", ["declarative", "shorthand", "callable"])
+def test_view_filter_runs_before_aggregation(amounts_model, view_name):
+    """.filter() reads the physical column at row grain, never the measure (HAVING)."""
+    bound = amounts_model.view(view_name)
+    row_filter = {"field": "amount", "operator": ">", "value": 10}
+
+    def rows(b):
+        return sorted(zip(*b.execute()[["day", "amount"]].to_dict("list").values(), strict=True))
+
+    assert rows(bound) == [(1, 12), (2, 20)]
+    assert rows(bound.filter(row_filter)) == [(2, 20)]
+    assert rows(bound.refine(filters=[row_filter])) == [(2, 20)]
+    assert rows(bound.filter({"field": "sales.amount", "operator": ">", "value": 10})) == [(2, 20)]
+    # Post-aggregation predicates go through .having().
+    assert rows(bound.having(row_filter)) == [(1, 12), (2, 20)]
+    assert rows(bound.having({"field": "amount", "operator": ">", "value": 15})) == [(2, 20)]
+
+
+def test_view_filter_on_a_measure_points_at_having(flights_model):
+    bound = flights_model.with_views(
+        v=SemanticView(dimensions=["carrier"], measures=["flight_count"])
+    ).view("v")
+    measure_filter = {"field": "flight_count", "operator": ">", "value": 1}
+    with pytest.raises(QueryError, match=r"Use \.having\(\)"):
+        bound.filter(measure_filter).execute()
+    with pytest.raises(QueryError, match=r"Use \.having\(\)"):
+        bound.refine(filters=[{"operator": "AND", "conditions": [measure_filter]}]).execute()
+    assert set(bound.having(measure_filter).execute()["carrier"]) == {"AA", "UA"}
