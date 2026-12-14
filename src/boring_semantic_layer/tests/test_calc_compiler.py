@@ -785,3 +785,42 @@ def test_lifted_reduction_name_skips_user_calc_names(order):
     # k=1: x=10+20 over 2 rows; k=2,3,4: one row each.
     assert df["r"].tolist() == pytest.approx([15.0, 70.0, 100.0, 200.0])
     assert df["__bsl_inline_sum_0"].tolist() == [10, 5, 5, 5]
+
+
+@pytest.mark.parametrize(
+    ("calc", "on_empty", "on_all_rows"),
+    [
+        # SQL: count(*) + count(x) is 0 over no rows, and 5 + 5 over all.
+        (lambda t: t.all(t.n) + t.x.count(), 0, 10),
+        (lambda t: t.all(t.n) + t.n, 0, 10),
+        # SQL: sum(x) + sum(x) is NULL over no rows, and 400 + 400 over all.
+        (lambda t: t.all(t.s) + t.x.sum(), None, 800),
+    ],
+    ids=["count-inline", "count-measure", "sum-inline"],
+)
+def test_ungrouped_totals_keep_empty_input_results(calc, on_empty, on_all_rows):
+    """Without group keys, ``t.all(m)`` is ``m`` itself, with its empty-input value.
+
+    Carrying the total through a window over the filtered rows turned
+    ``count``'s 0 into NULL when no row survived the filter.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count(), s=lambda t: t.x.sum())
+        .with_measures(c=calc)
+    )
+
+    empty = model.filter(lambda t: t.k < 0).aggregate("c").execute()["c"]
+    assert len(empty) == 1
+    if on_empty is None:
+        assert pd.isna(empty.iloc[0])
+    else:
+        assert empty.iloc[0] == on_empty
+
+    assert model.aggregate("c").execute()["c"].iloc[0] == on_all_rows

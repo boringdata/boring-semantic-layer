@@ -1823,6 +1823,7 @@ def _compile_aggregation(
     # totals for those; then post-aggregation derive the calc's totals
     # value via :func:`attach_calc_totals`.
     totals_arbitrary_specs: dict[str, Callable] = {}
+    ungrouped_totals: list[str] = []
     if needs_totals and regular_specs and not nested_marker_specs:
         totals_for_base: set[str] = set()
         # Transitive expansion: for AllOf-using calcs, follow calc deps
@@ -1850,10 +1851,17 @@ def _compile_aggregation(
                 elif d in calc_specs:
                     work.append(d)
 
-        if totals_for_base:
+        if totals_for_base and not by_cols:
+            # Ungrouped: the single output row is the grand total, so each
+            # total is the measure itself. A window carried through
+            # ``arbitrary()`` would turn ``count``'s 0 into NULL when no
+            # rows survive the filters.
+            ungrouped_totals = sorted(totals_for_base)
+        elif totals_for_base:
             base_tbl, totals_arbitrary_specs = attach_windowed_totals(
                 base_tbl, regular_specs, totals_for_base, TOTALS_PREFIX
             )
+    totals_attached = bool(totals_arbitrary_specs or ungrouped_totals)
 
     if not nested_marker_specs:
         if by_cols or regular_specs or totals_arbitrary_specs:
@@ -1871,6 +1879,10 @@ def _compile_aggregation(
     else:
         real_agg_tbl = _compile_aggregation_with_nested(
             base_tbl, by_cols, regular_specs, nested_marker_specs
+        )
+    if ungrouped_totals:
+        real_agg_tbl = real_agg_tbl.mutate(
+            **{f"{TOTALS_PREFIX}{n}": real_agg_tbl[n] for n in ungrouped_totals}
         )
 
     # --- Apply dimension-grain specs ---------------------------------
@@ -1894,7 +1906,7 @@ def _compile_aggregation(
     # ``real_agg_tbl`` has those base totals as columns, we evaluate
     # each needed calc lambda against the totals columns to derive the
     # calc's totals value (constant across rows).
-    if calc_specs and totals_arbitrary_specs:
+    if calc_specs and totals_attached:
         real_agg_tbl = attach_calc_totals(
             real_agg_tbl,
             calc_specs,
@@ -1909,7 +1921,7 @@ def _compile_aggregation(
         # columns when totals were attached above. Calc compilation
         # rewrites ``Field(totals_vt, name) → Field(real_agg, "__bsl_totals__<name>")``
         # directly; no separate cross-joined table is needed.
-        real_with_totals = real_agg_tbl if totals_arbitrary_specs else None
+        real_with_totals = real_agg_tbl if totals_attached else None
         cur_known = known_with_keys | frozenset(calc_specs.keys())
 
         ordered = _topological_calc_order(calc_specs, base_tbl, known_measures)
