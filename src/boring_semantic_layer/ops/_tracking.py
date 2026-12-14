@@ -129,12 +129,31 @@ def _make_tracking_proxy(
             # corrupts source-ownership inference.
             if name in self._table.columns:
                 self._on_access(name)
+            elif any(c.startswith(f"{name}.") for c in self._table.columns):
+                # Dot-prefix navigation (``t.stories.score``) must be tracked
+                # like ``t["stories.score"]``, or ownership inference misses it.
+                return _TrackingPrefixProxy(self, name)
             return getattr(self._table, name)
 
         def __getitem__(self, name: str):
             if name in self._table.columns:
                 self._on_access(name)
             return self._table[name]
+
+    class _TrackingPrefixProxy:
+        """Resolves ``proxy.column`` as ``parent["prefix.column"]``."""
+
+        def __init__(self, parent: _TrackingProxy, prefix: str):
+            object.__setattr__(self, "_parent", parent)
+            object.__setattr__(self, "_prefix", prefix)
+
+        def __getattr__(self, name: str):
+            if name.startswith("_"):
+                raise AttributeError(name)
+            return self._parent[f"{self._prefix}.{name}"]
+
+        def __getitem__(self, name: str):
+            return self._parent[f"{self._prefix}.{name}"]
 
     return _TrackingProxy(table, on_access)
 

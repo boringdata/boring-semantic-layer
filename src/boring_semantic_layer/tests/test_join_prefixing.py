@@ -1313,5 +1313,37 @@ class TestCollidingRawColumnPrefixFilter:
             ).aggregate("comments.cnt").execute()
 
 
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_join_wrapper_measure_dot_access_keeps_owning_grain(join):
+    """t.stories.score.sum() on a join must aggregate stories like t["stories.score"]."""
+    from ibis import _
+
+    comments = to_semantic_table(
+        ibis.memtable({"id": [1, 2, 3], "story_id": [10, 10, 20], "score": [1, 100, 5]}),
+        name="comments",
+    ).with_measures(cnt=_.count())
+    stories = to_semantic_table(
+        ibis.memtable({"id": [10, 20], "score": [80, 10], "title": ["keep", "drop"]}),
+        name="stories",
+    ).with_dimensions(title=_.title)
+    joined = getattr(comments, join)(stories, lambda c, s: c.story_id == s.id).with_measures(
+        dot=lambda t: t.stories.score.sum(),
+        deferred=_.stories.score.sum(),
+        bracket=lambda t: t["stories.score"].sum(),
+    )
+
+    df = (
+        joined.group_by("stories.title")
+        .aggregate("dot", "deferred", "bracket")
+        .execute()
+        .sort_values("stories.title")
+    )
+    # Story 10 has two comments; summing over joined rows would give 160.
+    assert df.to_dict("records") == [
+        {"stories.title": "drop", "dot": 10, "deferred": 10, "bracket": 10},
+        {"stories.title": "keep", "dot": 80, "deferred": 80, "bracket": 80},
+    ]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
