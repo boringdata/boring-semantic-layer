@@ -4,7 +4,6 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-import ibis
 from ibis.common.collections import FrozenDict
 from ibis.common.deferred import Deferred
 from ibis.expr import types as ir
@@ -76,7 +75,6 @@ _BLOCKED_IBIS_METHODS = [
     "any_left_join",
     "as_scalar",
     "asof_join",
-    "bind",
     "cache",
     "cast",
     "count",
@@ -488,74 +486,88 @@ class SemanticTable(ir.Table):
         """Return the graph repr of the underlying operation."""
         return repr(self.op())
 
+    @classmethod
+    def _from_op(cls, op) -> SemanticTable:
+        op_to_cls = {
+            SemanticTableOp: SemanticModel,
+            SemanticJoinOp: SemanticJoin,
+            SemanticFilterOp: SemanticFilter,
+            SemanticGroupByOp: SemanticGroupBy,
+            SemanticAggregateOp: SemanticAggregate,
+            SemanticOrderByOp: SemanticOrderBy,
+            SemanticLimitOp: SemanticLimit,
+            SemanticUnnestOp: SemanticUnnest,
+            SemanticProjectOp: SemanticProject,
+        }
+        target_cls = op_to_cls.get(type(op), cls)
+        obj = object.__new__(target_cls)
+        ir.Table.__init__(obj, op)
+        return obj
+
+    def bind(self, con) -> SemanticTable:
+        """Bind unbound or previously-bound table references to a backend or table(s)."""
+        from .ops import _bind_semantic_op
+
+        return SemanticTable._from_op(_bind_semantic_op(self.op(), con))
+
     def to_untagged(self):
         return self.op().to_untagged()
 
     def to_tagged(self, aggregate_cache_storage=None):
         return to_tagged(self, aggregate_cache_storage=aggregate_cache_storage)
 
-    def execute(self, **kwargs):
+    def _prepare_untagged(self, backend=None):
+        _ensure_executable(self)
+        target = self.bind(backend) if backend is not None else self
+        return to_untagged(target)
+
+    def execute(self, *, backend=None, **kwargs):
         # Accept kwargs for ibis compatibility (params, limit, etc)
-        from .ops import _rebind_to_canonical_backend
+        return self._prepare_untagged(backend=backend).execute(**kwargs)
 
-        _ensure_executable(self)
-        return _rebind_to_canonical_backend(to_untagged(self)).execute(**kwargs)
+    def compile(self, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).compile(**kwargs)
 
-    def compile(self, **kwargs):
-        from .ops import _rebind_to_canonical_backend
+    def sql(self, dialect=None, *, backend=None, **kwargs):
+        from ._xorq import get_ibis_module
 
-        _ensure_executable(self)
-        return _rebind_to_canonical_backend(to_untagged(self)).compile(**kwargs)
+        untagged = self._prepare_untagged(backend=backend)
+        if dialect is not None:
+            kwargs["dialect"] = dialect
+        return get_ibis_module(untagged).to_sql(untagged, **kwargs)
 
-    def sql(self, **kwargs):
-        from .ops import _rebind_to_canonical_backend
+    def to_pandas(self, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_pandas(**kwargs)
 
-        _ensure_executable(self)
-        return ibis.to_sql(_rebind_to_canonical_backend(to_untagged(self)), **kwargs)
+    def to_pyarrow(self, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_pyarrow(**kwargs)
 
-    def to_pandas(self, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_pandas(**kwargs)
+    def to_pyarrow_batches(self, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_pyarrow_batches(**kwargs)
 
-    def to_pyarrow(self, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_pyarrow(**kwargs)
+    def to_polars(self, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_polars(**kwargs)
 
-    def to_pyarrow_batches(self, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_pyarrow_batches(**kwargs)
+    def to_csv(self, path, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_csv(path, **kwargs)
 
-    def to_polars(self, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_polars(**kwargs)
+    def to_parquet(self, path, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_parquet(path, **kwargs)
 
-    def to_csv(self, path, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_csv(path, **kwargs)
+    def to_parquet_dir(self, path, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_parquet_dir(path, **kwargs)
 
-    def to_parquet(self, path, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_parquet(path, **kwargs)
+    def to_json(self, path, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_json(path, **kwargs)
 
-    def to_parquet_dir(self, path, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_parquet_dir(path, **kwargs)
+    def to_xlsx(self, path, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_xlsx(path, **kwargs)
 
-    def to_json(self, path, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_json(path, **kwargs)
+    def to_pandas_batches(self, *, backend=None, **kwargs):
+        return self._prepare_untagged(backend=backend).to_pandas_batches(**kwargs)
 
-    def to_xlsx(self, path, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_xlsx(path, **kwargs)
-
-    def to_pandas_batches(self, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_pandas_batches(**kwargs)
-
-    def to_sql(self, **kwargs):
-        _ensure_executable(self)
-        return self.to_untagged().to_sql(**kwargs)
+    def to_sql(self, dialect=None, *, backend=None, **kwargs):
+        return self.sql(dialect=dialect, backend=backend, **kwargs)
 
 
 def _make_blocked_method(name):

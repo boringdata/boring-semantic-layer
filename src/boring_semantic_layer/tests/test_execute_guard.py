@@ -66,7 +66,16 @@ def customers(con):
 
 @pytest.mark.parametrize(
     "sink",
-    ["execute", "to_pandas", "to_pyarrow", "to_polars", "to_pandas_batches", "sql", "compile"],
+    [
+        "execute",
+        "to_pandas",
+        "to_pyarrow",
+        "to_polars",
+        "to_pandas_batches",
+        "sql",
+        "to_sql",
+        "compile",
+    ],
 )
 def test_bare_model_refuses_output_sinks(model, sink):
     with pytest.raises(QueryError, match="definition, not a query"):
@@ -103,6 +112,31 @@ def test_bare_join_is_a_definition(model, customers):
     joined = model.join_one(customers, on="cust")
     with pytest.raises(QueryError, match="definition, not a query"):
         joined.execute()
+
+
+def test_join_op_sinks_refuse_raw_rows_too(con, model, customers):
+    # The op's own sinks used to skip the guard, bound or unbound.
+    unbound = to_semantic_table(
+        ibis.table({"cust": "string", "region": "string"}, name="customers")
+    ).with_dimensions(cust=lambda t: t.cust)
+    sinks = [
+        ("execute", {}),
+        ("execute", {"backend": con}),
+        ("compile", {}),
+        ("compile", {"backend": con}),
+        ("sql", {}),
+        ("sql", {"dialect": "duckdb"}),
+        ("sql", {"dialect": "postgres", "backend": con}),
+    ]
+    for joined in (model.join_one(customers, on="cust"), model.join_one(unbound, on="cust")):
+        for sink, kwargs in sinks:
+            with pytest.raises(QueryError, match="definition, not a query"):
+                getattr(joined.op(), sink)(**kwargs)
+
+    # Raw joined rows stay one explicit call away.
+    rows = model.join_one(customers, on="cust").op().to_untagged().execute()
+    assert len(rows) == 3
+    assert {"cust", "amt", "region"} <= set(rows.columns)
 
 
 def test_group_by_without_aggregate_is_an_incomplete_query(model):
@@ -237,3 +271,17 @@ def test_pre_aggregation_mutate_registers_a_dimension(model):
 def test_pre_aggregation_mutate_result_is_still_a_definition(model):
     with pytest.raises(QueryError, match="definition, not a query"):
         model.mutate(big=lambda t: t.amt > 15).execute()
+
+
+def test_unbound_model_refuses_execute_with_backend_and_sql_with_dialect(con):
+    unbound = (
+        to_semantic_table(ibis.table({"cust": "string", "amt": "float64"}, name="orders"))
+        .with_dimensions(cust=lambda t: t.cust)
+        .with_measures(revenue=lambda t: t.amt.sum())
+    )
+    with pytest.raises(QueryError, match="definition, not a query"):
+        unbound.execute(backend=con)
+    with pytest.raises(QueryError, match="definition, not a query"):
+        unbound.sql(dialect="duckdb")
+    with pytest.raises(QueryError, match="definition, not a query"):
+        unbound.to_sql(dialect="duckdb")
