@@ -554,7 +554,21 @@ def compile_calc_measure(
             if prefixed in rwt_columns:
                 subs[Field(totals_vt_op, col_name)] = Field(rwt_op, prefixed)
 
-    rewritten = op.replace(subs)
+    def bind(node, kwargs):
+        if node in subs:
+            return subs[node]
+        bound = node.__recreate__(kwargs) if kwargs else node
+        # DataFusion truncates integer / integer. Check the real types after
+        # binding, and keep totals exact when used outside true division.
+        if (
+            type(bound) is ibis_ops.Divide  # FloorDivide is a subclass.
+            and bound.left.dtype.is_integer()
+            and bound.right.dtype.is_integer()
+        ):
+            return ibis_ops.Divide(bound.left, ibis_ops.Cast(bound.right, to="float64"))
+        return bound
+
+    rewritten = op.replace(bind)
 
     # Verify no Field reference to the totals virtual table survived the
     # rewrite; an unsubstituted reference reaches ibis as

@@ -98,6 +98,43 @@ def test_integer_measure_over_integer_total_is_a_ratio(model):
     assert _shares(model.with_measures(share=lambda t: t.total / t.all(t.total))) == SUM_SHARE
 
 
+@pytest.mark.parametrize(
+    ("measure", "expected"),
+    [("total", SUM_SHARE), ("n", {"A": 3 / 4, "B": 1 / 4}), ("twice", SUM_SHARE)],
+)
+def test_inline_integer_share(model, measure, expected):
+    # SUM, COUNT and calculated totals take different paths through the planner.
+    df = (
+        model.with_measures(n=lambda t: t.count(), twice=lambda t: t.total * 2)
+        .group_by("carrier")
+        .aggregate(measure)
+        .mutate(share=lambda t: t[measure] / t.all(t[measure]))
+        .execute()
+    )
+    assert dict(zip(df.carrier, df.share, strict=True)) == pytest.approx(expected)
+
+
+def test_inline_floor_division_stays_integral(model):
+    df = (
+        model.group_by("carrier")
+        .aggregate("total")
+        .mutate(percent=lambda t: (100 * t.total) // t.all(t.total))
+        .execute()
+    )
+    assert dict(zip(df.carrier, df.percent, strict=True)) == {"A": 37, "B": 62}
+
+
+def test_integer_total_outside_division_stays_exact():
+    large = 2**53 + 1
+    model = (
+        to_semantic_table(ibis.memtable({"g": ["A", "B"], "v": [large, 0]}), "data")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(total=lambda t: t.v.sum())
+    )
+    df = model.group_by("g").aggregate("total").mutate(grand=lambda t: t.all(t.total)).execute()
+    assert df.grand.tolist() == [large, large]
+
+
 def test_percent_of_total_is_order_independent():
     """Declaration order must not change the answer."""
     data = ibis.memtable({"carrier": ["AA", "UA", "DL", "WN", "B6"] * 10})
@@ -140,30 +177,6 @@ def test_chain_mutate_after_order_by_is_refused(model):
             .order_by("carrier")
             .mutate(share=lambda t: t.total / t.all(t.total))
         )
-    # The surviving spellings agree with each other.
-    assert _shares(model.with_measures(share=lambda t: t.total / t.all(t.total))) == SUM_SHARE
-    # The direct-on-the-aggregate spelling, pinned on duckdb: the memtable →
-    # canonical-backend path truncates this integer ratio to 0.0 (pre-existing
-    # xorq/DataFusion flavor defect, independent of the mutate desugaring —
-    # the compiled SQL carries the float cast and duckdb executes it).
-    con = ibis.duckdb.connect(":memory:")
-    tbl = con.create_table(
-        "flights_chain",
-        {"carrier": ["A", "A", "A", "B"], "distance": [10, 20, 30, 100]},
-    )
-    duck_model = (
-        to_semantic_table(tbl, "flights")
-        .with_dimensions(carrier=lambda t: t.carrier)
-        .with_measures(total=lambda t: t.distance.sum())
-    )
-    df = (
-        duck_model.group_by("carrier")
-        .aggregate("total")
-        .mutate(share=lambda t: t.total / t.all(t.total))
-        .execute()
-    )
-    got = {k: pytest.approx(float(v)) for k, v in zip(df["carrier"], df["share"], strict=True)}
-    assert got == SUM_SHARE
 
 
 def test_chain_mutate_total_of_a_mean_measure_is_refused(model):
