@@ -26,6 +26,7 @@ from .errors import (
 from .expr import (
     SemanticModel,
     SemanticTable,
+    to_ibis,
     to_untagged,
 )
 from .ops import (
@@ -50,6 +51,7 @@ __all__ = [
     "SerializationError",
     "UnknownFieldError",
     "to_semantic_table",
+    "to_ibis",
     "to_untagged",
     "entity_dimension",
     "time_dimension",

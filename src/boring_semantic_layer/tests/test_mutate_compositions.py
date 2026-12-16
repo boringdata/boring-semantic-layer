@@ -275,28 +275,25 @@ class TestMutateAfterAggregate:
 
 
 class TestMutateFilterMutate:
-    """Post-aggregation ``.mutate()`` on a filtered/ordered/limited result is
-    refused: the result of a query is a plain table, not a semantic model.
-    Row math over results is spelled ``.to_untagged().mutate(...)``; the
-    direct ``aggregate().mutate()`` (measure path) still works and is pinned
-    by TestMutateAfterAggregate above.
+    """Post-aggregation ``.mutate()`` on a filtered/ordered/limited result
+    delegates to the compiled Ibis table and matches ``.to_ibis().mutate(...)``.
     """
 
-    def test_second_mutate_after_filter_is_refused(self, flights_model):
-        from boring_semantic_layer.errors import QueryError
-
+    def test_second_mutate_after_filter_succeeds(self, flights_model):
         chained = (
             flights_model.group_by("carrier")
             .aggregate("flight_count", "total_distance")
             .mutate(avg_distance=lambda t: t.total_distance / t.flight_count)
             .filter(lambda t: t.avg_distance > 200)
         )
-        with pytest.raises(QueryError, match="to_untagged"):
-            chained.mutate(rnk=lambda t: t.avg_distance.rank())
-
-        # The sanctioned spelling: drop to ibis for row math over the result.
         df = (
-            chained.to_untagged()
+            chained.mutate(rnk=lambda t: t.avg_distance.rank())
+            .execute()
+            .sort_values("avg_distance")
+            .reset_index(drop=True)
+        )
+        expected = (
+            chained.to_ibis()
             .mutate(rnk=lambda t: t.avg_distance.rank())
             .execute()
             .sort_values("avg_distance")
@@ -304,29 +301,24 @@ class TestMutateFilterMutate:
         )
         # Only DL (600) and UA (350) survive; rank computed over the 2 rows.
         assert df["rnk"].tolist() == [0, 1]
+        assert df.equals(expected)
 
-    def test_mutate_after_limit_is_refused(self, flights_model):
-        from boring_semantic_layer.errors import QueryError
-
+    def test_mutate_after_limit_succeeds(self, flights_model):
         limited = (
             flights_model.group_by("carrier").aggregate("flight_count").order_by("carrier").limit(2)
         )
-        with pytest.raises(QueryError, match="to_untagged"):
-            limited.mutate(doubled=lambda t: t.flight_count * 2)
-
-        df = limited.to_untagged().mutate(doubled=lambda t: t.flight_count * 2).execute()
+        df = limited.mutate(doubled=lambda t: t.flight_count * 2).execute()
+        expected = limited.to_ibis().mutate(doubled=lambda t: t.flight_count * 2).execute()
         assert len(df) == 2
         assert df["doubled"].tolist() == (df["flight_count"] * 2).tolist()
+        assert df.equals(expected)
 
-    def test_mutate_after_order_by_is_refused(self, flights_model):
-        from boring_semantic_layer.errors import QueryError
-
+    def test_mutate_after_order_by_succeeds(self, flights_model):
         ordered = flights_model.group_by("carrier").aggregate("flight_count").order_by("carrier")
-        with pytest.raises(QueryError, match="to_untagged"):
-            ordered.mutate(doubled=lambda t: t.flight_count * 2)
-
-        df = ordered.to_untagged().mutate(doubled=lambda t: t.flight_count * 2).execute()
+        df = ordered.mutate(doubled=lambda t: t.flight_count * 2).execute()
+        expected = ordered.to_ibis().mutate(doubled=lambda t: t.flight_count * 2).execute()
         assert df["doubled"].tolist() == (df["flight_count"] * 2).tolist()
+        assert df.equals(expected)
 
 
 class TestPreAggregateMutate:

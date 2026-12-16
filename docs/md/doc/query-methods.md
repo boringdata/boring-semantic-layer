@@ -449,9 +449,9 @@ result = daily_flights.mutate(
 <bslquery code-block="query_window_example"></bslquery>
 
 **Key points:**
-- Window functions are applied via `.mutate()` **directly on the aggregate** (before `.order_by()`/`.limit()` — after those the result is a plain table and `.mutate()` raises)
+- Window functions are applied via `.mutate()` **directly on the aggregate** (before `.order_by()`/`.limit()`), where they stay on the semantic measure path
 - Give each window its own ordering via the keyword form of `.over()` (e.g. `rows=(None, 0), order_by="origin"`)
-- For row math over a *filtered* result, drop to ibis explicitly with `.to_untagged().mutate(...)`
+- After `.filter()`/`.order_by()`/`.limit()` the result is a plain table: `.mutate(...)` there is ibis row math over the result rows and returns an ibis table (the same as `.to_ibis().mutate(...)`)
 
 For comprehensive examples including lag/lead, moving averages, and ranking, see [Window Functions](/advanced/windowing).
 

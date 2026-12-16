@@ -16,7 +16,6 @@ import ibis
 import pytest
 
 from boring_semantic_layer import to_semantic_table
-from boring_semantic_layer.errors import QueryError
 
 
 @pytest.fixture
@@ -125,15 +124,15 @@ def test_percent_of_total_is_order_independent():
 
 
 def test_chain_mutate_after_order_by_is_refused(model):
-    """``aggregate().order_by().mutate()`` sees only grouped rows.
+    """``aggregate().order_by().mutate()`` delegates to a plain Ibis table.
 
-    A window sum over them equals the true total only for SUM/COUNT
-    measures, so the spelling is refused outright: post-aggregation row
-    math belongs on ``.to_untagged()``, and totals belong on the model
-    (calc measure) or directly on the aggregate, where they are computed
-    from the underlying rows.
+    ``t.all(...)`` is a semantic measure-scope primitive, so calling it on a
+    post-``order_by`` ``.mutate()`` raises ``AttributeError`` rather than
+    silently summing grouped rows; totals belong on the model (calc measure)
+    or directly on the aggregate, where they are computed from the underlying
+    rows.
     """
-    with pytest.raises(QueryError, match="to_untagged"):
+    with pytest.raises(AttributeError, match="all"):
         (
             model.group_by("carrier")
             .aggregate("total")
@@ -169,12 +168,12 @@ def test_chain_mutate_after_order_by_is_refused(model):
 def test_chain_mutate_total_of_a_mean_measure_is_refused(model):
     """Summing per-group means is not the overall mean — refuse, don't guess.
 
-    The old chain spelling returned a window sum that disagreed with the
-    identical calc-measure formula (0.167 vs 0.5). The chain spelling is now
-    refused entirely; the measure path computes the true overall mean from
-    the underlying rows, so both surviving spellings agree.
+    The chain spelling delegates to a plain Ibis table where ``t.all()``
+    does not exist (raising ``AttributeError``); the measure path computes
+    the true overall mean from the underlying rows, so both surviving
+    spellings agree.
     """
-    with pytest.raises(QueryError, match="to_untagged"):
+    with pytest.raises(AttributeError, match="all"):
         (
             model.group_by("carrier")
             .aggregate("avg")

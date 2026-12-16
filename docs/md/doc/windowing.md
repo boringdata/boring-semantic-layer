@@ -274,7 +274,7 @@ result = weekend_revenue.mutate(
 
 ## Key Takeaways
 
-- **Window functions go on the aggregate**: apply `.mutate()` directly on the `aggregate()` result, before `.order_by()`/`.limit()` (after those the result is a plain table and `.mutate()` raises — use `.to_untagged().mutate(...)` there)
+- **Window functions go on the aggregate**: apply `.mutate()` directly on the `aggregate()` result, before `.order_by()`/`.limit()` (after those the result is a plain table, and `.mutate()` there is ibis row math over the result rows, the same as `.to_ibis().mutate(...)`)
 - **Each window carries its own ordering**: pass `order_by=` inside the window (e.g. `.over(rows=(-6, 0), order_by="sale_date")` or `.lag().over(order_by="sale_date")`)
 - **Flexible windows**: Define windows by rows (`rows=(n, m)`) or ranges
 - **Common patterns**:
