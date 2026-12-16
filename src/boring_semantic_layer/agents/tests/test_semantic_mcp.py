@@ -38,8 +38,8 @@ def sample_models(con):
         },
     )
 
-    flights_tbl = con.create_table("flights", flights_df, overwrite=True)
-    carriers_tbl = con.create_table("carriers", carriers_df, overwrite=True)
+    flights_tbl = con.create_table("flights_mcp", flights_df, overwrite=True)
+    carriers_tbl = con.create_table("carriers_mcp", carriers_df, overwrite=True)
 
     # Model with time dimension
     flights_model = (
@@ -855,3 +855,35 @@ class TestSearchDimensionValues:
                 assert "count" in item
                 assert isinstance(item["count"], int)
                 assert item["count"] > 0
+
+
+@pytest.mark.asyncio
+async def test_mcp_rejects_undeclared_fields(sample_models):
+    payload = {"model_name": "flights", "measures": ["flight_count"]}
+    periods = {
+        **payload,
+        "current_time_range": {"start": "2024-01-11", "end": "2024-01-20"},
+        "previous_time_range": {"start": "2024-01-01", "end": "2024-01-10"},
+        "get_chart": False,
+    }
+    async with Client(MCPSemanticModel(models=sample_models)) as client:
+        with pytest.raises(ToolError, match="dep_delay"):
+            await client.call_tool("query_model", {**payload, "dimensions": ["dep_delay"]})
+        with pytest.raises(ToolError, match="dep_delay"):
+            await client.call_tool(
+                "compare_periods",
+                {
+                    **periods,
+                    "filters": [{"field": "dep_delay", "operator": ">", "value": 1}],
+                },
+            )
+        with pytest.raises(ToolError, match="dep_delay"):
+            await client.call_tool(
+                "search_dimension_values",
+                {
+                    "model_name": "flights",
+                    "dimension_name": "dep_delay",
+                },
+            )
+        result = await client.call_tool("compare_periods", periods)
+        assert "flight_count_delta" in json.loads(result.content[0].text)["columns"]

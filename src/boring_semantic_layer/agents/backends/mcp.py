@@ -247,6 +247,7 @@ class MCPSemanticModel(FastMCP):
 
             model = self.models[model_name]
             query_result = model.query(
+                strict_semantic_boundaries=True,
                 dimensions=dimensions,
                 measures=measures,
                 filters=filters or [],
@@ -399,6 +400,7 @@ class MCPSemanticModel(FastMCP):
 
             model = self.models[model_name]
             query_result = model.compare_periods(
+                strict_semantic_boundaries=True,
                 dimensions=dimensions,
                 measures=measures,
                 current_time_range=current_time_range,

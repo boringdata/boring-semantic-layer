@@ -166,6 +166,10 @@ Get the available time range for time-series data in a model.
 
 Execute queries against a semantic model with dimensions, measures, filters, and optional chart specifications.
 
+The MCP tools `query_model` and `compare_periods` and the HTTP endpoints `/query` and `/compare-periods` accept only declared dimensions and measures. A measure may still use an underlying column such as `cost` internally. To filter by that column, expose it as a dimension.
+
+In Python, pass `strict_semantic_boundaries=True` to `query()` or `compare_periods()` for the same checks. Use dictionary filters in strict mode. String and callable filters are rejected because their field references cannot be checked in advance.
+
 **Parameters:**
 - `model_name` (str): Name of the model to query
 - `dimensions` (list[str]): List of dimension names to group by
