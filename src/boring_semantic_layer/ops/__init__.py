@@ -37,9 +37,13 @@ from ._core import (
     _get_merged_fields,
     _has_prior_aggregate,
     _is_deferred,
+    _is_join_table,
+    _join_namespace,
+    _lineage_join,
     _make_schema,
     _resolve_expr,
     _unwrap,
+    _with_derived_dimensions,
     make_bare_ref_lambda,
 )
 from ._normalize import (
@@ -76,6 +80,8 @@ __all__ = [
     "_extract_join_key_columns",
     "_find_all_root_models",
     "_get_merged_fields",
+    "_join_namespace",
+    "_lineage_join",
     "_has_prior_aggregate",
     "_is_deferred",
     "_make_schema",
@@ -85,6 +91,8 @@ __all__ = [
     "_rebind_to_canonical_backend",
     "_resolve_expr",
     "_unwrap",
+    "_is_join_table",
+    "_with_derived_dimensions",
     "make_bare_ref_lambda",
 ]
 

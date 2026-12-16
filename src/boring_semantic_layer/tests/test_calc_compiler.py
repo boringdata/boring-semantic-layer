@@ -223,6 +223,7 @@ def test_multiple_allof_calcs_share_one_totals_per_measure():
     ``OVER (...)`` window per AllOf-referenced measure. Locking the
     "one totals per measure" property guards against an O(n²) regression.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -260,6 +261,7 @@ def test_multiple_allof_calcs_share_one_totals_per_measure():
 
 def test_apply_calc_measures_join_with_mean_totals():
     """Joined model: t.all over a non-sum measure recomputes totals from base."""
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -318,6 +320,7 @@ def test_apply_calc_measures_non_sum_totals(reducer, expected_total, per_group):
     common non-sum reductions: per-group sums-of-medians or sum-of-mins
     would be obviously wrong.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -368,6 +371,7 @@ def test_cast_to_float_survives_int_measure_substitution():
     behavior end-to-end with a count-style integer measure and a
     ``cast('float64')``-using calc.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -419,6 +423,7 @@ def test_joined_model_totals_via_windowed_aggregation():
     ``arbitrary()``. There is no cross-join, so the shared-ancestor
     optimization can't kick in.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -480,6 +485,7 @@ def test_joined_model_totals_does_not_emit_cross_join():
     this in SQL prevents a regression to the shared-ancestor cross-join
     pattern that would silently return zero rows on some backends.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -508,7 +514,7 @@ def test_attach_windowed_totals_helper():
     """``attach_windowed_totals`` adds ``__bsl_totals__<name>`` columns.
 
     Direct unit test: each base measure gets a window-aggregated
-    column on the base table, plus an arbitrary() spec for the
+    column on the base table, plus a carry spec (min/any) for the
     per-group aggregation.
     """
     from boring_semantic_layer.calc_compiler import (
@@ -524,7 +530,7 @@ def test_attach_windowed_totals_helper():
         "v_sum": lambda t: t.v.sum(),
         "v_mean": lambda t: t.v.mean(),
     }
-    new_base, totals_arbitrary_specs = attach_windowed_totals(base, agg_specs, ["v_sum", "v_mean"])
+    new_base, totals_carry_specs = attach_windowed_totals(base, agg_specs, ["v_sum", "v_mean"])
     # Two new columns added to the base.
     assert f"{TOTALS_PREFIX}v_sum" in new_base.columns
     assert f"{TOTALS_PREFIX}v_mean" in new_base.columns
@@ -532,8 +538,8 @@ def test_attach_windowed_totals_helper():
     materialized = new_base.execute()
     assert (materialized[f"{TOTALS_PREFIX}v_sum"] == 100).all()
     assert (materialized[f"{TOTALS_PREFIX}v_mean"] == 25.0).all()
-    # The arbitrary specs return the totals when applied to the base.
-    assert set(totals_arbitrary_specs) == {
+    # The carry specs return the totals when applied to the base.
+    assert set(totals_carry_specs) == {
         f"{TOTALS_PREFIX}v_sum",
         f"{TOTALS_PREFIX}v_mean",
     }
@@ -549,6 +555,7 @@ def test_attach_calc_totals_handles_calc_of_calc():
     helper should add ``__bsl_totals__avg`` computed from
     ``__bsl_totals__total_distance / __bsl_totals__total_count``.
     """
+
     from boring_semantic_layer import to_semantic_table
 
     con = xo.duckdb.connect()
@@ -645,3 +652,407 @@ def test_lift_inline_reductions_routes_window_to_totals():
     assert new_totals_id in rels_for_anon, (
         "expected Field(new_totals_vt, anon) for the windowed reduction"
     )
+
+
+def test_prepare_totals_specs_partitions_tier1_and_tier2():
+    """Count/Min/Max/Any/All go to Tier 1; Sum, Mean and non-decomposable ops to Tier 2."""
+    from boring_semantic_layer.calc_compiler import prepare_totals_specs
+
+    base = xibis.table({"g": "string", "v": "int64", "flag": "boolean"}, "tier_part")
+    regular_specs = {
+        "v_sum": lambda t: t.v.sum(),
+        "v_rows": lambda t: t.count(),
+        "v_cnt": lambda t: t.v.count(),
+        "v_min": lambda t: t.v.min(),
+        "v_max": lambda t: t.v.max(),
+        "v_any": lambda t: t.flag.any(),
+        "v_all": lambda t: t.flag.all(),
+        "v_mean": lambda t: t.v.mean(),
+        "v_median": lambda t: t.v.median(),
+        "v_nunique": lambda t: t.g.nunique(),
+    }
+    specs_before = dict(regular_specs)
+    tier1_reagg, tier2_names = prepare_totals_specs(base, regular_specs, list(regular_specs))
+    assert tier1_reagg == {
+        "v_rows": "sum",
+        "v_cnt": "sum",
+        "v_min": "min",
+        "v_max": "max",
+        "v_any": "any",
+        "v_all": "all",
+    }
+    assert set(tier2_names) == {"v_sum", "v_mean", "v_median", "v_nunique"}
+    # No hidden helper specs are added for any measure.
+    assert regular_specs == specs_before
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    ["array<int64>", "struct<a: int64>", "map<string, int64>"],
+)
+def test_carry_constant_total_col_raises_for_non_orderable_types(dtype):
+    """Non-orderable, non-boolean types raise TotalsNotAvailableError instead of arbitrary()."""
+    from boring_semantic_layer.calc_compiler import (
+        TotalsNotAvailableError,
+        _carry_constant_total_col,
+    )
+
+    t = xibis.table({"c": dtype}, "non_orderable")
+    with pytest.raises(TotalsNotAvailableError, match="non-orderable"):
+        _carry_constant_total_col(t.c)
+
+
+def test_carry_constant_total_col_carries_json_with_min():
+    """JSON is carried with MIN: the value is constant per group, so MIN need not order."""
+    from boring_semantic_layer.calc_compiler import _carry_constant_total_col
+
+    t = xibis.table({"c": "json"}, "json_total")
+    carried = _carry_constant_total_col(t.c)
+    assert type(carried.op()).__name__ == "Min"
+
+
+def test_ibis_calc_scope_nested_all_is_idempotent():
+    """IbisCalcScope.all(t.all(x)) returns the totals-table reference unchanged."""
+    from boring_semantic_layer.calc_compiler import evaluate_calc_lambda
+
+    base = xibis.table({"g": "string", "v": "int64"}, "scope_nested")
+    expr_single, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.m),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    expr_nested, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.all(t.m)),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    assert expr_single.op() == expr_nested.op()
+
+    expr_compound_single, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.m) + 1,
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    expr_compound_nested, _, _ = evaluate_calc_lambda(
+        lambda t: t.all(t.all(t.m) + 1),
+        base,
+        known_measures=frozenset({"m"}),
+        virtual_agg_schema={"m": "int64"},
+    )
+    assert expr_compound_single.op() == expr_compound_nested.op()
+
+
+def test_prepare_totals_specs_keeps_every_sum_and_mean_pre_agg():
+    """Sum and Mean totals of every type stay in Tier 2.
+
+    Re-summing per-group partial sums in another order or type cancels
+    (``1e16 + 1`` and ``-1e16`` in different groups), overflows (SQLite
+    ``SUM(integer)``) or widens past the measure's type (DuckDB
+    ``HUGEINT``), so only order- and type-safe reductions are Tier 1.
+    """
+    from boring_semantic_layer.calc_compiler import prepare_totals_specs
+
+    base = xibis.table(
+        {
+            "g": "string",
+            "i": "int64",
+            "u": "uint64",
+            "f": "float64",
+            "d": "decimal(10, 2)",
+            "b": "boolean",
+        },
+        "tier_types",
+    )
+    sum_mean = {
+        f"{col}_{agg}": (lambda t, _c=col, _a=agg: getattr(t[_c], _a)())
+        for col in ("i", "u", "f", "d", "b")
+        for agg in ("sum", "mean")
+    }
+    regular_specs = {**sum_mean, "f_min": lambda t: t.f.min(), "rows": lambda t: t.count()}
+    tier1_reagg, tier2_names = prepare_totals_specs(base, regular_specs, list(regular_specs))
+    assert set(tier2_names) == set(sum_mean)
+    assert tier1_reagg == {"f_min": "min", "rows": "sum"}
+
+
+def test_calc_measure_mixing_inline_reduction_and_measure_ref():
+    """Mixing an inline reduction with a measure reference must not raise IntegrityError (#314)."""
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable({"amount": [10, 20, 30], "cat": ["a", "b", "a"]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(cat=lambda t: t.cat)
+        .with_measures(
+            n=lambda t: t.count(),
+            r=lambda t: t.amount.sum() / t.n,
+            r_all_n=lambda t: t.amount.sum() / t.all(t.n),
+            n_over_all_amount=lambda t: t.n / t.all(t.amount.sum()),
+        )
+        .with_measures(
+            share_of_r=lambda t: t.r / t.all(t.r),
+        )
+    )
+
+    df = (
+        model.group_by("cat").aggregate("r", "r_all_n", "n_over_all_amount", "share_of_r").execute()
+    )
+    df = df.sort_values("cat").reset_index(drop=True)
+    # cat='a': amount=40, n=2 -> r=20.0; cat='b': amount=20, n=1 -> r=20.0
+    # overall: amount=60, n=3 -> r=20.0
+    assert df["r"].tolist() == pytest.approx([20.0, 20.0])
+    assert df["r_all_n"].tolist() == pytest.approx([40.0 / 3.0, 20.0 / 3.0])
+    assert df["n_over_all_amount"].tolist() == pytest.approx([2.0 / 60.0, 1.0 / 60.0])
+    assert df["share_of_r"].tolist() == pytest.approx([1.0, 1.0])
+
+    ungrouped = model.aggregate("r").execute()
+    assert ungrouped["r"].iloc[0] == pytest.approx(20.0)
+
+
+def test_calcs_lifting_same_reduction_kind_keep_distinct_columns():
+    """Two calcs lifting different reductions of the same kind must not share a column.
+
+    Each calc's lift numbers its anonymous reductions from zero, so
+    ``amount.sum()`` in one calc and ``price.sum()`` in another were both
+    named ``__bsl_inline_sum_0`` and the second calc silently read the
+    first one's column.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable(
+        {"amount": [10, 20, 30, 40], "price": [1, 2, 3, 100], "cat": ["a", "b", "a", "b"]}
+    )
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(cat=lambda t: t.cat)
+        .with_measures(n=lambda t: t.count())
+        .with_measures(
+            amount_per_row=lambda t: t.amount.sum() / t.n,
+            price_per_row=lambda t: t.price.sum() / t.n,
+            amount_pct=lambda t: t.amount.sum() / t.all(t.amount.sum()),
+            price_pct=lambda t: t.price.sum() / t.all(t.price.sum()),
+        )
+    )
+
+    df = (
+        model.group_by("cat")
+        .aggregate("amount_per_row", "price_per_row", "amount_pct", "price_pct")
+        .execute()
+        .sort_values("cat")
+    )
+    # cat='a': amount=40, price=4, n=2; cat='b': amount=60, price=102, n=2
+    assert df["amount_per_row"].tolist() == pytest.approx([20.0, 30.0])
+    assert df["price_per_row"].tolist() == pytest.approx([2.0, 51.0])
+    assert df["amount_pct"].tolist() == pytest.approx([40 / 100, 60 / 100])
+    assert df["price_pct"].tolist() == pytest.approx([4 / 106, 102 / 106])
+
+
+def test_calc_of_calc_totals_refuse_group_key_reference():
+    """``t.all(t.calc)`` must refuse a calc that reads a group key.
+
+    A group key has no grand total. Building the calc's totals from the
+    per-group key would silently mix per-group values into the grand total.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+    from boring_semantic_layer.calc_compiler import TotalsNotAvailableError
+
+    tbl = ibis.memtable({"amount": [10, 20, 30, 40], "yr": [1, 2, 1, 2]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(yr=lambda t: t.yr)
+        .with_measures(total=lambda t: t.amount.sum())
+        .with_measures(weighted=lambda t: t.total * t.yr)
+        .with_measures(share_w=lambda t: t.weighted / t.all(t.weighted))
+    )
+
+    with pytest.raises(TotalsNotAvailableError, match="weighted"):
+        model.group_by("yr").aggregate("share_w").execute()
+
+
+@pytest.mark.parametrize(
+    "order",
+    [("__bsl_inline_sum_0", "r"), ("r", "__bsl_inline_sum_0")],
+    ids=["colliding-calc-first", "colliding-calc-last"],
+)
+def test_lifted_reduction_name_skips_user_calc_names(order):
+    """A lifted reduction must not take the name of a user's calc measure.
+
+    Reserving only the aggregation's measure names let ``x.sum()`` lift to
+    ``__bsl_inline_sum_0`` beside a user calc of that name; whichever was
+    computed last overwrote the other, so ``r`` read ``n * 5``.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count())
+        .with_measures(
+            __bsl_inline_sum_0=lambda t: t.n * 5,
+            r=lambda t: t.x.sum() / t.n,
+        )
+    )
+
+    df = model.group_by("k").aggregate(*order).execute().sort_values("k")
+    # k=1: x=10+20 over 2 rows; k=2,3,4: one row each.
+    assert df["r"].tolist() == pytest.approx([15.0, 70.0, 100.0, 200.0])
+    assert df["__bsl_inline_sum_0"].tolist() == [10, 5, 5, 5]
+
+
+@pytest.mark.parametrize(
+    "order",
+    [("__BSL_INLINE_SUM_0", "r"), ("r", "__BSL_INLINE_SUM_0")],
+    ids=["colliding-measure-first", "colliding-measure-last"],
+)
+def test_lifted_reduction_name_skips_user_names_in_any_case(order):
+    """A lifted reduction must not take a user's name in another letter case.
+
+    DuckDB resolves quoted names regardless of case, so a lifted
+    ``__bsl_inline_sum_0`` beside a base measure ``__BSL_INLINE_SUM_0``
+    read one column for both: ``r`` divided ``max(x)`` instead of ``sum(x)``.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.duckdb.connect().create_table(
+        "lifted_names", ibis.memtable({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]})
+    )
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count(), __BSL_INLINE_SUM_0=lambda t: t.x.max())
+        .with_measures(r=lambda t: t.x.sum() / t.n)
+    )
+
+    df = model.group_by("k").aggregate(*order).execute().sort_values("k")
+    # k=1: x=10+20 over 2 rows, max 20; k=2,3,4: one row each.
+    assert df["r"].tolist() == pytest.approx([15.0, 70.0, 100.0, 200.0])
+    assert df["__BSL_INLINE_SUM_0"].tolist() == [20, 70, 100, 200]
+
+
+@pytest.mark.parametrize(
+    ("calc", "on_empty", "on_all_rows"),
+    [
+        # SQL: count(*) + count(x) is 0 over no rows, and 5 + 5 over all.
+        (lambda t: t.all(t.n) + t.x.count(), 0, 10),
+        (lambda t: t.all(t.n) + t.n, 0, 10),
+        # SQL: sum(x) + sum(x) is NULL over no rows, and 400 + 400 over all.
+        (lambda t: t.all(t.s) + t.x.sum(), None, 800),
+    ],
+    ids=["count-inline", "count-measure", "sum-inline"],
+)
+def test_ungrouped_totals_keep_empty_input_results(calc, on_empty, on_all_rows):
+    """Without group keys, ``t.all(m)`` is ``m`` itself, with its empty-input value.
+
+    Carrying the total through a window over the filtered rows turned
+    ``count``'s 0 into NULL when no row survived the filter.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count(), s=lambda t: t.x.sum())
+        .with_measures(c=calc)
+    )
+
+    empty = model.filter(lambda t: t.k < 0).aggregate("c").execute()["c"]
+    assert len(empty) == 1
+    if on_empty is None:
+        assert pd.isna(empty.iloc[0])
+    else:
+        assert empty.iloc[0] == on_empty
+
+    assert model.aggregate("c").execute()["c"].iloc[0] == on_all_rows
+
+
+@pytest.mark.parametrize(
+    ("calc", "on_all_rows", "on_filtered"),
+    [
+        # SQL: sum(x) / count(*) is 400 / 5 over all rows, and 390 / 4
+        # over the rows with x > 15.
+        (lambda t: t.all(t.x.sum() / t.n), 80.0, 97.5),
+        (lambda t: t.all(t.n / t.x.sum()), 5 / 400, 4 / 390),
+    ],
+    ids=["reduction-over-measure", "measure-over-reduction"],
+)
+def test_all_reads_inline_reductions_over_all_rows(calc, on_all_rows, on_filtered):
+    """An inline reduction inside ``t.all(...)`` is a grand total too.
+
+    Redirecting only the measure references to the totals left
+    ``t.x.sum()`` bound to the group, so ``t.all(t.x.sum() / t.n)`` gave
+    each group's own sum over the overall count.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    tbl = ibis.memtable({"k": [1, 1, 2, 3, 4], "x": [10, 20, 70, 100, 200]})
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count())
+        .with_measures(c=calc)
+    )
+
+    grouped = model.group_by("k").aggregate("c").execute().sort_values("k")
+    assert grouped["c"].tolist() == pytest.approx([on_all_rows] * 4)
+    assert model.aggregate("c").execute()["c"].iloc[0] == pytest.approx(on_all_rows)
+
+    filtered = (
+        model.filter(lambda t: t.x > 15).group_by("k").aggregate("c").execute().sort_values("k")
+    )
+    assert filtered["c"].tolist() == pytest.approx([on_filtered] * 4)
+
+
+@pytest.mark.parametrize("name", ["__bsl_totals__n", "__BSL_TOTALS__n"], ids=["lower", "upper"])
+@pytest.mark.parametrize("source", ["column", "measure"])
+def test_totals_columns_keep_clear_of_user_names(source, name):
+    """A user column or measure named like a totals column keeps its own values.
+
+    The total of ``n`` was attached as ``__bsl_totals__n`` over a physical
+    column of that name, so ``t["__bsl_totals__n"].max()`` read the count
+    instead of the column. DuckDB resolves quoted names regardless of
+    case, so ``__BSL_TOTALS__n`` clashes with it too.
+    """
+    import ibis
+
+    from boring_semantic_layer import to_semantic_table
+
+    x = [10, 20, 70, 100, 200]
+    data = {"k": [1, 1, 2, 3, 4], "x": x}
+    if source == "column":
+        data[name] = x
+    # A DuckDB table, not a memtable: only the table's real column names
+    # resolve case-insensitively.
+    tbl = ibis.duckdb.connect().create_table("totals_names", ibis.memtable(data))
+    model = (
+        to_semantic_table(tbl, name="s")
+        .with_dimensions(k=lambda t: t.k)
+        .with_measures(n=lambda t: t.count())
+    )
+    if source == "column":
+        model = model.with_measures(test=lambda t: t.all(t.n) + t[name].max())
+    else:
+        model = model.with_measures(**{name: lambda t: t.x.max()})
+        model = model.with_measures(test=lambda t: t.all(t.n) + t[name])
+
+    # 5 rows in all, plus each group's max(x): 20, 70, 100 and 200.
+    df = model.group_by("k").aggregate("test").execute().sort_values("k")
+    assert df["test"].tolist() == [25, 75, 105, 205]
+    assert model.aggregate("test").execute()["test"].tolist() == [205]

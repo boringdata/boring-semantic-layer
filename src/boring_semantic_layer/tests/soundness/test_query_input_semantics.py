@@ -10,7 +10,8 @@ soundness report:
 - R4-5  partial date strings coerced with today's month/day
 - R4-6  dimension shadowing a raw column: double-applied lambda filters,
         spelling-dependent results, measures over the mutated column
-- R4-7  join_cross silently dropping requested group keys
+- R4-7  join_cross silently dropping requested group keys (now attached to
+        every group of the joined rows)
 - R4-9  base->calc measure redefinition silently serving the old measure
 - R4-11 smallest_time_grain long form bypassing grain validation
 - R4-12 limit=0 treated as "no limit"
@@ -288,9 +289,20 @@ class TestJoinCrossGroupKeys:
         )
         return o.join_cross(c)
 
-    def test_cross_group_key_with_other_side_measure_raises(self, crossed):
-        with pytest.raises(ValueError, match="could not attach"):
-            crossed.group_by("orders.status").aggregate("customers.cust_count").execute()
+    def test_cross_group_key_with_other_side_measure_reaches_every_group(self, con, crossed):
+        # Every order meets every customer, so each status counts all four.
+        expected = dict(
+            con.sql(
+                "SELECT status, (SELECT COUNT(*) FROM xcusts) "
+                "FROM (SELECT DISTINCT status FROM xorders)"
+            )
+            .execute()
+            .itertuples(index=False)
+        )
+        assert expected == {"open": 4, "closed": 4}
+        result = crossed.group_by("orders.status").aggregate("customers.cust_count").execute()
+        got = dict(zip(result["orders.status"], result["customers.cust_count"], strict=True))
+        assert got == expected
 
     def test_cross_grand_totals_stay_defanned(self, crossed):
         result = (

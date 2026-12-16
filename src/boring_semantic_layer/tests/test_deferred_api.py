@@ -1530,3 +1530,155 @@ def test_all_with_aggregation_expr_post_ops():
 
     assert pytest.approx(got["a"]) == 1.0
     assert pytest.approx(got["b"]) == 0.0
+
+
+def test_deferred_dotted_prefix_in_group_by_aggregate_order_by_mutate_and_having():
+    """Dot-access Deferred (_.prefix.field) works across group_by, aggregate, order_by, mutate, and post-agg filter."""
+    con = ibis.duckdb.connect(":memory:")
+    stories_tbl = con.create_table(
+        "stories_dot",
+        pd.DataFrame({"id": [1, 2, 3], "story_type": ["ask", "show", "ask"]}),
+    )
+    comments_tbl = con.create_table(
+        "comments_dot",
+        pd.DataFrame({"cid": [10, 11, 12, 13], "story_id": [1, 1, 2, 3]}),
+    )
+
+    stories = to_semantic_table(stories_tbl, "stories").with_dimensions(
+        id=_.id, story_type=_.story_type
+    )
+    comments = (
+        to_semantic_table(comments_tbl, "comments")
+        .with_dimensions(story_id=_.story_id)
+        .with_measures(cnt=_.count())
+    )
+    joined = stories.join_many(comments, lambda s, c: s.id == c.story_id)
+
+    df = (
+        joined.mutate(upper_type=_.stories.story_type.upper())
+        .group_by(_.stories.story_type, "upper_type")
+        .aggregate(_.comments.cnt)
+        .mutate(doubled=_.comments.cnt * 2)
+        .filter(_.comments.cnt > 1)
+        .order_by(_.stories.story_type)
+        .execute()
+    )
+    assert df["stories.story_type"].tolist() == ["ask"]
+    assert df["upper_type"].tolist() == ["ASK"]
+    assert df["comments.cnt"].tolist() == [3]
+    assert df["doubled"].tolist() == [6]
+
+    # Bracket form _.stories["story_type"] in group_by and order_by(_.comments.cnt.desc())
+    df_bracket = (
+        joined.group_by(_.stories["story_type"])
+        .aggregate(_.comments.cnt)
+        .order_by(_.comments.cnt.desc())
+        .execute()
+    )
+    assert df_bracket["stories.story_type"].tolist() == ["ask", "show"]
+    assert df_bracket["comments.cnt"].tolist() == [3, 1]
+
+
+def test_normalize_join_predicate_still_rejects_dotted_deferred():
+    """Join predicates must remain single-segment _.col, not _.a.b."""
+    con = ibis.duckdb.connect(":memory:")
+    a_tbl = con.create_table("a_tbl", pd.DataFrame({"id": [1]}))
+    b_tbl = con.create_table("b_tbl", pd.DataFrame({"id": [1]}))
+    a_st = to_semantic_table(a_tbl, "a")
+    b_st = to_semantic_table(b_tbl, "b")
+
+    with pytest.raises(TypeError):
+        a_st.join_one(b_st, on=_.a.id)
+
+
+def _fanout_join():
+    # a.id = [1, 1, 2] repeats b's (1, 10) row in the joined table.
+    left = to_semantic_table(ibis.memtable({"id": [1, 1, 2]}), "a")
+    right = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "score": [10, 20], "name": ["b1", "b2"]}), "b"
+    ).with_dimensions(score=_.score, name=_.name)
+    return left.join_one(right, on="id")
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        _.b.score.sum(),
+        _["b.score"].sum(),
+        _["b"]["score"].sum(),
+        lambda t: t["b"]["score"].sum(),
+        lambda t: t.b["score"].sum(),
+    ],
+    ids=["dot", "bracket", "chained_bracket", "chained_bracket_lambda", "dot_bracket"],
+)
+def test_dotted_prefix_measure_owner_is_tracked_through_any_access(measure):
+    # SELECT SUM(score) FROM b = 30; the fanned-out join would give 40.
+    joined = _fanout_join().with_measures(w=measure)
+    assert joined.aggregate("w").execute()["w"].tolist() == [30]
+
+
+def test_dotted_prefix_filter_prefers_declared_dimension_over_literal_dotted_column():
+    # The left model has a physical column literally named "b.score"; the
+    # qualified filter still means b's declared ``score`` dimension.
+    left = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "b.score": [99, 0], "score": [1, 2]}), "l"
+    ).with_measures(cnt=_.count())
+    right = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "score": [10, 20], "name": ["b1", "b2"]}), "b"
+    ).with_dimensions(score=_.score, name=_.name)
+    joined = left.join_one(right, on="id")
+    for predicate in (_.b.score > 15, lambda t: t.b.score > 15):
+        df = joined.filter(predicate).group_by("b.name").aggregate("l.cnt").execute()
+        assert df["b.name"].tolist() == ["b2"]
+    df = (
+        joined.with_dimensions(x=lambda t: t.b.score * 2)
+        .group_by("x")
+        .aggregate("l.cnt")
+        .execute()
+        .sort_values("x")
+    )
+    assert df["x"].tolist() == [20, 40]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_dotted_prefix_calc_prefers_declared_dimension_over_literal_dotted_column(join):
+    # The left model has a physical column literally named "b.score"; in
+    # measures declared on the join, t.b.score still means b's ``score``.
+    left = to_semantic_table(
+        ibis.memtable({"id": [1, 2], "b.score": [99, 0], "score": [1, 2]}), "l"
+    ).with_measures(cnt=_.count())
+    right = (
+        to_semantic_table(ibis.memtable({"id": [1, 2], "score": [10, 20]}), "b")
+        .with_dimensions(score=_.score)
+        .with_measures(bc=_.count())
+    )
+    joined = getattr(left, join)(right, on="id")
+    # SELECT SUM(score), COUNT(*) FROM b -> 30, 2.
+    calc = joined.with_measures(w=lambda t: t.b.score.sum() + t.b.bc)
+    assert calc.aggregate("w").execute()["w"].tolist() == [32]
+    by_id = calc.group_by("l.id").aggregate("w").execute().sort_values("l.id")
+    assert by_id["w"].tolist() == [11, 21]
+    for measure in (_.b.score.sum(), lambda t: t.b.score.sum()):
+        base = joined.with_measures(w=measure)
+        assert base.aggregate("w").execute()["w"].tolist() == [30]
+
+
+def test_unjoined_model_named_like_its_column_filters_on_the_column():
+    model = to_semantic_table(
+        ibis.memtable({"score": [1, 2], "id": [1, 2]}), name="score"
+    ).with_measures(cnt=_.count())
+    for predicate in (_.score > 1, _["score"] > 1, lambda t: t.score > 1):
+        assert model.filter(predicate).aggregate("cnt").execute()["cnt"].tolist() == [1]
+
+
+@pytest.mark.parametrize("name", ["tbl", "extra_prefixes", "all", "columns", "_scope"])
+def test_order_by_column_named_like_scope_internals(name):
+    model = (
+        to_semantic_table(ibis.memtable({name: [1, 2]}), name="sales")
+        .with_dimensions(**{name: _[name]})
+        .with_measures(cnt=_.count(), total=lambda t: t[name].sum())
+    )
+    for key in (getattr(_, name).desc(), lambda t: getattr(t, name).desc()):
+        df = model.group_by(name).aggregate("cnt").order_by(key).execute()
+        assert df[name].tolist() == [2, 1]
+    assert model.aggregate("total").execute()["total"].tolist() == [3]

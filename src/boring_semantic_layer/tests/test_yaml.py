@@ -1496,6 +1496,7 @@ def test_yaml_calculated_measures_prefer_same_named_measures(duckdb_conn):
     [
         "_.revenue / _['customers.n']",
         "_['orders.revenue'] / _['customers.n']",
+        "_.revenue / _.customers.n",
     ],
 )
 def test_yaml_calculated_measures_over_joined_model(duckdb_conn, expr):
@@ -1506,21 +1507,27 @@ def test_yaml_calculated_measures_over_joined_model(duckdb_conn, expr):
     """
     orders = duckdb_conn.create_table(
         "calc_join_orders",
-        {"customer_id": [1, 1, 1, 2, 2], "amount": [10, 20, 30, 40, 50]},
+        {"customer_id": [1, 1, 1, 2, 2], "revenue": [10, 20, 30, 40, 50]},
     )
-    customers = duckdb_conn.create_table("calc_join_customers", {"id": [1, 2, 3]})
+    # A qualified measure must win over a physical column with the same spelling.
+    customers = duckdb_conn.create_table(
+        "calc_join_customers", {"id": [1, 2, 3], "customers.n": [7, 8, 9]}
+    )
 
     config = {
         "customers": {
             "table": "calc_join_customers",
             "dimensions": {"id": "_.id"},
-            "measures": {"n": "_.count()"},
+            "measures": {"n": "_.count()", "revenue": "_.id.sum()"},
         },
         "orders": {
             "table": "calc_join_orders",
             "dimensions": {"customer_id": "_.customer_id"},
-            "measures": {"revenue": "_.amount.sum()"},
-            "calculated_measures": {"revenue_per_customer": expr},
+            "measures": {"revenue": "_.revenue.sum()"},
+            "calculated_measures": {
+                "revenue_per_customer": expr,
+                "twice": "_.revenue_per_customer * 2",
+            },
             "joins": {
                 "customers": {
                     "model": "customers",
@@ -1538,6 +1545,7 @@ def test_yaml_calculated_measures_over_joined_model(duckdb_conn, expr):
     )["orders"]
     df = model.query(measures=("revenue_per_customer",)).execute()
     assert df["revenue_per_customer"].iloc[0] == pytest.approx(75.0)
+    assert model.query(measures=["twice"]).execute()["twice"].iloc[0] == pytest.approx(150.0)
 
     df = (
         model.query(dimensions=("customer_id",), measures=("orders.revenue_per_customer",))

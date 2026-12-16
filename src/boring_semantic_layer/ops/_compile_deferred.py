@@ -1,21 +1,18 @@
 """Compile strategy: aggregate first, LEFT JOIN deferred dimension tables.
 
-Extracted verbatim from
-``SemanticAggregateOp._to_untagged_with_deferred_joins``.
+``op`` is the aggregate op being compiled; its owner plan supplies what
+each aggregated column computes.
 """
 
 from __future__ import annotations
 
-from ..calc_compiler import apply_calc_measures
-from ..measure_scope import MeasureScope
 from ._core import (
     SemanticJoinOp,
     SemanticTableOp,
     _augment_dimensions_with_raw_columns,
-    _build_aggregation_plan,
     _DeferrableJoin,
-    _get_merged_fields,
-    _JoinTreeInfo,
+    _filter_scope,
+    _join_leaves,
     _mutate_dimensions_with_dependencies,
     _resolve_expr,
     _to_untagged,
@@ -27,9 +24,9 @@ def to_untagged_with_deferred_joins(
     op,
     all_roots: list,
     join_op: SemanticJoinOp,
-    join_tree_info: _JoinTreeInfo,
     deferrable: list[_DeferrableJoin],
-    filters: list | None = None,
+    plan,
+    filters: list | None,
 ):
     """Aggregate first, then LEFT JOIN deferred dimension tables.
 
@@ -43,12 +40,9 @@ def to_untagged_with_deferred_joins(
     filters = filters or []
     deferred_names = {d.table_name for d in deferrable}
 
-    merged_dimensions = _get_merged_fields(all_roots, "dimensions", source=join_op)
     merged_dimensions = _augment_dimensions_with_raw_columns(
-        merged_dimensions, op.keys, all_roots, join_op
+        plan.dimensions, op.keys, all_roots, join_op
     )
-    merged_base_measures = _get_merged_fields(all_roots, "measures")
-    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
 
     # --- 1. Rebuild join tree without deferred tables ---
     def strip_deferred(node):
@@ -102,14 +96,13 @@ def to_untagged_with_deferred_joins(
     # already excluded from deferral by _find_deferrable_joins, so a
     # filter that fails to resolve here is a genuine error, not a
     # cross-table predicate awaiting another mechanism.
+    core_leaves = _join_leaves(core_join)
     if filters:
-        from ..convert import _Resolver
-
         for i, pred in enumerate(filters):
             pred_fn = _unwrap(pred)
             try:
-                resolver = _Resolver(core_tbl, merged_dimensions)
-                pred_expr = _resolve_expr(pred_fn, resolver)
+                scope = _filter_scope(core_tbl, merged_dimensions, core_join, core_leaves)
+                pred_expr = _resolve_expr(pred_fn, scope)
             except Exception as exc:
                 raise ValueError(
                     f"Filter #{i} does not resolve against the aggregation "
@@ -119,47 +112,9 @@ def to_untagged_with_deferred_joins(
                 ) from exc
             core_tbl = core_tbl.filter(pred_expr)
 
-    # Build aggregation expressions
-    scope = MeasureScope(
-        _tbl=core_tbl,
-        _known=list(merged_base_measures.keys()) + list(merged_calc_measures.keys()),
-    )
-    plan = _build_aggregation_plan(
-        aggs=op.aggs,
-        keys=tuple(core_group_keys),
-        scope=scope,
-        is_post_agg=False,
-        merged_base_measures=merged_base_measures,
-        merged_calc_measures=merged_calc_measures,
-        tbl=core_tbl,
-    )
-
-    # Execute aggregation on core table
-    if plan.group_by_cols:
-        gb_exprs = []
-        for col in plan.group_by_cols:
-            if col in core_tbl.columns:
-                gb_exprs.append(core_tbl[col])
-            elif col in merged_dimensions:
-                dim_fn = merged_dimensions[col]
-                gb_exprs.append(dim_fn(core_tbl).name(col))
-
-        agg_exprs = {name: fn(core_tbl) for name, fn in plan.agg_specs.items()}
-        result = core_tbl.group_by(gb_exprs).aggregate(**agg_exprs)
-    else:
-        agg_exprs = {name: fn(core_tbl) for name, fn in plan.agg_specs.items()}
-        result = core_tbl.aggregate(**agg_exprs)
-
-    # Handle calculated measures
-    if plan.calc_specs:
-        known = frozenset(merged_base_measures) | frozenset(merged_calc_measures)
-        result = apply_calc_measures(
-            result,
-            core_tbl,
-            dict(plan.calc_specs),
-            known,
-            agg_specs=dict(plan.agg_specs),
-        )
+    # The plan's reductions read only the core models (deferral requires
+    # it); the core join may name their colliding columns differently.
+    result = plan.aggregate(core_tbl, core_group_keys, core_leaves)
 
     # --- 3. LEFT JOIN deferred dimension tables ---
     for d in deferrable:
@@ -169,67 +124,19 @@ def to_untagged_with_deferred_joins(
         # (avoids mismatch from independently sorting left/right keys)
         join_preds = d.on_predicate(result, dim_tbl)
 
-        # Compute deferred dimension columns on the dimension table.
-        # For direct columns (e.g., cc_name) this is a no-op rename.
-        # For derived expressions (e.g., cc_name.upper()) this materializes
-        # the computed column so it's available after the join.
-        dim_cols_to_add = []
+        # _find_deferrable_joins defers only dimensions computed from one
+        # row of the dimension table. Each is selected from the LEFT JOIN,
+        # which rebinds its columns to the joined rows, so it is computed
+        # after the join: an unmatched key reads NULL inputs, as in the
+        # joined rows (``label.fill_null("unknown")`` gives "unknown").
         right_dims = d.table_op.get_dimensions()
-        for dim_name in d.deferred_dims:
-            short = dim_name.split(".", 1)[1] if "." in dim_name else dim_name
-            if short in right_dims:
-                dim_fn = right_dims[short]
-                if callable(dim_fn):
-                    try:
-                        expr = dim_fn(dim_tbl)
-                    except Exception:
-                        # Derived dims may reference other derived dims;
-                        # materialize dependencies first. Failures beyond
-                        # that raise — silently dropping the requested
-                        # dimension returned unlabeled rows at a hidden
-                        # grain.
-                        dim_tbl = _mutate_dimensions_with_dependencies(dim_tbl, [short], right_dims)
-                        dim_cols_to_add.append((dim_name, short))
-                        continue
-                    col_name = expr.get_name()
-                    if col_name in dim_tbl.columns:
-                        # Direct column — use as-is
-                        dim_cols_to_add.append((dim_name, col_name))
-                    else:
-                        # Derived expression — mutate onto dim table
-                        # Use a temp name to avoid collisions
-                        temp_name = f"__deferred_{short}"
-                        dim_tbl = dim_tbl.mutate(**{temp_name: expr})
-                        dim_cols_to_add.append((dim_name, temp_name))
+        dim_exprs = [
+            right_dims[dim_name.split(".", 1)[1]](dim_tbl).name(dim_name)
+            for dim_name in d.deferred_dims
+        ]
 
-        if dim_cols_to_add:
-            # Perform the LEFT JOIN
+        if dim_exprs:
             joined = result.left_join(dim_tbl, join_preds)
-            # Select: all from result + deferred dim columns renamed to prefixed names
-            select_exprs = [result]
-            for prefixed_name, raw_col in dim_cols_to_add:
-                select_exprs.append(dim_tbl[raw_col].name(prefixed_name))
-            result = joined.select(select_exprs)
+            result = joined.select([result, *dim_exprs])
 
-    # --- 4. Select only originally requested columns ---
-    original_cols = list(op.keys) + list(op.aggs.keys())
-    # Add deferred dim names (they were requested)
-    for d in deferrable:
-        for dd in d.deferred_dims:
-            if dd not in original_cols:
-                original_cols.append(dd)
-    # Also keep calc measure names
-    if plan.calc_specs:
-        for cm in plan.calc_specs:
-            if cm not in original_cols:
-                original_cols.append(cm)
-
-    available = frozenset(result.columns)
-    select_cols = [c for c in original_cols if c in available]
-    if select_cols and set(select_cols) != available:
-        result = result.select([result[c] for c in select_cols])
-
-    return result
-
-
-# -- helpers for _to_untagged_with_preagg --------------------------------
+    return plan.finish(result)

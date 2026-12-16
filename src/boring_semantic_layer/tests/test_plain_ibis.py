@@ -416,3 +416,151 @@ class TestPlainIbisSerializationGating:
         except Exception as e:
             # Should be a clear error, not an internal xorq assertion
             assert "AssertionError" not in type(e).__name__
+
+
+class TestPlainIbisIndex:
+    """index() works on plain ibis tables without RecursionError (#275)."""
+
+    def test_index_string_and_numeric_on_plain_ibis(self, flights_table, monkeypatch):
+        from boring_semantic_layer import ops
+
+        monkeypatch.setattr(ops, "_ensure_xorq_table", lambda table: table)
+
+        model = (
+            to_semantic_table(flights_table, name="flights")
+            .with_dimensions(
+                carrier=lambda t: t.carrier,
+                distance=lambda t: t.distance,
+            )
+            .with_measures(
+                flight_count=lambda t: t.count(),
+                total_distance=lambda t: t.distance.sum(),
+                avg_distance=lambda t: t.distance.mean(),
+            )
+        )
+
+        str_idx = model.index("carrier").execute()
+        assert set(str_idx["fieldValue"]) == {"AA", "UA", "DL"}
+        assert str_idx["weight"].sum() == 5
+
+        num_idx = model.index("distance").execute()
+        assert num_idx["fieldValue"].iloc[0] == "337 to 2586"
+        assert num_idx["weight"].iloc[0] == 5
+
+        weighted_num_idx = model.index("distance", by="total_distance").execute()
+        assert weighted_num_idx["fieldValue"].iloc[0] == "337 to 2586"
+        assert weighted_num_idx["weight"].iloc[0] == 2475 + 2475 + 337 + 2586 + 760
+
+        all_idx = model.index().execute()
+        assert {"carrier", "distance"} <= set(all_idx["fieldName"])
+
+        for empty_selection in ([], lambda t: []):
+            empty_idx = model.index(empty_selection).execute()
+            assert len(empty_idx) == 0
+            assert str(empty_idx["weight"].dtype) == "int64"
+
+        for selection in ("carrier", []):
+            avg_q = model.index(selection, by="avg_distance")
+            assert str(avg_q.schema["weight"]) == "float64"
+            assert str(avg_q.execute()["weight"].dtype) == "float64"
+
+    def test_index_join_and_value_column_collision_on_plain_ibis(
+        self, plain_ibis_con, flights_table, carriers_table, monkeypatch
+    ):
+        from boring_semantic_layer import ops
+
+        monkeypatch.setattr(ops, "_ensure_xorq_table", lambda table: table)
+
+        flights = to_semantic_table(flights_table, name="flights").with_dimensions(
+            carrier=lambda t: t.carrier
+        )
+        carriers = to_semantic_table(carriers_table, name="carriers").with_dimensions(
+            code=lambda t: t.code,
+            name=lambda t: t.name,
+        )
+        joined = flights.join_one(carriers, on=lambda f, c: f.carrier == c.code)
+        joined_idx = joined.index(["flights.carrier", "carriers.name"]).execute()
+        assert set(joined_idx["fieldName"]) == {"carrier", "name"}
+
+        # Table with a physical column literally named "value"
+        val_tbl = plain_ibis_con.create_table(
+            "idx_value_col_275",
+            pd.DataFrame({"cat": ["x", "y", "x"], "score": [1, 2, 3], "value": [10, 20, 30]}),
+            overwrite=True,
+        )
+        val_model = (
+            to_semantic_table(val_tbl, name="vals")
+            .with_dimensions(cat=lambda t: t.cat, score=lambda t: t.score)
+            .with_measures(value_sum=lambda t: t.value.sum())
+        )
+        cat_idx = val_model.index("cat", by="value_sum").execute()
+        assert dict(zip(cat_idx["fieldValue"], cat_idx["weight"], strict=True)) == {
+            "x": 40,
+            "y": 20,
+        }
+        score_idx = val_model.index("score", by="value_sum").execute()
+        assert score_idx["fieldValue"].iloc[0] == "1 to 3"
+        assert score_idx["weight"].iloc[0] == 60
+
+    @pytest.mark.parametrize("a_on_left", [True, False], ids=["a_join_b", "b_join_a"])
+    def test_index_weighted_by_joined_measure_on_plain_ibis(
+        self, plain_ibis_con, monkeypatch, a_on_left
+    ):
+        from boring_semantic_layer import ops
+
+        monkeypatch.setattr(ops, "_ensure_xorq_table", lambda table: table)
+
+        a_tbl = plain_ibis_con.create_table(
+            "idx_cost_a_275",
+            pd.DataFrame({"id": [1, 2], "cost": [1, 2], "n": [5, 7], "cat": ["x", "y"]}),
+            overwrite=True,
+        )
+        b_tbl = plain_ibis_con.create_table(
+            "idx_cost_b_275", pd.DataFrame({"id": [1, 2], "cost": [100, 200]}), overwrite=True
+        )
+        a = (
+            to_semantic_table(a_tbl, name="a")
+            .with_dimensions(n=lambda t: t.n, cat=lambda t: t.cat)
+            .with_measures(total=lambda t: t.cost.sum())
+        )
+        b = to_semantic_table(b_tbl, name="b").with_measures(total=lambda t: t.cost.sum())
+        joined = (
+            a.join_one(b, on=lambda l, r: l.id == r.id)
+            if a_on_left
+            else b.join_one(a, on=lambda l, r: l.id == r.id)
+        )
+
+        for by, expected in (("a.total", {"x": 1, "y": 2}), ("b.total", {"x": 100, "y": 200})):
+            numeric = joined.index("a.n", by=by).execute()
+            assert numeric["weight"].tolist() == [sum(expected.values())], by
+            string = joined.index("a.cat", by=by).execute()
+            assert dict(zip(string["fieldValue"], string["weight"], strict=True)) == expected, by
+
+    def test_index_weight_measure_sees_only_model_columns_on_plain_ibis(
+        self, plain_ibis_con, monkeypatch
+    ):
+        from boring_semantic_layer import ops
+
+        monkeypatch.setattr(ops, "_ensure_xorq_table", lambda table: table)
+
+        tbl = plain_ibis_con.create_table(
+            "idx_columns_275",
+            pd.DataFrame({"cat": ["x", "y"], "n": [5, 7], "cost": [1, 2]}),
+            overwrite=True,
+        )
+        model = (
+            to_semantic_table(tbl, name="m")
+            .with_dimensions(cat=lambda t: t.cat, n=lambda t: t.n)
+            .with_measures(
+                last=lambda t: t[t.columns[-1]].max(),
+                numeric_total=lambda t: sum(
+                    t[c].sum() for c in t.columns if t[c].type().is_numeric()
+                ),
+            )
+        )
+
+        # ``last`` reads ``cost``; ``numeric_total`` sums ``n`` and ``cost``.
+        last = model.index("cat", by="last").execute()
+        assert dict(zip(last["fieldValue"], last["weight"], strict=True)) == {"x": 1, "y": 2}
+        assert model.index("n", by="last").execute()["weight"].tolist() == [2]
+        assert model.index("n", by="numeric_total").execute()["weight"].tolist() == [15]

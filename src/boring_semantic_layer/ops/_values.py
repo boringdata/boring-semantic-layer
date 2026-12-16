@@ -236,11 +236,21 @@ class Measure:
     requires_unnest: tuple[str, ...] = ()  # Internal: Arrays that must be unnested
     original_expr: Any = field(default=None, eq=False, hash=False)
     metadata: Mapping[str, Any] = field(factory=dict, eq=False, hash=False)
+    unavailable_reason: str | None = None
 
     def __call__(self, table: ir.Table) -> ir.Value:
         result = self.expr.resolve(table) if _is_deferred(self.expr) else self.expr(table)
         _reject_bool_resolution(result, self.expr)
         return result
+
+    @classmethod
+    def unavailable(cls, reason: str, description: str | None = None) -> Measure:
+        """Keep a refusal across serialization, separate from user metadata."""
+
+        def refuse(_table):
+            raise ValueError(reason)
+
+        return cls(expr=refuse, description=description, unavailable_reason=reason)
 
     @property
     def locality(self) -> str | None:
@@ -270,8 +280,6 @@ class CalcMeasure:
     actual base table. ``depends_on`` is captured at classification time
     so the planner can auto-include base-measure dependencies in
     aggregations even when the user did not request them explicitly.
-    ``unresolved`` marks a calc whose analysis had to wait until query time
-    (it reads a joined model's measure), so ``depends_on`` is not yet known.
     """
 
     expr: Any  # callable | Deferred
@@ -280,7 +288,6 @@ class CalcMeasure:
     depends_on: frozenset[str] = field(factory=frozenset, converter=frozenset)
     prefer_known: frozenset[str] = field(factory=frozenset, converter=frozenset)
     metadata: Mapping[str, Any] = field(factory=dict, eq=False, hash=False)
-    unresolved: bool = False
 
     def to_json(self) -> Mapping[str, Any]:
         base = {"description": self.description}
@@ -291,12 +298,4 @@ class CalcMeasure:
         return base
 
     def __hash__(self) -> int:
-        return hash(
-            (
-                self.description,
-                self.requires_unnest,
-                self.depends_on,
-                self.prefer_known,
-                self.unresolved,
-            )
-        )
+        return hash((self.description, self.requires_unnest, self.depends_on, self.prefer_known))
