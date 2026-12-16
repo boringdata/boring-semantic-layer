@@ -380,6 +380,7 @@ def create_app(
         model = _get_model_or_404(_get_models(request), payload.model_name)
 
         query_result = model.query(
+            strict_semantic_boundaries=True,
             dimensions=payload.dimensions,
             measures=payload.measures,
             filters=payload.filters or [],
@@ -410,6 +411,7 @@ def create_app(
         model = _get_model_or_404(_get_models(request), payload.model_name)
 
         query_result = model.compare_periods(
+            strict_semantic_boundaries=True,
             dimensions=payload.dimensions,
             measures=payload.measures,
             current_time_range=payload.current_time_range,

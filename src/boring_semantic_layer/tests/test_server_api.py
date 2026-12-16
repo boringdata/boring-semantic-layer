@@ -384,3 +384,35 @@ def test_unhandled_errors_do_not_leak_exception_text():
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Internal server error"}
+
+
+def test_http_rejects_undeclared_fields(client):
+    payload = {"model_name": "flights", "measures": ["flight_count"]}
+    response = client.post("/query", json={**payload, "dimensions": ["dep_delay"]})
+    assert response.status_code == 400
+    assert "dep_delay" in response.text
+    response = client.post(
+        "/compare-periods",
+        json={
+            **payload,
+            "current_time_range": {"start": "2024-01-11", "end": "2024-01-20"},
+            "previous_time_range": {"start": "2024-01-01", "end": "2024-01-10"},
+            "filters": [{"field": "dep_delay", "operator": ">", "value": 1}],
+        },
+    )
+    assert response.status_code == 400
+    assert "dep_delay" in response.text
+    assert client.get("/models/flights/dimensions/dep_delay/values").status_code == 404
+
+
+@pytest.mark.parametrize("conditions", [None, ["oops"]])
+def test_http_rejects_malformed_nested_filters(client, conditions):
+    response = client.post(
+        "/query",
+        json={
+            "model_name": "flights",
+            "measures": ["flight_count"],
+            "filters": [{"operator": "OR", "conditions": conditions}],
+        },
+    )
+    assert response.status_code == 400

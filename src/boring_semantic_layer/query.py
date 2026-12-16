@@ -393,6 +393,36 @@ def _normalize_filter_fields(
     return filter_obj
 
 
+def _strict_query_filters(
+    dimensions: Sequence[str],
+    measures: Sequence[str] | None,
+    filters: Sequence[Any],
+    known_dimensions: set[str],
+    known_measures: set[str],
+    model_name: str | None,
+    having: Sequence[Any] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Validate user input before adding the model's own time predicates."""
+    unknown = (set(dimensions) - known_dimensions) | (set(measures or ()) - known_measures)
+    allowed = known_dimensions | known_measures
+
+    def checked(spec: Any) -> dict:
+        raw = spec.filter if isinstance(spec, Filter) else spec
+        if not isinstance(raw, dict):
+            raise QueryError("Strict semantic boundaries require structured dictionary filters.")
+        # Execute the same name we validate. Otherwise a physical column
+        # literally named "sales.status" can shadow the declared "status".
+        fields = _extract_filter_fields(raw)
+        unknown.update(set(_normalize_fields(list(fields), allowed, model_name)) - allowed)
+        return _normalize_filter_fields(raw, allowed, model_name)
+
+    rows = [checked(spec) for spec in filters]
+    groups = [checked(spec) for spec in having or ()]
+    if unknown:
+        raise UnknownFieldError(f"Undeclared semantic fields: {sorted(unknown)}")
+    return rows, groups
+
+
 def _build_post_agg_predicate(filter_obj: dict) -> Any:
     """Build an ibis predicate (``Deferred``) for post-aggregation filters.
 
@@ -579,6 +609,7 @@ def compare_periods(
     time_grains: Mapping[str, TimeGrain] | None = None,
     order_by: Sequence[tuple[str, str]] | None = None,
     limit: int | None = None,
+    strict_semantic_boundaries: bool = False,
 ) -> Any:
     """Compare two time ranges and return current/previous/delta columns."""
     from ._xorq import null_safe_equal
@@ -603,6 +634,11 @@ def compare_periods(
 
     dimensions = _normalize_fields(dimensions, known_dimensions, expected_prefix=model_name)
     measures = _normalize_fields(measures, known_measures, expected_prefix=model_name)
+
+    if strict_semantic_boundaries:
+        filters, _ = _strict_query_filters(
+            dimensions, measures, filters, known_dimensions, known_measures, model_name
+        )
 
     resolved_time_dimension = time_dimension
     if resolved_time_dimension is not None:
@@ -692,6 +728,10 @@ def compare_periods(
         order_by = _normalize_order_by(
             order_by, set(result_tbl.columns), expected_prefix=model_name
         )
+        if strict_semantic_boundaries:
+            for field, _ in order_by:
+                if field not in result_tbl.columns:
+                    raise UnknownFieldError(f"Unknown comparison output field: {field!r}")
         result_tbl = result_tbl.order_by(
             [
                 result_tbl[field].desc() if direction.lower() == "desc" else result_tbl[field]
@@ -727,6 +767,7 @@ def query(
     time_grains: Mapping[str, TimeGrain] | None = None,
     time_range: Mapping[str, str] | None = None,
     having: Sequence[dict[str, Any] | str | Callable | Filter] | None = None,
+    strict_semantic_boundaries: bool = False,
 ) -> Any:  # Returns SemanticModel or SemanticAggregate
     """
     Query semantic table using parameter-based interface with time dimension support.
@@ -750,6 +791,8 @@ def query(
         having: Optional list of post-aggregation filters.  These are always
             applied after group-by/aggregate regardless of field type.  Use
             this for callable/lambda filters that reference measures.
+        strict_semantic_boundaries: Require declared dimensions and measures
+            and dictionary filters. Enabled for structured MCP and HTTP queries.
 
     Returns:
         SemanticAggregate or SemanticTable ready for execution
@@ -818,6 +861,11 @@ def query(
     )
     order_by = _normalize_order_by(order_by, known_order_fields, expected_prefix=model_name)
     filters = list(filters or [])  # Copy to avoid mutating input
+
+    if strict_semantic_boundaries:
+        filters, having = _strict_query_filters(
+            dimensions, measures, filters, known_dimensions, known_measures, model_name, having
+        )
 
     # Fail fast on unknown names, with suggestions — before any compilation,
     # so the user never sees a backend error listing physical columns.
@@ -904,7 +952,10 @@ def query(
     # or by expanding time_grain to all time dimensions in the query.
     grain_map: dict[str, str] = {}
     if time_grains:
-        grain_map = {dim: _normalize_grain(g) for dim, g in time_grains.items()}
+        grain_map = {
+            _normalize_field_name(dim, known_dimensions, model_name): _normalize_grain(g)
+            for dim, g in time_grains.items()
+        }
     elif time_grain:
         normalized = _normalize_grain(time_grain)
         dims_dict = result.get_dimensions()

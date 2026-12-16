@@ -331,6 +331,7 @@ class SemanticTable(ir.Table):
         time_grains: dict[str, str] | None = None,
         time_range: dict[str, str] | None = None,
         having: Sequence[dict] | None = None,
+        strict_semantic_boundaries: bool = False,
     ):
         """Run a declarative (JSON-style) query against this semantic table.
 
@@ -339,6 +340,7 @@ class SemanticTable(ir.Table):
         for parameter semantics and worked examples.
         """
         return _query_module().query(
+            strict_semantic_boundaries=strict_semantic_boundaries,
             semantic_table=self,
             dimensions=dimensions,
             measures=measures,
@@ -363,9 +365,11 @@ class SemanticTable(ir.Table):
         time_grains: dict[str, str] | None = None,
         order_by: Sequence[tuple[str, str] | str] | None = None,
         limit: int | None = None,
+        strict_semantic_boundaries: bool = False,
     ):
         """Compare measures across two time ranges (current/previous/delta)."""
         return _query_module().compare_periods(
+            strict_semantic_boundaries=strict_semantic_boundaries,
             semantic_table=self,
             dimensions=dimensions,
             measures=measures,
