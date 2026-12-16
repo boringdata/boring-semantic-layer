@@ -971,6 +971,16 @@ def _classify_measure(
     except UnknownMeasureRefError:
         raise
     except Exception:
+        if expr_prefer_known is True:
+            # YAML declares calculations before joins exist. A reference to
+            # a joined measure can only bind when the join planner lifts it.
+            return "calc", CalcMeasure(
+                expr=expr,
+                description=description,
+                requires_unnest=requires_unnest,
+                prefer_known=prefer_known_set,
+                metadata=metadata,
+            )
         # Could not evaluate against the analyzer scope (e.g. lambda
         # uses backend-specific methods MeasureScope didn't reflect).
         # Fall back to base classification — the lambda runs verbatim

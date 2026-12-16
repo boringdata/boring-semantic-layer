@@ -425,6 +425,10 @@ class _PlanBuilder:
         local = frozenset(self.local) if joined_rows else frozenset()
         known = self.stored_names() | local
         priority = frozenset(calc.prefer_known) | local
+        # YAML calculations prefer measures to same-named raw columns.
+        # Only now do we know the measures contributed by the joins.
+        if getattr(calc.expr, "__bsl_prefer_known__", None) is True:
+            priority |= self.base.keys() | self.stored_calcs.keys()
         expr, vt, totals_vt = evaluate_calc_lambda(
             fn, self.joined, known, dict.fromkeys(known, "float64"), priority
         )

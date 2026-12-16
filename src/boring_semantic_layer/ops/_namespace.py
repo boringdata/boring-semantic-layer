@@ -174,15 +174,18 @@ class JoinScope:
     def _home_field(self, name: str):
         """A bare name in a measure declared on model ``home``."""
         inner, home = self._inner, self._home
+        qualified = f"{home}.{name}"
         measure_field = getattr(inner, "measure_field", None)
         if measure_field is not None:
-            found = measure_field(name, priority_only=True)
+            # Keep a local measure unambiguous when another model declares it too.
+            found = measure_field(
+                qualified if qualified in self._known else name, priority_only=True
+            )
             if found is not None:
                 return found
         leaf = self._leaves[home]
         if name in leaf.columns:
             return self._leaf_scope(home)._column(name)
-        qualified = f"{home}.{name}"
         if name in leaf.dims and qualified not in self._known:
             return self._leaf_scope(home)._dimension(name)
         if qualified in self._known:
