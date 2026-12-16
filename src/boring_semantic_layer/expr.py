@@ -16,6 +16,7 @@ from ._xorq import (
     GroupedTable,
     Table,
 )
+from .convert import _Resolver
 from .errors import QueryError
 from .measure_scope import MeasureScope
 from .ops import (
@@ -32,6 +33,7 @@ from .ops import (
     SemanticProjectOp,
     SemanticTableOp,
     SemanticUnnestOp,
+    _CallableWrapper,
     _classify_measure,
     _collect_struct,
     _exact_filter_fields,
@@ -43,6 +45,7 @@ from .ops import (
     _is_deferred,
     _is_join_table,
     _join_namespace,
+    _lineage_join,
     _normalize_join_predicate,
     _normalize_to_name,
     _unwrap,
@@ -862,16 +865,6 @@ def _join_one_with_detected_grain(
     )
 
 
-def _find_join_provenance(op):
-    """Find the join represented by an op or a materialized model wrapper."""
-    if isinstance(op, SemanticJoinOp):
-        return op
-    if isinstance(op, SemanticTableOp):
-        return getattr(op, "_source_join", None)
-    source = getattr(op, "source", None)
-    return _find_join_provenance(source) if source is not None else None
-
-
 def _refused_after_limit(name: str) -> Measure:
     return Measure.unavailable(
         f"Measure {name!r} belongs to a joined model, but limit() kept an "
@@ -895,7 +888,7 @@ def _join_query_as_table(op) -> SemanticTable | None:
     explicit expressions aggregate the limited rows. Returns ``None`` for
     any other query.
     """
-    join = _find_join_provenance(op)
+    join = _lineage_join(op)
     if join is None or _has_prior_aggregate(op):
         return None
     roots = _find_all_root_models(op)
@@ -923,6 +916,32 @@ def _join_query_as_table(op) -> SemanticTable | None:
     )
 
 
+class _CapturedDimensions(_Resolver):
+    """A later overlay must not change a previously resolved dimension."""
+
+    def __getitem__(self, name):
+        if name in self._dims:
+            return self._dims[name](self._t).name(name)
+        return super().__getitem__(name)
+
+
+def _capture_order_keys(keys, dims):
+    """Keep the sort's original dimensions when serializing a flattened join."""
+
+    def bind(key):
+        if isinstance(key, str):
+            return _CallableWrapper(dims[key]) if key in dims else key
+        fn = _unwrap(key)
+
+        def captured(table):
+            scope = _CapturedDimensions(table, dims)
+            return fn.resolve(scope) if _is_deferred(fn) else fn(scope)
+
+        return _CallableWrapper(captured)
+
+    return tuple(map(bind, keys))
+
+
 def _replace_metadata_preserving_filters(
     op,
     *,
@@ -945,58 +964,28 @@ def _replace_metadata_preserving_filters(
     With ``rebind_filters=False`` the new metadata keeps every dimension the
     filters read, so each filter keeps its predicate unchanged.
     """
-    predicates: list[
-        tuple[
-            Callable,
-            Mapping[str, Dimension],
-            frozenset[str],
-            bool,
-            Callable | None,
-        ]
-    ] = []
-    kept_predicates: list = []
-    orderings: list[tuple] = []
+    filters, orderings = [], []
     source = op
     while isinstance(source, SemanticFilterOp | SemanticOrderByOp):
         if isinstance(source, SemanticOrderByOp):
             orderings.append(source.keys)
-            source = source.source
-            continue
-        kept_predicates.append(source.predicate)
-        predicate_source = source.source
-        get_dimensions = getattr(predicate_source, "get_dimensions", None)
-        predicate_dims = dict(get_dimensions()) if get_dimensions else {}
-        predicate = _unwrap(source.predicate)
-        try:
-            deferred_resolution = bool(
-                object.__getattribute__(predicate, "__bsl_deferred_resolution__")
-            )
-        except (AttributeError, TypeError):
-            deferred_resolution = False
-        try:
-            serialization_predicate = object.__getattribute__(
-                predicate, "__bsl_serialization_predicate__"
-            )
-        except (AttributeError, TypeError):
-            serialization_predicate = None
-        predicates.append(
-            (
-                predicate,
-                predicate_dims,
-                _exact_filter_fields(predicate),
-                deferred_resolution,
-                serialization_predicate,
-            )
-        )
+        else:
+            filters.append(source)
         source = source.source
 
-    source_join = _find_join_provenance(source)
+    source_join = _lineage_join(source)
     name = getattr(source, "name", None)
     description = getattr(source, "description", None)
     ordered = source
-    for keys in reversed(orderings):
+    orderings.reverse()
+    for keys in orderings:
         ordered = SemanticOrderByOp(source=ordered, keys=keys)
     table = ordered.to_untagged()
+    saved_orderings = list(getattr(source, "_orderings", ()))
+    if orderings and source_join is not None:
+        # Like order_by, physical columns take precedence over dimensions.
+        dims = {k: d for k, d in source.get_dimensions().items() if k not in table.columns}
+        saved_orderings.extend(_capture_order_keys(keys, dims) for keys in orderings)
 
     rebuilt: SemanticTable = SemanticModel(
         table=table,
@@ -1007,23 +996,19 @@ def _replace_metadata_preserving_filters(
         description=description,
         _source_join=source_join,
         _materialized_result=getattr(source, "_materialized_result", False),
-        _orderings=(
-            (*getattr(source, "_orderings", ()), *reversed(orderings))
-            if source_join is not None
-            else ()
-        ),
+        _orderings=tuple(saved_orderings),
     )
-    if not rebind_filters:
-        for predicate in reversed(kept_predicates):
-            rebuilt = SemanticFilter(source=rebuilt.op(), predicate=predicate)
-        return rebuilt
-    for (
-        predicate,
-        predicate_dims,
-        exact_filter_fields,
-        deferred_resolution,
-        prior_serialization_predicate,
-    ) in reversed(predicates):
+    for node in reversed(filters):
+        if not rebind_filters:
+            rebuilt = SemanticFilter(source=rebuilt.op(), predicate=node.predicate)
+            continue
+        predicate = _unwrap(node.predicate)
+        predicate_dims = dict(node.source.get_dimensions())
+        exact_filter_fields = _exact_filter_fields(predicate)
+        attributes = {} if _is_deferred(predicate) else getattr(predicate, "__dict__", {})
+        deferred_resolution = attributes.get("__bsl_deferred_resolution__")
+        prior_serialization_predicate = attributes.get("__bsl_serialization_predicate__")
+
         # Bind each predicate to the dimension definitions visible when the
         # filter was authored. A later metadata overlay may intentionally
         # replace a same-named dimension (for example raw timestamp -> month
@@ -1035,21 +1020,15 @@ def _replace_metadata_preserving_filters(
             dims=predicate_dims,
             fields=exact_filter_fields,
         ):
-            from .convert import _Resolver
-
             # Filter lowering normally passes a resolver carrying the *new*
             # metadata. Unwrap it to the physical relation before applying the
             # dimensions captured above, otherwise an old identity dimension
             # still delegates through the new same-named month bucket.
-            try:
-                physical_table = object.__getattribute__(t, "_t")
-            except (AttributeError, TypeError):
-                physical_table = t
+            from .ops._namespace import _table_of
+
+            physical_table = _table_of(t)
             scope_dims = dict(dims)
-            try:
-                runtime_dims = object.__getattribute__(t, "_dims")
-            except (AttributeError, TypeError):
-                runtime_dims = {}
+            runtime_dims = getattr(t, "_dims", {})
             # Exact JSON fields that were undeclared when the filter was
             # authored are synthesized for the current execution scope.  A
             # joined-table resolver maps them to collision-safe physical
@@ -1059,7 +1038,7 @@ def _replace_metadata_preserving_filters(
             for field in fields:
                 if field not in scope_dims and field in runtime_dims:
                     scope_dims[field] = runtime_dims[field]
-            scope = _Resolver(physical_table, scope_dims)
+            scope = _CapturedDimensions(physical_table, scope_dims)
             return pred.resolve(scope) if _is_deferred(pred) else pred(scope)
 
         def serialization_predicate(
@@ -1069,43 +1048,18 @@ def _replace_metadata_preserving_filters(
             fields=exact_filter_fields,
         ):
             """Inline the filter against its author-time dimension scope."""
-            from .convert import _Resolver
 
-            symbolic_physical = t._t
+            from .ops._core import _is_namespace_bound
 
-            class _SymbolicPhysicalTable:
-                """Expose raw fields while reserving exact semantic lookups."""
-
-                def __getattr__(self, name):
-                    if name in fields:
-                        raise AttributeError(name)
-                    return getattr(symbolic_physical, name)
-
-                def __getitem__(self, name):
-                    return symbolic_physical[name]
-
-                @property
-                def columns(self):
-                    return symbolic_physical.columns
-
-            physical_scope = _SymbolicPhysicalTable()
-            serialization_dims = {
-                name: (
-                    lambda _table, _dim=dimension, _physical=symbolic_physical: (
-                        _dim.resolve(_physical) if _is_deferred(_dim) else _dim(_physical)
-                    )
-                )
-                for name, dimension in dims.items()
+            # Keep leaf references qualified. Their flattened physical
+            # aliases do not exist when the filter runs on the owner.
+            captured = {
+                name: (lambda _table, key=name: t[key]) if _is_namespace_bound(dim) else dim
+                for name, dim in dims.items()
             }
             for field in fields:
-                if field not in serialization_dims:
-                    # Keep undeclared exact fields in semantic resolver scope;
-                    # their sidecar metadata synthesizes the appropriate
-                    # joined/raw mapping after reconstruction.
-                    serialization_dims[field] = lambda _table, _field=field, _scope=t: _scope[
-                        _field
-                    ]
-            scope = _Resolver(physical_scope, serialization_dims)
+                captured.setdefault(field, lambda _table, key=field: t[key])
+            scope = _CapturedDimensions(t._t, captured)
             return pred.resolve(scope) if _is_deferred(pred) else pred(scope)
 
         # JSON filters need their exact AST field spellings after this

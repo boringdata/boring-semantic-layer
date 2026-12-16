@@ -27,6 +27,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from attrs import evolve
+
 from .._xorq import FrozenDict
 from ..calc_analyzer import _walk as _walk_calc_expr
 from ..calc_compiler import _to_op, evaluate_calc_lambda, lift_inline_reductions
@@ -37,14 +39,14 @@ from ._core import (
     Measure,
     _AggregationPlan,
     _classify_measure,
+    _collect_join_tree_info,
     _compile_aggregation,
     _detect_bare_name_lambda,
     _FieldHomes,
     _get_merged_fields,
-    _join_leaf_lineage,
-    _join_leaves,
+    _join_sources,
+    _JoinTreeInfo,
     _resolve_short_name,
-    _unnamed_join_leaves,
     _unwrap,
 )
 from ._namespace import JoinLeaf, JoinScope, LeafScope, in_join_namespace
@@ -114,20 +116,14 @@ def _calc_over_columns(expr, vt, totals_vt, calc: CalcMeasure) -> CalcMeasure:
             subs[field] = _to_op(scope.all(column) if field.rel == totals_op else column)
         return _to_op(expr).replace(subs).to_expr() if subs else expr
 
-    return CalcMeasure(
-        expr=over_columns,
-        description=calc.description,
-        requires_unnest=calc.requires_unnest,
-        depends_on=refs,
-        prefer_known=refs,
-        metadata=calc.metadata,
-    )
+    return evolve(calc, expr=over_columns, depends_on=refs, prefer_known=refs)
 
 
 @dataclass(frozen=True)
 class OwnerPlan:
     joined: Any  # the full flattened join
-    lineage: Mapping[str, Mapping[str, str]]  # model -> raw column -> name on ``joined``
+    tree: _JoinTreeInfo
+    dimensions: Mapping[str, Any]
     leaves: Mapping[str, JoinLeaf]
     reductions: Mapping[str, Reduction]
     calcs: Mapping[str, CalcMeasure]
@@ -148,20 +144,9 @@ class OwnerPlan:
         """Models read by the reductions; ``None`` marks a column of no named model."""
         return frozenset().union(*(r.reads for r in self.reductions.values()))
 
-    def on_join(self, column: str, leaves: Mapping[str, JoinLeaf] | None = None) -> Callable:
-        """The column's reduction over a table holding the join's columns.
-
-        ``leaves`` names the models' columns on that table when they differ
-        from the plan's join: a join pruned of, or without, some models
-        renames its colliding columns differently.
-        """
-        r = self.reductions[column]
+    def _joined_specs(self, leaves):
+        """Compile each reduction against the same (possibly pruned) join."""
         leaves = leaves or self.leaves
-        if r.expr is None:
-            if r.owner is None:
-                return lambda t: r.measure(t)
-            leaf = leaves[r.owner]
-            return lambda t: r.measure(LeafScope(t, leaf.columns, leaf.dims, leaf.name))
         rename = {
             physical: leaves[model].columns[raw]
             for model, leaf in self.leaves.items()
@@ -169,13 +154,22 @@ class OwnerPlan:
             for raw, physical in leaf.columns.items()
             if leaves[model].columns.get(raw, physical) != physical
         }
-        return self._rebind(r.expr, rename)
+
+        def spec(r):
+            if r.expr is not None:
+                return self._rebind(r.expr, rename)
+            if r.owner is None:
+                return r.measure
+            leaf = leaves[r.owner]
+            return lambda t: r.measure(LeafScope(t, leaf.columns, leaf.dims, leaf.name))
+
+        return {name: spec(r) for name, r in self.reductions.items()}
 
     def on_model(self, column: str) -> Callable:
         """The column's reduction over its owner's own rows."""
         r = self.reductions[column]
         if r.expr is None:
-            return lambda t: r.measure(t)
+            return r.measure
         leaf = self.leaves[r.owner]
         return self._rebind(r.expr, {physical: raw for raw, physical in leaf.columns.items()})
 
@@ -198,17 +192,17 @@ class OwnerPlan:
 
         return spec
 
-    def aggregation_plan(self, spec: Callable[[str], Callable]) -> _AggregationPlan:
+    def aggregation_plan(self, leaves=None) -> _AggregationPlan:
         return _AggregationPlan(
-            agg_specs=FrozenDict({c: spec(c) for c in self.reductions}),
+            agg_specs=FrozenDict(self._joined_specs(leaves)),
             calc_specs=FrozenDict(self.calcs),
             requested_measures=tuple(dict.fromkeys(self.outputs.values())),
             group_by_cols=self.keys,
         )
 
     def aggregate(self, tbl, keys, leaves: Mapping[str, JoinLeaf] | None = None):
-        """Every column of the plan over ``tbl``, which holds the join's columns (see ``on_join``)."""
-        plan = self.aggregation_plan(lambda column: self.on_join(column, leaves))
+        """Every column of the plan over ``tbl``, which holds the join's columns."""
+        plan = self.aggregation_plan(leaves)
         return _compile_aggregation(
             tbl,
             list(keys),
@@ -238,11 +232,10 @@ _RESERVED_PREFIX = "__bsl_out_"
 class _PlanBuilder:
     def __init__(self, op, join_op, all_roots):
         self.keys = tuple(op.keys)
-        leaf_lineage, _columns = _join_leaf_lineage(join_op)
-        self.lineage = {leaf.name: columns for leaf, columns in leaf_lineage if leaf.name}
-        self.leaves = _join_leaves(join_op, lineage=self.lineage)
-        unnamed = _unnamed_join_leaves(join_op, leaf_lineage)
-        self.homes = _FieldHomes([*self.leaves.values(), *unnamed])
+        self.tree = _collect_join_tree_info(join_op)
+        sources = _join_sources(join_op, info=self.tree)
+        self.leaves = {leaf.name: leaf for leaf in sources if leaf.name}
+        self.homes = _FieldHomes(sources)
         self.joined = join_op.to_untagged(parent_requirements=None)
         self.base = dict(_get_merged_fields(all_roots, "measures"))
         self.stored_calcs = dict(_get_merged_fields(all_roots, "calc_measures"))
@@ -339,10 +332,9 @@ class _PlanBuilder:
                 "own columns."
             )
 
-    def joined_reduction(self, name: str, expr, check_fan_out: bool) -> Reduction:
+    def joined_reduction(self, name: str, expr) -> Reduction:
         reads = self.reads(expr)
-        if check_fan_out:
-            self.check_fan_out(name, reads)
+        self.check_fan_out(name, reads)
         owner = next(iter(reads)) if len(reads) == 1 else None
         return Reduction(owner=owner, reads=reads, expr=expr)
 
@@ -401,7 +393,7 @@ class _PlanBuilder:
             raise ValueError(f"Measure {name!r} declared on the join must be an ibis reduction.")
         self.check_unnamed_reads(name, "measures", expr)
         if _is_reduction(expr):
-            self.reductions[name] = self.joined_reduction(name, expr, check_fan_out=True)
+            self.reductions[name] = self.joined_reduction(name, expr)
             return
         calc = CalcMeasure(
             expr=measure.expr, description=measure.description, metadata=measure.metadata
@@ -464,7 +456,7 @@ class _PlanBuilder:
             elif joined_rows:
                 self.reductions[column] = self.on_joined_rows(reduction)
             else:
-                self.reductions[column] = self.joined_reduction(name, reduction, check_fan_out=True)
+                self.reductions[column] = self.joined_reduction(name, reduction)
         return _calc_over_columns(expr, vt, totals_vt, calc)
 
     def on_joined_rows(self, expr) -> Reduction:
@@ -524,7 +516,8 @@ class _PlanBuilder:
                 outputs[alias] = self.inline(alias, fn)
         return OwnerPlan(
             joined=self.joined,
-            lineage=self.lineage,
+            tree=self.tree,
+            dimensions=self.dims,
             leaves=self.leaves,
             reductions=self.reductions,
             calcs=self.calcs,

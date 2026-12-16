@@ -12,9 +12,7 @@ from ._core import (
     _augment_dimensions_with_raw_columns,
     _DeferrableJoin,
     _filter_scope,
-    _get_merged_fields,
     _join_leaves,
-    _JoinTreeInfo,
     _mutate_dimensions_with_dependencies,
     _resolve_expr,
     _to_untagged,
@@ -26,10 +24,9 @@ def to_untagged_with_deferred_joins(
     op,
     all_roots: list,
     join_op: SemanticJoinOp,
-    join_tree_info: _JoinTreeInfo,
     deferrable: list[_DeferrableJoin],
-    filters: list | None = None,
-    plan=None,
+    plan,
+    filters: list | None,
 ):
     """Aggregate first, then LEFT JOIN deferred dimension tables.
 
@@ -43,9 +40,8 @@ def to_untagged_with_deferred_joins(
     filters = filters or []
     deferred_names = {d.table_name for d in deferrable}
 
-    merged_dimensions = _get_merged_fields(all_roots, "dimensions", source=join_op)
     merged_dimensions = _augment_dimensions_with_raw_columns(
-        merged_dimensions, op.keys, all_roots, join_op
+        plan.dimensions, op.keys, all_roots, join_op
     )
 
     # --- 1. Rebuild join tree without deferred tables ---
@@ -144,6 +140,3 @@ def to_untagged_with_deferred_joins(
             result = joined.select([result, *dim_exprs])
 
     return plan.finish(result)
-
-
-# -- helpers for _to_untagged_with_preagg --------------------------------

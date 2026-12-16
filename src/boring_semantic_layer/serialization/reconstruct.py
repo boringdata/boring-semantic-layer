@@ -233,9 +233,8 @@ def _reconstruct_semantic_table(
 
     whole_expr = xorq_expr if context.tagged_expr is None else context.tagged_expr
     name = metadata.get("name")
-    table = _find_marked_leaf(whole_expr, name)
+    table = _find_marked_leaf(xorq_expr, whole_expr, name)
     if table is None:
-        _reject_other_models_table(xorq_expr, whole_expr, name)
         table = _strip_internal_join_temps(_reconstruct_table())
     return bsl_expr.SemanticModel(
         table=table,
@@ -396,32 +395,6 @@ def _reconstruct_limit(metadata: dict, xorq_expr, source, context: BSLSerializat
     return source.limit(n=int(metadata.get("n", 0)), offset=int(metadata.get("offset", 0)))
 
 
-def _find_marked_leaf(xorq_expr, name):
-    """Return the AUTHORED table expression for leaf *name*, if the payload
-    carries a leaf marker (BSL_LEAF_TAG, written by to_tagged since the
-    leaf-payload change). This is the lossless recovery path: the marked
-    subtree is exactly what the author passed to to_semantic_table —
-    shaped views, renames, even aggregate-grain rollups — so no heuristic
-    re-derivation from the lowered plan is needed. Returns None when the
-    payload predates markers or the leaf was not markable (unnamed model,
-    or its table op was rewritten by lowering)."""
-    if not name:
-        return None
-    from .._xorq import Tag, walk_nodes
-
-    try:
-        for tag_op in walk_nodes((Tag,), xorq_expr):
-            metadata = getattr(tag_op, "metadata", None) or {}
-            if metadata.get("tag") == "__bsl_leaf__" and (
-                metadata.get("leaf") == name or name in (metadata.get("leaves") or ())
-            ):
-                parent = tag_op.parent
-                return parent.to_expr() if hasattr(parent, "to_expr") else parent
-    except Exception:
-        return None
-    return None
-
-
 def _leaf_markers(xorq_expr) -> list[tuple[frozenset, Any]]:
     """Each leaf marker of ``xorq_expr``: the model names it marks, and its table."""
     from .._xorq import Tag, walk_nodes
@@ -453,24 +426,26 @@ def _base_relations(expr) -> set:
         return set()
 
 
-def _reject_other_models_table(plan, xorq_expr, name) -> None:
-    """Refuse to recover model ``name`` from relations marked as other models' tables.
+def _find_marked_leaf(plan, xorq_expr, name):
+    """Recover the authored table, including any shaping before the join.
 
-    A model without a marker (its table op was rewritten, or the plan does
-    not hold it) is recovered from the relations of ``plan``, its part of
-    the serialized plan. When every one of them is marked as the table of
-    other models, recovery would give it another model's table: say so
-    instead of guessing.
+    For older payloads or rewritten leaves, allow recovery from the plan
+    unless every remaining relation belongs to another model.
     """
     if not name:
-        return
+        return None
+    markers = _leaf_markers(xorq_expr)
+    for names, parent in markers:
+        if name in names:
+            return parent.to_expr() if hasattr(parent, "to_expr") else parent
+
     claimed: dict = {}
-    for names, marked in _leaf_markers(xorq_expr):
+    for names, marked in markers:
         for relation in _base_relations(marked):
             claimed.setdefault(relation, set()).update(names)
     relations = _base_relations(plan)
-    if not relations or any(name in claimed.get(r, {name}) for r in relations):
-        return
+    if not relations or not relations.issubset(claimed):
+        return None
     others = sorted(set().union(*(claimed[r] for r in relations)))
     raise ValueError(
         f"Round-trip could not recover the table of model {name!r}: the "
@@ -545,7 +520,7 @@ def _validate_join_leaf(model, metadata, side: str) -> None:
     for kind, fields in (("dimension", dims), ("measure", op.get_measures())):
         for fname, fn in fields.items():
             try:
-                scope.dimension(fname) if kind == "dimension" else fn(scope)
+                scope._dimension(fname) if kind == "dimension" else fn(scope)
             except (AttributeError, KeyError) as exc:
                 raise ValueError(
                     f"Round-trip could not recover the {side} join table "

@@ -18,7 +18,7 @@ written in:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 
@@ -26,7 +26,7 @@ from typing import Any
 class JoinLeaf:
     """One model of a join: its op, its columns on the flattened join, its dimensions."""
 
-    name: str
+    name: str | None
     op: Any
     columns: Mapping[str, str]  # raw column -> name on the flattened join
     dims: Mapping[str, Any]
@@ -41,50 +41,44 @@ def _evaluate(value, scope):
     return value
 
 
+@dataclass(frozen=True, slots=True, eq=False)
 class LeafScope:
     """One model's namespace over ``tbl``.
 
     ``columns`` maps the model's raw column names to their names on ``tbl``.
     """
 
-    __slots__ = ("_tbl", "_columns", "_dims", "_name", "_resolving")
-
-    def __init__(self, tbl, columns: Mapping[str, str], dims: Mapping[str, Any], name=None):
-        object.__setattr__(self, "_tbl", tbl)
-        object.__setattr__(self, "_columns", columns)
-        object.__setattr__(self, "_dims", dims)
-        object.__setattr__(self, "_name", name)
-        object.__setattr__(self, "_resolving", frozenset())
-
-    def _nested(self, name: str) -> LeafScope:
-        nested = LeafScope(self._tbl, self._columns, self._dims, self._name)
-        object.__setattr__(nested, "_resolving", self._resolving | {name})
-        return nested
+    _tbl: Any
+    _columns: Mapping[str, str]
+    _dims: Mapping[str, Any]
+    _name: str | None = None
+    _resolving: frozenset[str] = frozenset()
 
     @property
     def columns(self):
         return list(self._columns)
 
-    def column(self, name: str):
+    def _column(self, name: str):
         return self._tbl[self._columns[name]]
 
-    def dimension(self, name: str):
+    def _dimension(self, name: str):
         """Evaluate dimension ``name``; inside it, ``name`` reads the raw column."""
-        return _evaluate(self._dims[name], self._nested(name))
+        nested = replace(self, _resolving=self._resolving | {name})
+        return _evaluate(self._dims[name], nested)
 
-    def field(self, name: str):
+    def _field(self, name: str):
         """A qualified read: the declared dimension, else the raw column."""
         if name in self._dims and name not in self._resolving:
-            return self.dimension(name)
+            return self._dimension(name)
         if name in self._columns:
-            return self.column(name)
+            return self._column(name)
         raise AttributeError(f"No column or dimension '{self._name}.{name}'")
 
     def _lookup(self, name: str):
         if name in self._columns:
-            return self.column(name)
+            return self._column(name)
         if name in self._dims and name not in self._resolving:
-            return self.dimension(name)
+            return self._dimension(name)
         if name in getattr(self._tbl, "columns", ()):
             raise AttributeError(
                 f"{name!r} is not a column or dimension of model {self._name!r}; "
@@ -102,6 +96,8 @@ class LeafScope:
         return getattr(self._tbl, name)
 
     def __getitem__(self, name):
+        if isinstance(name, int):
+            return self._column(self.columns[name])
         if isinstance(name, str):
             found = self._lookup(name)
             if found is not None:
@@ -110,22 +106,20 @@ class LeafScope:
         return self._tbl[name]
 
 
+@dataclass(frozen=True, slots=True, eq=False)
 class _ModelView:
     """``t.model`` inside a :class:`JoinScope`."""
 
-    __slots__ = ("_scope", "_model")
-
-    def __init__(self, scope: JoinScope, model: str):
-        object.__setattr__(self, "_scope", scope)
-        object.__setattr__(self, "_model", model)
+    _scope: JoinScope
+    _model: str
 
     def __getattr__(self, name: str):
         if name.startswith("__"):
             raise AttributeError(name)
-        return self._scope.model_field(self._model, name)
+        return self._scope._model_field(self._model, name)
 
     def __getitem__(self, name: str):
-        return self._scope.model_field(self._model, name)
+        return self._scope._model_field(self._model, name)
 
 
 def _known_measures(inner) -> frozenset[str]:
@@ -167,15 +161,15 @@ class JoinScope:
             return list(self._leaves[self._home].columns)
         return self._tbl.columns
 
-    def leaf_scope(self, model: str) -> LeafScope:
+    def _leaf_scope(self, model: str) -> LeafScope:
         leaf = self._leaves[model]
         return LeafScope(self._tbl, leaf.columns, leaf.dims, model)
 
-    def model_field(self, model: str, name: str):
+    def _model_field(self, model: str, name: str):
         qualified = f"{model}.{name}"
         if qualified in self._known:
             return self._inner[qualified]
-        return self.leaf_scope(model).field(name)
+        return self._leaf_scope(model)._field(name)
 
     def _home_field(self, name: str):
         """A bare name in a measure declared on model ``home``."""
@@ -187,18 +181,16 @@ class JoinScope:
                 return found
         leaf = self._leaves[home]
         if name in leaf.columns:
-            return self.leaf_scope(home).column(name)
+            return self._leaf_scope(home)._column(name)
         qualified = f"{home}.{name}"
         if name in leaf.dims and qualified not in self._known:
-            return self.leaf_scope(home).dimension(name)
+            return self._leaf_scope(home)._dimension(name)
         if qualified in self._known:
             return inner[qualified]
         if measure_field is not None:
             found = measure_field(name)
             if found is not None:
                 return found
-        if name in leaf.dims:
-            return self.leaf_scope(home).dimension(name)
         if name in getattr(self._tbl, "columns", ()):
             raise AttributeError(
                 f"{name!r} is not a column or dimension of model {home!r}; "
@@ -231,12 +223,18 @@ class JoinScope:
             return found
 
     def __getitem__(self, name):
+        if isinstance(name, int) and self._home is not None:
+            return self._leaf_scope(self._home)[name]
         if isinstance(name, str) and name not in self._known:
             if name in self._leaves:
                 return _ModelView(self, name)
-            model, dot, rest = name.partition(".")
-            if dot and model in self._leaves:
-                return self.model_field(model, rest)
+            # A model name can itself contain dots. Prefer the longest
+            # matching model prefix over a literal column on the join.
+            model, _, _ = name.rpartition(".")
+            while model:
+                if model in self._leaves:
+                    return self._model_field(model, name[len(model) + 1 :])
+                model, _, _ = model.rpartition(".")
             if self._home is not None:
                 found = self._home_field(name)
                 if found is not None:
@@ -266,6 +264,8 @@ def in_join_namespace(
 
 def _table_of(scope):
     """The physical table under a scope (the scope itself for a plain table)."""
+    if isinstance(scope, JoinScope):
+        return scope._tbl
     for attr in ("tbl", "_t"):
         if hasattr(type(scope), attr):
             return getattr(scope, attr)

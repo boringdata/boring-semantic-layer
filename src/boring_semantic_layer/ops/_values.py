@@ -236,6 +236,7 @@ class Measure:
     requires_unnest: tuple[str, ...] = ()  # Internal: Arrays that must be unnested
     original_expr: Any = field(default=None, eq=False, hash=False)
     metadata: Mapping[str, Any] = field(factory=dict, eq=False, hash=False)
+    unavailable_reason: str | None = None
 
     def __call__(self, table: ir.Table) -> ir.Value:
         result = self.expr.resolve(table) if _is_deferred(self.expr) else self.expr(table)
@@ -244,19 +245,12 @@ class Measure:
 
     @classmethod
     def unavailable(cls, reason: str, description: str | None = None) -> Measure:
-        """A measure that raises ``reason`` instead of aggregating.
-
-        The reason is the measure's metadata, so a serialized model keeps it.
-        """
+        """Keep a refusal across serialization, separate from user metadata."""
 
         def refuse(_table):
             raise ValueError(reason)
 
-        return cls(expr=refuse, description=description, metadata={"unavailable": reason})
-
-    @property
-    def unavailable_reason(self) -> str | None:
-        return self.metadata.get("unavailable")
+        return cls(expr=refuse, description=description, unavailable_reason=reason)
 
     @property
     def locality(self) -> str | None:

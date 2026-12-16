@@ -397,9 +397,9 @@ def positional_sql():
     con.close()
 
 
-def _p(position):
+def _p(position, direct):
     def column(t):
-        return t[t.columns[position]]
+        return t[position] if direct else t[t.columns[position]]
 
     return to_semantic_table(ibis.memtable(P), name="p").with_measures(
         m=lambda t: column(t).sum(),
@@ -409,7 +409,10 @@ def _p(position):
 
 @pytest.mark.parametrize("join", ["join_one", "join_many"])
 @pytest.mark.parametrize("name", ["p.m", "p.v"])
-def test_positional_column_in_a_right_model_measure_reads_that_model(positional_sql, join, name):
+@pytest.mark.parametrize("direct", [True, False])
+def test_positional_column_in_a_right_model_measure_reads_that_model(
+    positional_sql, join, name, direct
+):
     # p.columns[1] is score; on the join, position 1 is q's "last".
     query = {
         "p.m": "SELECT q.id, SUM(p.score) FROM q JOIN p USING (id) GROUP BY q.id",
@@ -418,13 +421,16 @@ def test_positional_column_in_a_right_model_measure_reads_that_model(positional_
     expected = positional_sql(query)
     assert expected == pytest.approx({"m": {1: 10, 2: 40}, "v": {1: 0.2, 2: 0.8}}[name[2:]])
     q = to_semantic_table(ibis.memtable(Q), name="q").with_dimensions(id=_.id)
-    rows = getattr(q, join)(_p(1), on="id").group_by("q.id").aggregate(name).execute()
+    rows = getattr(q, join)(_p(1, direct), on="id").group_by("q.id").aggregate(name).execute()
     assert dict(zip(rows["q.id"], rows[name], strict=True)) == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("join", ["join_one", "join_many"])
 @pytest.mark.parametrize("name", ["p.m", "p.v"])
-def test_positional_column_in_a_root_measure_ignores_joined_columns(positional_sql, join, name):
+@pytest.mark.parametrize("direct", [True, False])
+def test_positional_column_in_a_root_measure_ignores_joined_columns(
+    positional_sql, join, name, direct
+):
     # p.columns[-1] is last; on the join, the last column is zt's "z".
     query = {
         "p.m": "SELECT id, last FROM p",
@@ -433,9 +439,29 @@ def test_positional_column_in_a_root_measure_ignores_joined_columns(positional_s
     expected = positional_sql(query)
     assert expected == pytest.approx({"m": {1: 100, 2: 900}, "v": {1: 0.1, 2: 0.9}}[name[2:]])
     zt = to_semantic_table(ibis.memtable(Z), name="zt").with_dimensions(z=_.z)
-    p = _p(-1).with_dimensions(id=_.id)
+    p = _p(-1, direct).with_dimensions(id=_.id)
     rows = getattr(p, join)(zt, on="id").group_by("p.id").aggregate(name).execute()
     assert dict(zip(rows["p.id"], rows[name], strict=True)) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("column", ["field", "column", "dimension"])
+def test_namespace_methods_do_not_shadow_columns(positional_sql, column):
+    p = to_semantic_table(ibis.memtable(P.rename(columns={"score": column})), name="p")
+    p = p.with_measures(m=lambda t: getattr(t, column).sum())
+    q = to_semantic_table(ibis.memtable(Q), name="q").with_dimensions(id=_.id)
+    rows = q.join_one(p, on="id").group_by("q.id").aggregate("p.m").execute()
+    assert dict(zip(rows["q.id"], rows["p.m"], strict=True)) == positional_sql(
+        "SELECT id, score FROM p"
+    )
+
+
+def test_user_metadata_cannot_disable_a_serialized_measure(sql):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    model = _a().with_measures(total={"expr": _.score.sum(), "metadata": {"unavailable": False}})
+    restored = from_tagged(to_tagged(model))
+    assert _value(restored.aggregate("total"), "total") == [sql("SELECT SUM(score) FROM a")]
 
 
 # -- a measure's owner is the model that declared it, whatever its name ----
@@ -1098,3 +1124,50 @@ def test_filtered_flattened_join_round_trips(sql, join, column):
         assert row == [{"a.ac": expected_ac, "b.braw": expected_b}]
     for model in (declared, from_tagged(to_tagged(declared))):
         assert _value(model.aggregate("w"), "w") == [expected_b]
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+@pytest.mark.parametrize("column", ["score", "fee"])
+def test_adding_a_dimension_preserves_the_qualified_filter(sql, join, column):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    joined = getattr(_a(), join)(_b_with(column), on="id")
+    filtered = joined.filter(_["b." + column] > 15).with_dimensions(x=_["a.id"] * 10).as_table()
+    expected = sql("SELECT COUNT(*), SUM(b.score) FROM a JOIN b USING (id) WHERE b.score > 15")
+    for model in (filtered, from_tagged(to_tagged(filtered))):
+        row = model.aggregate("a.ac", "b.braw").execute()
+        assert dict(zip(row["a.ac"], row["b.braw"], strict=True)) == expected
+
+
+@pytest.mark.parametrize("join", ["join_one", "join_many"])
+def test_filter_retains_original_dimension_after_redefinition(sql, join):
+    joined = _joined(join).with_dimensions(key=_.id)
+    model = joined.filter(_["key"] > 1).as_table().with_dimensions(key=-_.id)
+    expected = sql("SELECT COUNT(*) FROM a WHERE id > 1")
+    assert _value(model.aggregate("a.ac"), "a.ac") == [expected]
+    if HAS_XORQ:
+        from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+        assert _value(from_tagged(to_tagged(model)).aggregate("a.ac"), "a.ac") == [expected]
+
+
+@pytest.mark.parametrize("key", ["key", _.key.desc()])
+def test_saved_order_uses_original_dimension_after_redefinition(sql, key):
+    pytest.importorskip("xorq")
+    from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+    joined = _joined().with_dimensions(key=_.id)
+    model = joined.order_by(key).as_table().with_dimensions(key=-_.id)
+    expected = sql("SELECT MIN(id) FROM a" if isinstance(key, str) else "SELECT MAX(id) FROM a")
+    for ordered in (model, from_tagged(to_tagged(model))):
+        top = ordered.limit(1).as_table().aggregate(mx=lambda t: t.id.max())
+        assert _value(top, "mx") == [expected]
+
+
+def test_qualified_column_of_dotted_model_beats_literal_column(positional_sql):
+    q = to_semantic_table(ibis.memtable(Q.rename(columns={"last": "d.foo.score"})), name="q")
+    p = to_semantic_table(ibis.memtable(P), name="d.foo").with_dimensions(score=_.score)
+    joined = q.join_one(p, on="id").with_measures(total=lambda t: t["d.foo.score"].sum())
+    expected = sum(positional_sql("SELECT id, score FROM p").values())
+    assert _value(joined.aggregate("total"), "total") == [expected]

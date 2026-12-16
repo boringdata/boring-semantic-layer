@@ -29,7 +29,6 @@ from ._core import (
     _filter_scope,
     _flatten_and_legs,
     _get_field_dict,
-    _get_merged_fields,
     _infer_join_wrapper_dimension_owners,
     _inline_to_base_op,
     _is_direct_physical_field,
@@ -69,14 +68,9 @@ class _PreaggScope:
     """
 
     op: Any
-    join_op: Any
-    join_tree_info: Any
-    all_roots: list
+    join_tree_info: _JoinTreeInfo
     filter_fns: list
-    exact_filter_fields: frozenset
     merged_dimensions: dict
-    merged_base_measures: dict
-    merged_calc_measures: dict
     group_by_cols: list
     join_column_lineage: dict
     wrapper_local_dimensions: dict
@@ -102,7 +96,6 @@ def _build_scope(
     op,
     all_roots: list,
     join_op,
-    join_tree_info,
     filters: list | None,
     owner_plan,
 ) -> _PreaggScope:
@@ -112,6 +105,7 @@ def _build_scope(
     which models' rows its reductions aggregate (``None`` for the joined
     rows).
     """
+    join_tree_info = owner_plan.tree
     owners = {reduction.owner for reduction in owner_plan.reductions.values()}
     root_names = {
         name
@@ -128,19 +122,16 @@ def _build_scope(
     filters = filters or []
     filter_fns = [_unwrap(pred) for pred in filters]
     exact_filter_fields = frozenset().union(*(_exact_filter_fields(fn) for fn in filter_fns))
-    merged_dimensions = _get_merged_fields(all_roots, "dimensions", source=join_op)
     merged_dimensions = _augment_dimensions_with_raw_columns(
-        merged_dimensions,
+        owner_plan.dimensions,
         (*op.keys, *exact_filter_fields),
         all_roots,
         join_op,
     )
     if exact_filter_fields:
         _validate_qualified_filter_fields(exact_filter_fields, merged_dimensions, all_roots)
-    merged_base_measures = _get_merged_fields(all_roots, "measures")
-    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
     group_by_cols = list(op.keys)
-    join_column_lineage = owner_plan.lineage
+    join_column_lineage = {name: leaf.columns for name, leaf in owner_plan.leaves.items()}
     wrapper_local_dimensions = {
         name: dimension
         for name, dimension in _join_wrapper_local_dimensions(all_roots).items()
@@ -208,7 +199,9 @@ def _build_scope(
 
         for i, pred_fn in enumerate(filter_fns):
             try:
-                pred_expr = _resolve_expr(pred_fn, _filter_scope(tbl, dims_for_tbl, join_op))
+                pred_expr = _resolve_expr(
+                    pred_fn, _filter_scope(tbl, dims_for_tbl, join_op, owner_plan.leaves)
+                )
                 filtered = tbl.filter(pred_expr)
             except Exception:
                 continue
@@ -218,14 +211,9 @@ def _build_scope(
 
     return _PreaggScope(
         op=op,
-        join_op=join_op,
         join_tree_info=join_tree_info,
-        all_roots=all_roots,
         filter_fns=filter_fns,
-        exact_filter_fields=exact_filter_fields,
         merged_dimensions=merged_dimensions,
-        merged_base_measures=merged_base_measures,
-        merged_calc_measures=merged_calc_measures,
         group_by_cols=group_by_cols,
         join_column_lineage=join_column_lineage,
         wrapper_local_dimensions=wrapper_local_dimensions,
@@ -367,17 +355,12 @@ def _semi_join_null_safe(raw_tbl, key_bridge, keys):
 
 def _preaggregate_sources(
     scope: _PreaggScope,
-    plan,
     partitioned: dict,
     raw_tables: dict,
     filter_owners: list,
     filter_legs: dict,
 ) -> _PreaggAccumulators:
-    """Phase 4: pre-aggregate each source table at its own grain.
-
-    The body is verbatim from the original pipeline; scope fields are
-    unpacked into their historical local names.
-    """
+    """Pre-aggregate each source table at its own grain."""
     join_tree_info = scope.join_tree_info
     filter_fns = scope.filter_fns
     merged_dimensions = scope.merged_dimensions
@@ -397,7 +380,7 @@ def _preaggregate_sources(
     # later dimension-bridge join must restore that identity explicitly.
     _empty_count_measures: set[str] = set()
     # Track COUNT DISTINCT measures deferred past pre-aggregation.
-    # Value: (table_name, short_name, raw_tbl, measure_fn,
+    # Value: (table_name, raw_tbl, measure_fn,
     #         {joined_group_name: materialized_raw_column})
     _deferred_count_distincts: dict[str, tuple] = {}
     # Fan-out-safe totals sources for t.all(...): per table, the
@@ -642,7 +625,6 @@ def _preaggregate_sources(
                 # COUNT DISTINCT is immune to fan-out — defer past pre-agg
                 _deferred_count_distincts[mname] = (
                     table_name,
-                    mname,
                     raw_tbl,
                     source_measure,
                     {},
@@ -824,10 +806,9 @@ def _preaggregate_sources(
             deferred = _deferred_count_distincts.get(mname)
             if deferred is None:
                 continue
-            src_name, short, _old_raw, source_measure, _old_local = deferred
+            src_name, _old_raw, source_measure, _old_local = deferred
             _deferred_count_distincts[mname] = (
                 src_name,
-                short,
                 raw_tbl,
                 source_measure,
                 dict(_local_group_keys),
@@ -1083,7 +1064,6 @@ def _attach_deferred_count_distincts(scope: _PreaggScope, acc: _PreaggAccumulato
         join_column_lineage = scope.join_column_lineage
         for mname, (
             src_tbl_name,
-            _short,
             src_raw,
             src_fn,
             local_group_keys,
@@ -1181,33 +1161,6 @@ def _apply_calc_phase(scope: _PreaggScope, plan, acc: _PreaggAccumulators, resul
             return total
 
         result = _apply_calc_specs(result, plan, tbl, totals_builder=_fanout_safe_totals)
-
-    return result
-
-
-def _project_requested(plan, result):
-    """Phase 7: select exactly the requested columns, loudly if impossible."""
-    # --- 7. Select requested columns ---
-    available = frozenset(result.columns)
-    requested = tuple(
-        dict.fromkeys((*plan.group_by_cols, *plan.requested_measures, *plan.calc_specs.keys()))
-    )
-    missing = [c for c in requested if c not in available]
-    if missing:
-        # Dropping the missing columns would return a result that silently
-        # ignores part of the query (e.g. cross-joined models have no
-        # dimension bridge, so group keys from the other side never get
-        # attached to a pre-aggregated measure leg).
-        raise ValueError(
-            f"Pre-aggregation could not attach requested column(s) {missing} "
-            f"to the result; available columns: {sorted(available)}. "
-            "Grouping a cross-joined model by one side's dimension while "
-            "aggregating the other side's measures is not supported — "
-            "restructure the query (e.g. join on an explicit key, or "
-            "aggregate each side separately and combine)."
-        )
-    if requested:
-        result = result.select([result[c] for c in requested])
 
     return result
 
@@ -1418,9 +1371,8 @@ def to_untagged_with_preagg(
     op,
     all_roots: list,
     join_op: SemanticJoinOp,
-    join_tree_info: _JoinTreeInfo,
-    filters: list | None = None,
-    owner_plan=None,
+    owner_plan,
+    filters: list | None,
 ):
     """Pre-aggregate each source table's measures at its own grain, then join.
 
@@ -1428,18 +1380,16 @@ def to_untagged_with_preagg(
     owner plan's reductions aggregates its owner's rows; one with no owner
     aggregates the joined rows.
     """
-    scope = _build_scope(op, all_roots, join_op, join_tree_info, filters, owner_plan)
+    scope = _build_scope(op, all_roots, join_op, filters, owner_plan)
     raw_tables, filter_owners = _resolve_filter_ownership(scope)
     filter_legs = _split_cross_table_legs(scope, raw_tables, filter_owners)
-    plan = owner_plan.aggregation_plan(owner_plan.on_join)
+    plan = owner_plan.aggregation_plan()
     partitioned: dict = {}
     for column, reduction in owner_plan.reductions.items():
-        spec = (
-            owner_plan.on_join(column) if reduction.owner is None else owner_plan.on_model(column)
-        )
+        spec = plan.agg_specs[column] if reduction.owner is None else owner_plan.on_model(column)
         partitioned.setdefault(reduction.owner, {})[column] = spec
 
-    acc = _preaggregate_sources(scope, plan, partitioned, raw_tables, filter_owners, filter_legs)
+    acc = _preaggregate_sources(scope, partitioned, raw_tables, filter_owners, filter_legs)
 
     # Freeze mutable accumulators
     preagg_results = tuple(acc.preagg_results)
@@ -1455,4 +1405,13 @@ def to_untagged_with_preagg(
     )
     result = _attach_deferred_count_distincts(scope, acc, result)
     result = _apply_calc_phase(scope, plan, acc, result)
-    return owner_plan.finish(_project_requested(plan, result))
+    # Validate the output before renaming it. A missing dimension means a
+    # source could not be attached at the requested grain.
+    required = (*plan.group_by_cols, *plan.requested_measures, *plan.calc_specs)
+    missing = [name for name in dict.fromkeys(required) if name not in result.columns]
+    if missing:
+        raise ValueError(
+            f"Pre-aggregation could not attach requested column(s) {missing} "
+            f"to the result; available columns: {sorted(result.columns)}."
+        )
+    return owner_plan.finish(result)
