@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import ibis
+from attrs import frozen
 from ibis.common.collections import FrozenDict
 from ibis.common.deferred import Deferred
 from ibis.expr import types as ir
@@ -916,11 +917,16 @@ def _join_query_as_table(op) -> SemanticTable | None:
     )
 
 
+@frozen
 class _CapturedDimensions(_Resolver):
     """A later overlay must not change a previously resolved dimension."""
 
+    _physical: frozenset[str] = frozenset()
+
     def __getitem__(self, name):
-        if name in self._dims:
+        # Brackets prefer original physical columns. A later materialized
+        # dimension may also appear in the current table, so use the snapshot.
+        if name in self._dims and name not in self._physical:
             return self._dims[name](self._t).name(name)
         return super().__getitem__(name)
 
@@ -964,6 +970,9 @@ def _replace_metadata_preserving_filters(
     With ``rebind_filters=False`` the new metadata keeps every dimension the
     filters read, so each filter keeps its predicate unchanged.
     """
+    from .ops._core import _is_namespace_bound
+    from .ops._namespace import _table_of
+
     filters, orderings = [], []
     source = op
     while isinstance(source, SemanticFilterOp | SemanticOrderByOp):
@@ -1005,6 +1014,8 @@ def _replace_metadata_preserving_filters(
         predicate = _unwrap(node.predicate)
         predicate_dims = dict(node.source.get_dimensions())
         exact_filter_fields = _exact_filter_fields(predicate)
+        qualified = {n for n, dim in predicate_dims.items() if _is_namespace_bound(dim)}
+        physical = frozenset(table.columns) - qualified - exact_filter_fields
         attributes = {} if _is_deferred(predicate) else getattr(predicate, "__dict__", {})
         deferred_resolution = attributes.get("__bsl_deferred_resolution__")
         prior_serialization_predicate = attributes.get("__bsl_serialization_predicate__")
@@ -1019,13 +1030,12 @@ def _replace_metadata_preserving_filters(
             pred=predicate,
             dims=predicate_dims,
             fields=exact_filter_fields,
+            columns=physical,
         ):
             # Filter lowering normally passes a resolver carrying the *new*
             # metadata. Unwrap it to the physical relation before applying the
             # dimensions captured above, otherwise an old identity dimension
             # still delegates through the new same-named month bucket.
-            from .ops._namespace import _table_of
-
             physical_table = _table_of(t)
             scope_dims = dict(dims)
             runtime_dims = getattr(t, "_dims", {})
@@ -1038,7 +1048,7 @@ def _replace_metadata_preserving_filters(
             for field in fields:
                 if field not in scope_dims and field in runtime_dims:
                     scope_dims[field] = runtime_dims[field]
-            scope = _CapturedDimensions(physical_table, scope_dims)
+            scope = _CapturedDimensions(physical_table, scope_dims, columns)
             return pred.resolve(scope) if _is_deferred(pred) else pred(scope)
 
         def serialization_predicate(
@@ -1046,20 +1056,20 @@ def _replace_metadata_preserving_filters(
             pred=predicate,
             dims=predicate_dims,
             fields=exact_filter_fields,
+            columns=physical,
+            leaf_fields=qualified,
         ):
             """Inline the filter against its author-time dimension scope."""
-
-            from .ops._core import _is_namespace_bound
 
             # Keep leaf references qualified. Their flattened physical
             # aliases do not exist when the filter runs on the owner.
             captured = {
-                name: (lambda _table, key=name: t[key]) if _is_namespace_bound(dim) else dim
+                name: (lambda _table, key=name: t[key]) if name in leaf_fields else dim
                 for name, dim in dims.items()
             }
             for field in fields:
                 captured.setdefault(field, lambda _table, key=field: t[key])
-            scope = _CapturedDimensions(t._t, captured)
+            scope = _CapturedDimensions(t._t, captured, columns)
             return pred.resolve(scope) if _is_deferred(pred) else pred(scope)
 
         # JSON filters need their exact AST field spellings after this
@@ -1681,12 +1691,12 @@ class SemanticFilter(SemanticTable):
         )
 
     def _merged_fields(self):
-        """The fields visible through the filter, read in its join's namespace."""
+        """Preserve the authored definitions. Bind their namespace at compile time."""
         all_roots = _find_all_root_models(self.op().source)
         if not all_roots:
             return {}, {}, {}
         return tuple(
-            _get_merged_fields(all_roots, kind, source=self.op().source)
+            _get_merged_fields(all_roots, kind, source=self.op().source, bind_join_namespace=False)
             for kind in ("dimensions", "measures", "calc_measures")
         )
 

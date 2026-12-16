@@ -1171,3 +1171,18 @@ def test_qualified_column_of_dotted_model_beats_literal_column(positional_sql):
     joined = q.join_one(p, on="id").with_measures(total=lambda t: t["d.foo.score"].sum())
     expected = sum(positional_sql("SELECT id, score FROM p").values())
     assert _value(joined.aggregate("total"), "total") == [expected]
+
+
+@pytest.mark.parametrize("join", [None, "join_one", "join_many"])
+def test_filter_brackets_keep_a_physical_column_when_a_dimension_shares_its_name(sql, join):
+    base = _joined(join) if join else _a()
+    name = "a.ac" if join else "ac"
+    filtered = base.with_dimensions(score=-_.score).filter(_["score"] > 0)
+    expected = sql("SELECT COUNT(*) FROM a WHERE score > 0")
+    assert _value(filtered.aggregate(name), name) == [expected]
+    updated = filtered.with_dimensions(tag=_.id)
+    assert _value(updated.aggregate(name), name) == [expected]
+    if HAS_XORQ:
+        from boring_semantic_layer.serialization import from_tagged, to_tagged
+
+        assert _value(from_tagged(to_tagged(updated)).aggregate(name), name) == [expected]
