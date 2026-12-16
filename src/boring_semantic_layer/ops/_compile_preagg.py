@@ -11,12 +11,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import attrs
+
 from .._xorq import FrozenDict, null_safe_equal
-from ..calc_compiler import _to_op, apply_calc_measures
+from ..calc_compiler import (
+    _to_op,
+    apply_calc_measures,
+    evaluate_calc_lambda,
+    lift_inline_reductions,
+)
 from ..graph_utils import walk_nodes
 from ..measure_scope import MeasureScope
 from ..nested_access import NestedAccessMarker
 from ._core import (
+    CalcMeasure,
     Measure,
     SemanticJoinOp,
     _AggregationPlan,
@@ -28,6 +36,8 @@ from ._core import (
     _build_join_column_lineage,
     _compile_evaluated_measure_table,
     _compile_exact_measure_table,
+    _declared_over_literal_columns,
+    _detect_bare_name_lambda,
     _exact_filter_fields,
     _exact_grain_preagg,
     _find_all_root_models,
@@ -37,6 +47,7 @@ from ._core import (
     _infer_join_wrapper_dimension_owners,
     _infer_join_wrapper_measure_owner,
     _inline_to_base_op,
+    _is_declared_measure,
     _is_direct_physical_field,
     _join_wrapper_local_dimensions,
     _JoinTreeInfo,
@@ -44,17 +55,21 @@ from ._core import (
     _leaf_rel_types,
     _leg_source_tables,
     _make_agg_callable,
+    _make_rebindable_reduction_spec,
     _mutate_dimensions_with_dependencies,
+    _mutate_measure_dimension_deps,
     _partition_agg_specs_by_source,
     _reject_unresolvable_group_keys,
     _rename_preagg_grain_to_joined_aliases,
     _resolve_expr,
+    _resolve_short_name,
     _source_join_key_pairs,
     _table_filter_resolver,
     _to_untagged,
     _unwrap,
     _validate_preaggregation_join_predicates,
     _validate_qualified_filter_fields,
+    _value_fields,
 )
 from ._normalize import _RenamedResolver
 from ._reductions import (
@@ -140,8 +155,8 @@ def _build_scope(
     )
     if exact_filter_fields:
         _validate_qualified_filter_fields(exact_filter_fields, merged_dimensions, all_roots)
-    merged_base_measures = _get_merged_fields(all_roots, "measures")
-    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
+    merged_base_measures = _get_merged_fields(all_roots, "measures", source=join_op)
+    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
     group_by_cols = list(op.keys)
     join_column_lineage, _joined_column_names = _build_join_column_lineage(join_op)
     wrapper_local_dimensions = {
@@ -228,7 +243,7 @@ def _build_scope(
 
         for i, pred_fn in enumerate(filter_fns):
             try:
-                resolver = _Resolver(tbl, dims_for_tbl)
+                resolver = _Resolver(tbl, dims_for_tbl, root_renames=join_column_lineage)
                 pred_expr = _resolve_expr(pred_fn, resolver)
                 filtered = tbl.filter(pred_expr)
             except Exception:
@@ -384,36 +399,190 @@ def _build_plan(scope: _PreaggScope):
     return plan
 
 
+def _evaluation_table(scope: _PreaggScope, tbl):
+    """The joined table that joined-row measures and calc measures read."""
+    if tbl is None:
+        return None
+    return _declared_over_literal_columns(
+        tbl, scope.merged_dimensions, scope.join_tree_info.table_ops
+    )
+
+
+def _lift_calc_inline_reductions(scope: _PreaggScope, plan):
+    """Phase 2b: pre-aggregate the inline reductions inside calc measures.
+
+    In ``t.comments.is_top.sum() / t.comments.cnt`` the inline ``SUM`` reads the
+    joined table. Left in the calc, it compiles to an uncorrelated scalar
+    subquery: one grand total divided by every group's count. Lift each such
+    reduction into the plan as a base aggregate, owned by the single source
+    table its fields come from (so it pre-aggregates at that table's grain) or
+    kept at joined-row grain like ``t.count()``, and let the calc read the
+    lifted column.
+    """
+    tbl = scope.tbl
+    if tbl is None or not plan.calc_specs:
+        return plan
+    base = _mutate_measure_dimension_deps(
+        _evaluation_table(scope, tbl),
+        plan.agg_specs,
+        scope.merged_dimensions,
+        calc_specs=plan.calc_specs,
+        known_measures=(*scope.merged_base_measures, *scope.merged_calc_measures),
+    )
+    base_op = _to_op(base)
+    known = frozenset(plan.agg_specs) | frozenset(plan.calc_specs) | frozenset(plan.group_by_cols)
+    leaf_types = _leaf_rel_types()
+    base_rel_to_table: dict = {}
+    for tname, table_op in scope.join_tree_info.table_ops.items():
+        for leaf in walk_nodes(leaf_types, _to_untagged(table_op)):
+            key = _base_rel_key(leaf)
+            seen = base_rel_to_table.get(key, tname)
+            base_rel_to_table[key] = tname if seen == tname else "__ambiguous__"
+
+    agg_specs, calc_specs = dict(plan.agg_specs), dict(plan.calc_specs)
+    fan_out_tables = {
+        table_name
+        for table_name, cardinality in scope.join_tree_info.table_cardinalities.items()
+        if cardinality in ("many", "cross")
+    }
+    counter = 0
+    for name, calc in plan.calc_specs.items():
+        try:
+            expr, vt, totals_vt = evaluate_calc_lambda(
+                getattr(calc, "expr", calc),
+                base,
+                known,
+                priority_measures=getattr(calc, "prefer_known", frozenset()),
+                base_table_transform=getattr(calc, "base_table_transform", None),
+            )
+        except Exception:
+            continue  # apply time reports the calc's own error
+        new_expr, new_vt, new_totals_vt, lifted = lift_inline_reductions(
+            expr, vt, base, totals_virtual_agg_tbl=totals_vt, group_keys=plan.group_by_cols
+        )
+        if not lifted:
+            continue
+        renames: dict[str, str] = {}
+        for anon, reduction in lifted.items():
+            owners = _leg_source_tables(reduction, base_rel_to_table, leaf_types)
+            if "__ambiguous__" in owners or "__unknown__" in owners:
+                raise ValueError(
+                    f"Calc measure {name!r} reduces a column whose source table is "
+                    "ambiguous in this join, so it cannot be aggregated without "
+                    "fan-out. Declare the reduction as a measure on its model and "
+                    "reference it by name."
+                )
+            unread_fan_out = sorted(fan_out_tables - owners) if len(owners) > 1 else ()
+            if unread_fan_out:
+                # Read at joined-row grain, the reduction would repeat each
+                # combination of the tables it reads once per row of a table
+                # it does not read.
+                raise ValueError(
+                    f"Calc measure {name!r} reduces columns of several tables "
+                    f"({', '.join(sorted(owners))}) inline, which reads the joined "
+                    "rows, but the join also fans out through "
+                    f"{', '.join(unread_fan_out)}: their rows would repeat inside "
+                    "the reduction. Aggregate it on a join of only the tables it "
+                    "reads, or declare measures on each model and combine those."
+                )
+            owner = next(iter(owners)) if len(owners) == 1 else None
+            while True:
+                lifted_name = f"__bsl_lifted_{counter}"
+                counter += 1
+                if owner is not None:
+                    lifted_name = f"{owner}.{lifted_name}"
+                if lifted_name not in agg_specs and lifted_name not in calc_specs:
+                    break
+            spec = _make_rebindable_reduction_spec(reduction, base_op)
+            if owner is not None:
+                spec._bsl_leaf_reduction = reduction
+            agg_specs[lifted_name] = spec
+            renames[anon] = lifted_name
+        reader = _read_lifted_columns(new_expr, new_vt, new_totals_vt, renames)
+        calc_specs[name] = (
+            attrs.evolve(calc, expr=reader, base_table_transform=None)
+            if isinstance(calc, CalcMeasure)
+            else CalcMeasure(expr=reader)
+        )
+    return attrs.evolve(plan, agg_specs=FrozenDict(agg_specs), calc_specs=FrozenDict(calc_specs))
+
+
+def _read_lifted_columns(expr, vt, totals_vt, renames: dict[str, str]):
+    """Calc lambda that rebuilds a lifted calc ``expr`` on the apply-time scope."""
+    expr_op, vt_op, totals_op = _to_op(expr), _to_op(vt), _to_op(totals_vt)
+
+    def read(t):
+        subs = {}
+        for field_op in _value_fields(expr_op):
+            name = renames.get(field_op.name, field_op.name)
+            if field_op.rel == vt_op:
+                subs[field_op] = t[name].op()
+            elif field_op.rel == totals_op:
+                subs[field_op] = t.all(t[name]).op()
+        return expr_op.replace(subs).to_expr()
+
+    return read
+
+
+def _rebased_leaf_reduction(reduction):
+    """Evaluate a lifted reduction on its owning source table's raw columns."""
+    leaf_types = _leaf_rel_types()
+    return lambda t: _inline_to_base_op(reduction.op(), leaf_types, target_tbl=t).to_expr()
+
+
 def _partition_by_source(scope: _PreaggScope, plan) -> dict:
     """Phase 3: partition agg specs by owning source table."""
-    join_op = scope.join_op
-    join_tree_info = scope.join_tree_info
-    merged_base_measures = scope.merged_base_measures
     # --- 3. Partition agg_specs by source table ---
     # Partition by the join's per-table roots, not ``all_roots``. When a
     # wrapper SemanticTableOp from ``SemanticJoin.with_measures()`` /
     # ``with_dimensions()`` is in the tree, ``all_roots`` collapses to a
     # single name=None root, so prefixed aggregates would all fall into the
     # unprefixed bucket and bypass per-grain pre-aggregation.
-    partition_roots = _find_all_root_models(join_op)
-    partitioned = _partition_agg_specs_by_source(dict(plan.agg_specs), partition_roots)
+    partition_roots = _find_all_root_models(scope.join_op)
+    by_prefix = _partition_agg_specs_by_source(dict(plan.agg_specs), partition_roots)
+    partitioned: dict = {}
+    for prefix_owner, specs in by_prefix.items():
+        for measure_name, measure_fn in specs.items():
+            owner = _spec_source_owner(scope, prefix_owner, measure_name)
+            partitioned.setdefault(owner, {})[measure_name] = measure_fn
+    return partitioned
+
+
+def _spec_source_owner(scope: _PreaggScope, prefix_owner, measure_name: str):
+    """Return the leaf whose grain aggregates one spec, or None for joined rows."""
+    merged_base_measures = scope.merged_base_measures
+    requested = scope.op.aggs.get(measure_name)
+    # Specs the plan added on its own (a calc measure's dependencies) name
+    # their stored measure directly.
+    ref = measure_name if requested is None else _detect_bare_name_lambda(_unwrap(requested))
+    if ref is None:
+        # An explicit aggregate expression (``braw=lambda t: t.count()`` or
+        # ``**{"b.braw": ...}``) only shares its output name with a stored
+        # measure; it is not a reference to it, so it keeps the joined-row
+        # grain.
+        return None
+    resolved = (
+        ref if ref in merged_base_measures else _resolve_short_name(ref, merged_base_measures, {})
+    )
+    measure_obj = merged_base_measures.get(resolved) if resolved else None
+    if _is_declared_measure(measure_obj):
+        # Declared on the joined model under a leaf's qualified name: it
+        # replaces that leaf's measure, so it is routed like any measure
+        # declared after the join.
+        return _infer_join_wrapper_measure_owner(measure_obj, scope.join_tree_info)
+    if prefix_owner is not None:
+        return prefix_owner
     # Measures declared on a joined wrapper have unprefixed result names.
     # Route field-bearing reductions back to their unique owning leaf so
     # they do not aggregate the fanned-out join. Relation-only reductions
     # (notably t.count()) remain explicit joined-row-grain measures.
-    wrapper_specs = partitioned.get(None, {})
-    for measure_name, measure_fn in tuple(wrapper_specs.items()):
-        measure_obj = merged_base_measures.get(measure_name)
-        if not isinstance(measure_obj, Measure):
-            continue
-        owner = _infer_join_wrapper_measure_owner(measure_obj, join_tree_info)
-        if owner is None:
-            continue
-        partitioned.setdefault(owner, {})[measure_name] = measure_fn
-        del wrapper_specs[measure_name]
-    if not wrapper_specs:
-        partitioned.pop(None, None)
-    return partitioned
+    if resolved and "." in resolved:
+        short_owner = resolved.split(".", 1)[0]
+        if short_owner in scope.join_tree_info.table_ops:
+            return short_owner
+    if not isinstance(measure_obj, Measure):
+        return None
+    return _infer_join_wrapper_measure_owner(measure_obj, scope.join_tree_info)
 
 
 def _preaggregate_sources(
@@ -459,8 +628,23 @@ def _preaggregate_sources(
 
     for table_name, measures in partitioned.items():
         if table_name is None:
-            # Unprefixed – aggregate on the full join if available
+            # Joined-row grain – aggregate on the full join
+            if tbl is None and measures:
+                raise ValueError(
+                    f"Measures {sorted(measures)} aggregate the joined rows, "
+                    "but the full joined table is unavailable here (chasm "
+                    "fallback); dropping them would return a result without "
+                    "them. Aggregate a measure declared on one source model "
+                    "instead."
+                )
             if tbl is not None:
+                tbl = _mutate_measure_dimension_deps(
+                    _evaluation_table(scope, tbl),
+                    measures,
+                    merged_dimensions,
+                    calc_specs=plan.calc_specs,
+                    known_measures=(*merged_base_measures, *scope.merged_calc_measures),
+                )
                 agg_exprs = {n: f(tbl) for n, f in measures.items()}
                 _totals_sources[None] = (tbl, dict(agg_exprs))
                 if group_by_cols:
@@ -620,8 +804,41 @@ def _preaggregate_sources(
                         raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
 
         table_measures = _get_field_dict(table_op, "measures")
+        table_calcs = _get_field_dict(table_op, "calc_measures")
         table_dims = _get_field_dict(table_op, "dimensions")
         raw_columns = set(raw_tbl.columns)
+        local_raw_cols = tuple(raw_tbl.columns)
+        local_blocked = frozenset(table_measures) | frozenset(table_calcs)
+
+        def _wrap_for_leaf(
+            meas_obj: Measure,
+            _raw_cols=local_raw_cols,
+            _dims=table_dims,
+            _blocked=local_blocked,
+            _tname=table_name,
+        ):
+            from ._values import _RootLexicalScope
+
+            def _scoped_measure(
+                t,
+                _m=meas_obj,
+                _rc=_raw_cols,
+                _d=_dims,
+                _b=_blocked,
+                _tn=_tname,
+            ):
+                return _m(
+                    _RootLexicalScope(
+                        t,
+                        _rc,
+                        _d,
+                        blocked_dims=_b,
+                        prefix=_tn,
+                        allow_prefixed=True,
+                    )
+                )
+
+            return _scoped_measure
 
         # Build agg expressions on the raw table
         measure_binding_op = _to_op(raw_tbl)
@@ -631,17 +848,34 @@ def _preaggregate_sources(
         _nested_measures_t: dict = {}
         for mname, _mfn in measures.items():
             short = mname.split(".", 1)[1] if "." in mname else mname
-            source_measure = (
-                table_measures.get(short) if "." in mname else merged_base_measures.get(mname)
-            )
+            stored = merged_base_measures.get(mname)
+            if stored is None and "." not in mname:
+                resolved = _resolve_short_name(mname, merged_base_measures, {})
+                stored = merged_base_measures.get(resolved) if resolved else None
+            if _is_declared_measure(stored):
+                # Declared on the joined model under this leaf's qualified
+                # name: it replaces the leaf's own measure.
+                source_measure = stored
+            elif "." in mname:
+                source_measure = table_measures.get(short)
+            else:
+                # A measure declared on the join under this exact name wins
+                # over a leaf measure it shadows; a bare short name falls
+                # back to the leaf.
+                source_measure = merged_base_measures.get(mname) or table_measures.get(mname)
+            leaf_reduction = getattr(_mfn, "_bsl_leaf_reduction", None)
+            if leaf_reduction is not None:
+                # An inline reduction lifted out of a calc measure (phase 2b).
+                source_measure = Measure(expr=_rebased_leaf_reduction(leaf_reduction))
             if isinstance(source_measure, Measure):
-                expr = source_measure(raw_tbl)
+                scoped_source_measure = _wrap_for_leaf(source_measure)
+                expr = scoped_source_measure(raw_tbl)
                 if isinstance(expr, NestedAccessMarker):
                     # Nested arrays are a separate aggregation grain, not
                     # ibis reductions that can be inspected via `.op()`.
                     # Keep the original source-bound measure for exact
                     # target-grain compilation after group-key routing.
-                    _nested_measures_t[mname] = source_measure
+                    _nested_measures_t[mname] = scoped_source_measure
                     _tot_exprs[mname] = expr
                     if expr.operation in {"count", "nunique"}:
                         _empty_count_measures.add(mname)
@@ -669,7 +903,7 @@ def _preaggregate_sources(
                         table_name,
                         short,
                         raw_tbl,
-                        source_measure,
+                        scoped_source_measure,
                         {},
                     )
                 else:
@@ -678,7 +912,7 @@ def _preaggregate_sources(
                         # Non-decomposable (median, stddev, compound
                         # ratio): computed at the exact target grain
                         # after the grain decision below
-                        _exact_measures_t[mname] = source_measure
+                        _exact_measures_t[mname] = scoped_source_measure
                     else:
                         if reagg is not None:
                             _reagg_ops[mname] = reagg
@@ -1206,7 +1440,14 @@ def _apply_calc_phase(scope: _PreaggScope, plan, acc: _PreaggAccumulators, resul
                 total = total.cross_join(p)
             return total
 
-        result = _apply_calc_specs(result, plan, tbl, totals_builder=_fanout_safe_totals)
+        result = _apply_calc_specs(
+            result,
+            plan,
+            _evaluation_table(scope, tbl),
+            totals_builder=_fanout_safe_totals,
+            dimensions=scope.merged_dimensions,
+            known_measures=(*scope.merged_base_measures, *scope.merged_calc_measures),
+        )
 
     return result
 
@@ -1405,7 +1646,15 @@ def _build_minimal_dim_bridge(
     return _fill_missing_count_identities(result, empty_count_measures)
 
 
-def _apply_calc_specs(result, plan, tbl, totals_builder=None):
+def _apply_calc_specs(
+    result,
+    plan,
+    tbl,
+    totals_builder=None,
+    *,
+    dimensions=None,
+    known_measures=(),
+):
     """Apply calculated measure specs to the pre-aggregated result.
 
     Each calc spec is a :class:`CalcMeasure` whose lambda is
@@ -1424,6 +1673,14 @@ def _apply_calc_specs(result, plan, tbl, totals_builder=None):
     if not plan.calc_specs:
         return result
     base_for_calc = tbl if tbl is not None else result
+    if dimensions:
+        base_for_calc = _mutate_measure_dimension_deps(
+            base_for_calc,
+            plan.agg_specs,
+            dimensions,
+            calc_specs=plan.calc_specs,
+            known_measures=known_measures,
+        )
     known = frozenset(plan.agg_specs.keys()) | frozenset(plan.calc_specs.keys())
     return apply_calc_measures(
         result,
@@ -1433,7 +1690,34 @@ def _apply_calc_specs(result, plan, tbl, totals_builder=None):
         agg_specs=dict(plan.agg_specs),
         totals_base_builder=totals_builder,
     )
-    return result
+
+
+def calc_reads_non_root_source(
+    op,
+    all_roots: list,
+    join_op: SemanticJoinOp,
+    join_tree_info: _JoinTreeInfo,
+    filters: list | None = None,
+) -> bool:
+    """Whether a requested calc measure aggregates rows of a non-root table.
+
+    Such a calc, an inline ``t.b.score.sum()`` or a reference to a measure of
+    ``b``, is fan-out-safe only through pre-aggregation. Choosing the route
+    from the requested output names alone sent it to the flattened join on
+    ``join_one`` unless a sibling output named a non-root table, so its value
+    changed with its siblings. Build the plan the pre-aggregation path runs,
+    with inline reductions lifted, and check what its calcs read.
+    """
+    try:
+        scope = _build_scope(op, all_roots, join_op, join_tree_info, filters)
+        plan = _build_plan(scope)
+    except Exception:
+        return False  # the flattened path reports its own errors
+    if not plan.calc_specs:
+        return False
+    plan = _lift_calc_inline_reductions(scope, plan)
+    roots = {name for name, card in join_tree_info.table_cardinalities.items() if card == "root"}
+    return any("." in name and name.split(".", 1)[0] not in roots for name in plan.agg_specs)
 
 
 def to_untagged_with_preagg(
@@ -1450,7 +1734,7 @@ def to_untagged_with_preagg(
     scope = _build_scope(op, all_roots, join_op, join_tree_info, filters)
     raw_tables, filter_owners = _resolve_filter_ownership(scope)
     filter_legs = _split_cross_table_legs(scope, raw_tables, filter_owners)
-    plan = _build_plan(scope)
+    plan = _lift_calc_inline_reductions(scope, _build_plan(scope))
     partitioned = _partition_by_source(scope, plan)
 
     acc = _preaggregate_sources(scope, plan, partitioned, raw_tables, filter_owners, filter_legs)

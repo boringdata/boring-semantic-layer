@@ -116,14 +116,16 @@ class _RenamedResolver:
         return self._table[mapped]
 
 
-def _normalize_to_name(arg: str | Deferred) -> str:
-    """Convert a string or simple ``_.name`` Deferred to a plain string name.
+def _normalize_to_name(arg: str | Deferred, *, allow_dotted: bool = True) -> str:
+    """Convert a string or simple ``_.name`` / ``_.prefix.name`` Deferred to a string name.
 
     Accepts a plain string (returned as-is) or a Deferred whose resolver is a
-    simple attribute access on the top-level ``_`` variable (e.g. ``_.origin``).
+    chain of attribute/getitem accesses on the top-level ``_`` variable (e.g.
+    ``_.origin``, ``_.stories.story_type``, ``_.stories["story_type"]``).
 
-    Complex expressions like ``_.distance.sum()`` or ``_.a.b`` are rejected
-    with a ``TypeError``.
+    Complex expressions like ``_.distance.sum()`` or ``_.a + _.b`` are rejected
+    with a ``TypeError``. When ``allow_dotted=False``, chained accesses such as
+    ``_.a.b`` are also rejected.
     """
     if isinstance(arg, str):
         return arg
@@ -135,34 +137,40 @@ def _normalize_to_name(arg: str | Deferred) -> str:
             f"Expected a string name or Deferred expression (_.name), got {type(arg).__name__}"
         )
 
-    obj = getattr(resolver, "obj", None)
+    parts: list[str] = []
+    cur = resolver
+    while getattr(cur, "obj", None) is not None:
+        # Try attribute access first (_.name -> Attr resolver with .name)
+        name_wrapper = getattr(cur, "name", None)
+        # Fall back to getitem access (_["name"] -> Item resolver with .indexer)
+        if name_wrapper is None:
+            name_wrapper = getattr(cur, "indexer", None)
+        if name_wrapper is None:
+            raise TypeError(
+                f"Only simple Deferred expressions like _.name or _['name'] are supported "
+                f"as positional arguments, got: {arg!r}"
+            )
+        # Attr.name / Item.indexer is a Just wrapper; unwrap via .value
+        raw_name = getattr(name_wrapper, "value", name_wrapper)
+        if not isinstance(raw_name, str):
+            raise TypeError(f"Could not extract string name from Deferred expression: {arg!r}")
+        parts.append(raw_name)
+        obj = cur.obj
+        cur = getattr(obj, "_resolver", obj)
 
-    # Try attribute access first (_.name -> Attr resolver with .name)
-    name_wrapper = getattr(resolver, "name", None)
-
-    # Fall back to getitem access (_["name"] -> Item resolver with .indexer)
-    if name_wrapper is None:
-        name_wrapper = getattr(resolver, "indexer", None)
-
-    if name_wrapper is None or obj is None:
+    if not parts or type(cur).__name__ != "Variable":
         raise TypeError(
             f"Only simple Deferred expressions like _.name or _['name'] are supported "
             f"as positional arguments, got: {arg!r}"
         )
 
-    # Reject chained access like _.a.b (obj would itself have an .obj attr)
-    if getattr(obj, "obj", None) is not None:
+    if not allow_dotted and len(parts) > 1:
         raise TypeError(
             f"Only simple Deferred expressions like _.name or _['name'] are supported "
             f"as positional arguments, got: {arg!r}"
         )
 
-    # Attr.name / Item.indexer is a Just wrapper; unwrap via .value
-    raw_name = getattr(name_wrapper, "value", name_wrapper)
-    if not isinstance(raw_name, str):
-        raise TypeError(f"Could not extract string name from Deferred expression: {arg!r}")
-
-    return raw_name
+    return ".".join(reversed(parts))
 
 
 def _normalize_join_predicate(on):
@@ -183,11 +191,11 @@ def _normalize_join_predicate(on):
         return lambda left, right: getattr(left, name) == getattr(right, name)
 
     if _is_deferred(on):
-        name = _normalize_to_name(on)
+        name = _normalize_to_name(on, allow_dotted=False)
         return lambda left, right: getattr(left, name) == getattr(right, name)
 
     if isinstance(on, (list, tuple)):
-        names = [_normalize_to_name(item) for item in on]
+        names = [_normalize_to_name(item, allow_dotted=False) for item in on]
         if len(names) == 1:
             name = names[0]
             return lambda left, right: getattr(left, name) == getattr(right, name)
