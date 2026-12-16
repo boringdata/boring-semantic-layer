@@ -2285,7 +2285,10 @@ def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
         table_cardinalities=table_cardinalities,
         table_join_keys=table_join_keys,
         table_ops=table_ops,
-        keyless_tables=frozenset(keyless_tables),
+        # A model under a join_cross nested on the right of a keyed join stays
+        # nested even when an outer join_cross also covers it: its rows take
+        # part only where that keyed join matched.
+        keyless_tables=frozenset(keyless_tables - nested_cross_tables),
         nested_cross_tables=frozenset(nested_cross_tables),
         unpadded_tables=frozenset(unpadded_tables),
     )

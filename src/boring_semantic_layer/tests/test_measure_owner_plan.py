@@ -936,6 +936,46 @@ def test_keyed_model_inside_a_nested_cross_join_still_aggregates(nested_sql, cas
     assert _value(nested.aggregate("p.pc"), "p.pc") == [expected]
 
 
+EW = pd.DataFrame({"w": [1, 2]})
+
+
+def _outer_cross(nested):
+    """``nested`` cross joined at the top level with ``e(w)`` = 1, 2."""
+    e = to_semantic_table(ibis.memtable(EW), name="e").with_dimensions(w=_.w)
+    return nested.join_cross(e)
+
+
+@pytest.mark.parametrize("case", sorted(_NESTED))
+def test_outer_cross_join_keeps_the_nested_cross_refusal(nested_sql, case):
+    # A top-level join_cross over the nested shape made c keyless too, which
+    # skipped the refusal: the previous head gave 17 (filtered) and x 17, y 17
+    # (grouped). e is not empty, so c's right values are those of _NESTED.
+    query, p_ids, expected_sql, expected = _NESTED[case]
+    assert nested_sql(expected_sql) == expected
+    with pytest.raises(ValueError, match="join_cross inside the right side of a keyed join"):
+        query(_outer_cross(_nested(p_ids))).execute()
+
+
+@pytest.mark.xfail(
+    HAS_XORQ,
+    reason="DataFusion's schema check fails on this cross join of pandas frames; "
+    "pre-existing on main",
+    raises=ValueError,
+    strict=True,
+)
+@pytest.mark.parametrize("case", sorted(_NESTED_KEYED))
+def test_keyed_model_inside_a_nested_cross_join_under_an_outer_cross_join(nested_sql, case):
+    # p keeps aggregating through its key when the whole join is cross joined
+    # with a non-empty e.
+    p_ids, where, table, expected = _NESTED_KEYED[case]
+    query = f"SELECT COUNT(*) FROM {table} WHERE id IN (SELECT id FROM a WHERE {where})"
+    assert nested_sql(query) == expected
+    nested = _outer_cross(_nested(p_ids))
+    if where != "TRUE":
+        nested = nested.filter(_["a.g"] == "y")
+    assert _value(nested.aggregate("p.pc"), "p.pc") == [expected]
+
+
 # -- rows of a model no LEFT JOIN pads keep a NULL join key ---------------------
 
 D = pd.DataFrame({"id": pd.array([1, 1, None], dtype="Int64")})
