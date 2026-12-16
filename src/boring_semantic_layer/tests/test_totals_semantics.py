@@ -118,10 +118,10 @@ def test_inline_floor_division_stays_integral(model):
     df = (
         model.group_by("carrier")
         .aggregate("total")
-        .mutate(ratio=lambda t: t.total // t.all(t.total))
+        .mutate(percent=lambda t: (100 * t.total) // t.all(t.total))
         .execute()
     )
-    assert df.ratio.tolist() == [0, 0]
+    assert dict(zip(df.carrier, df.percent, strict=True)) == {"A": 37, "B": 62}
 
 
 def test_integer_total_outside_division_stays_exact():
