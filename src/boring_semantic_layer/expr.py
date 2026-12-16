@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import ibis
+from attrs import frozen
 from ibis.common.collections import FrozenDict
 from ibis.common.deferred import Deferred
 from ibis.expr import types as ir
@@ -16,6 +17,7 @@ from ._xorq import (
     GroupedTable,
     Table,
 )
+from .convert import _Resolver
 from .errors import QueryError
 from .measure_scope import MeasureScope
 from .ops import (
@@ -32,6 +34,7 @@ from .ops import (
     SemanticProjectOp,
     SemanticTableOp,
     SemanticUnnestOp,
+    _CallableWrapper,
     _classify_measure,
     _collect_struct,
     _exact_filter_fields,
@@ -42,6 +45,8 @@ from .ops import (
     _has_prior_aggregate,
     _is_deferred,
     _is_join_table,
+    _join_namespace,
+    _lineage_join,
     _normalize_join_predicate,
     _normalize_to_name,
     _unwrap,
@@ -861,14 +866,86 @@ def _join_one_with_detected_grain(
     )
 
 
-def _find_join_provenance(op):
-    """Find the join represented by an op or a materialized model wrapper."""
-    if isinstance(op, SemanticJoinOp):
-        return op
-    if isinstance(op, SemanticTableOp):
-        return getattr(op, "_source_join", None)
-    source = getattr(op, "source", None)
-    return _find_join_provenance(source) if source is not None else None
+def _refused_after_limit(name: str) -> Measure:
+    return Measure.unavailable(
+        f"Measure {name!r} belongs to a joined model, but limit() kept an "
+        "arbitrary subset of the joined rows, so it can no longer be "
+        "aggregated over its own model's rows. Apply limit() after "
+        "aggregating, or aggregate an explicit expression over the "
+        "limited rows (e.g. aggregate(n=lambda t: t.count())).",
+        description=f"{name} (unavailable after limit)",
+    )
+
+
+def _join_query_as_table(op) -> SemanticTable | None:
+    """``as_table()`` of an unaggregated query over a joined model.
+
+    The flattened model keeps the join as its provenance, so the join's
+    measures keep their owners and aggregate at their own grain. Every
+    filter of the query stays in the chain, where aggregation routes each
+    predicate to the model it reads; every ordering stays in the table.
+    After a limit the rows are an arbitrary subset of the joined rows that
+    no model's own rows reproduce: the join's measures then raise, while
+    explicit expressions aggregate the limited rows. Returns ``None`` for
+    any other query.
+    """
+    join = _lineage_join(op)
+    if join is None or _has_prior_aggregate(op):
+        return None
+    roots = _find_all_root_models(op)
+    measures, calcs = (
+        _get_merged_fields(roots, kind, source=op) for kind in ("measures", "calc_measures")
+    )
+    node = op
+    while node is not join and not isinstance(node, SemanticTableOp):
+        if isinstance(node, SemanticLimitOp):
+            return SemanticModel(
+                table=op.to_untagged(),
+                dimensions=_get_merged_fields(roots, "dimensions", source=op),
+                measures={name: _refused_after_limit(name) for name in (*measures, *calcs)},
+                calc_measures={},
+            )
+        node = node.source
+    # The flattened model keeps the join as its provenance: it reads its
+    # dimensions in the join's namespace when it is queried, as the model it
+    # was built from does, so they stay as written (and serialize). With the
+    # join's own dimensions, each filter keeps its predicate as written: it
+    # reads the same fields, and serializes like a filter on the join itself.
+    dims = _get_merged_fields(roots, "dimensions", source=op, bind_join_namespace=False)
+    return _replace_metadata_preserving_filters(
+        op, dimensions=dims, measures=measures, calc_measures=calcs, rebind_filters=False
+    )
+
+
+@frozen
+class _CapturedDimensions(_Resolver):
+    """A later overlay must not change a previously resolved dimension."""
+
+    _physical: frozenset[str] = frozenset()
+
+    def __getitem__(self, name):
+        # Brackets prefer original physical columns. A later materialized
+        # dimension may also appear in the current table, so use the snapshot.
+        if name in self._dims and name not in self._physical:
+            return self._dims[name](self._t).name(name)
+        return super().__getitem__(name)
+
+
+def _capture_order_keys(keys, dims):
+    """Keep the sort's original dimensions when serializing a flattened join."""
+
+    def bind(key):
+        if isinstance(key, str):
+            return _CallableWrapper(dims[key]) if key in dims else key
+        fn = _unwrap(key)
+
+        def captured(table):
+            scope = _CapturedDimensions(table, dims)
+            return fn.resolve(scope) if _is_deferred(fn) else fn(scope)
+
+        return _CallableWrapper(captured)
+
+    return tuple(map(bind, keys))
 
 
 def _replace_metadata_preserving_filters(
@@ -877,63 +954,47 @@ def _replace_metadata_preserving_filters(
     dimensions: Mapping[str, Dimension | Callable | dict],
     measures: Mapping[str, Measure | Callable],
     calc_measures: Mapping[str, Any],
+    rebind_filters: bool = True,
 ) -> SemanticTable:
     """Replace metadata without collapsing filters into a flat table.
 
     Fanout-safe aggregation discovers both joins and the predicates between a
     join and an aggregate from the semantic operation tree.  Materializing a
     ``SemanticFilterOp`` into a new leaf model erases those predicates.  Peel
-    the contiguous filter chain, update the underlying model metadata, and
-    rebuild the same chain so the planner can still route each predicate to
-    its owning source before pre-aggregation.
+    the contiguous chain of filters and orderings, update the underlying
+    model metadata, and rebuild every filter on top so the planner can still
+    route each predicate to its owning source before pre-aggregation. The
+    orderings, which change no row, sort the underlying table in the order
+    they were written; a filter keeps the rows' order.
+
+    With ``rebind_filters=False`` the new metadata keeps every dimension the
+    filters read, so each filter keeps its predicate unchanged.
     """
-    predicates: list[
-        tuple[
-            Callable,
-            Mapping[str, Dimension],
-            frozenset[str],
-            bool,
-            Callable | None,
-        ]
-    ] = []
+    from .ops._core import _is_namespace_bound
+    from .ops._namespace import _table_of
+
+    filters, orderings = [], []
     source = op
-    while isinstance(source, SemanticFilterOp):
-        predicate_source = source.source
-        get_dimensions = getattr(predicate_source, "get_dimensions", None)
-        predicate_dims = dict(get_dimensions()) if get_dimensions else {}
-        predicate = _unwrap(source.predicate)
-        try:
-            deferred_resolution = bool(
-                object.__getattribute__(predicate, "__bsl_deferred_resolution__")
-            )
-        except (AttributeError, TypeError):
-            deferred_resolution = False
-        try:
-            serialization_predicate = object.__getattribute__(
-                predicate, "__bsl_serialization_predicate__"
-            )
-        except (AttributeError, TypeError):
-            serialization_predicate = None
-        predicates.append(
-            (
-                predicate,
-                predicate_dims,
-                _exact_filter_fields(predicate),
-                deferred_resolution,
-                serialization_predicate,
-            )
-        )
+    while isinstance(source, SemanticFilterOp | SemanticOrderByOp):
+        if isinstance(source, SemanticOrderByOp):
+            orderings.append(source.keys)
+        else:
+            filters.append(source)
         source = source.source
 
-    source_join = _find_join_provenance(source)
-    if isinstance(source, SemanticTableOp):
-        table = source.table
-        name = source.name
-        description = source.description
-    else:
-        table = source.to_untagged()
-        name = getattr(source, "name", None)
-        description = getattr(source, "description", None)
+    source_join = _lineage_join(source)
+    name = getattr(source, "name", None)
+    description = getattr(source, "description", None)
+    ordered = source
+    orderings.reverse()
+    for keys in orderings:
+        ordered = SemanticOrderByOp(source=ordered, keys=keys)
+    table = ordered.to_untagged()
+    saved_orderings = list(getattr(source, "_orderings", ()))
+    if orderings and source_join is not None:
+        # Like order_by, physical columns take precedence over dimensions.
+        dims = {k: d for k, d in source.get_dimensions().items() if k not in table.columns}
+        saved_orderings.extend(_capture_order_keys(keys, dims) for keys in orderings)
 
     rebuilt: SemanticTable = SemanticModel(
         table=table,
@@ -944,14 +1005,21 @@ def _replace_metadata_preserving_filters(
         description=description,
         _source_join=source_join,
         _materialized_result=getattr(source, "_materialized_result", False),
+        _orderings=tuple(saved_orderings),
     )
-    for (
-        predicate,
-        predicate_dims,
-        exact_filter_fields,
-        deferred_resolution,
-        prior_serialization_predicate,
-    ) in reversed(predicates):
+    for node in reversed(filters):
+        if not rebind_filters:
+            rebuilt = SemanticFilter(source=rebuilt.op(), predicate=node.predicate)
+            continue
+        predicate = _unwrap(node.predicate)
+        predicate_dims = dict(node.source.get_dimensions())
+        exact_filter_fields = _exact_filter_fields(predicate)
+        qualified = {n for n, dim in predicate_dims.items() if _is_namespace_bound(dim)}
+        physical = frozenset(table.columns) - qualified - exact_filter_fields
+        attributes = {} if _is_deferred(predicate) else getattr(predicate, "__dict__", {})
+        deferred_resolution = attributes.get("__bsl_deferred_resolution__")
+        prior_serialization_predicate = attributes.get("__bsl_serialization_predicate__")
+
         # Bind each predicate to the dimension definitions visible when the
         # filter was authored. A later metadata overlay may intentionally
         # replace a same-named dimension (for example raw timestamp -> month
@@ -962,22 +1030,15 @@ def _replace_metadata_preserving_filters(
             pred=predicate,
             dims=predicate_dims,
             fields=exact_filter_fields,
+            columns=physical,
         ):
-            from .convert import _Resolver
-
             # Filter lowering normally passes a resolver carrying the *new*
             # metadata. Unwrap it to the physical relation before applying the
             # dimensions captured above, otherwise an old identity dimension
             # still delegates through the new same-named month bucket.
-            try:
-                physical_table = object.__getattribute__(t, "_t")
-            except (AttributeError, TypeError):
-                physical_table = t
+            physical_table = _table_of(t)
             scope_dims = dict(dims)
-            try:
-                runtime_dims = object.__getattribute__(t, "_dims")
-            except (AttributeError, TypeError):
-                runtime_dims = {}
+            runtime_dims = getattr(t, "_dims", {})
             # Exact JSON fields that were undeclared when the filter was
             # authored are synthesized for the current execution scope.  A
             # joined-table resolver maps them to collision-safe physical
@@ -987,7 +1048,7 @@ def _replace_metadata_preserving_filters(
             for field in fields:
                 if field not in scope_dims and field in runtime_dims:
                     scope_dims[field] = runtime_dims[field]
-            scope = _Resolver(physical_table, scope_dims)
+            scope = _CapturedDimensions(physical_table, scope_dims, columns)
             return pred.resolve(scope) if _is_deferred(pred) else pred(scope)
 
         def serialization_predicate(
@@ -995,45 +1056,20 @@ def _replace_metadata_preserving_filters(
             pred=predicate,
             dims=predicate_dims,
             fields=exact_filter_fields,
+            columns=physical,
+            leaf_fields=qualified,
         ):
             """Inline the filter against its author-time dimension scope."""
-            from .convert import _Resolver
 
-            symbolic_physical = t._t
-
-            class _SymbolicPhysicalTable:
-                """Expose raw fields while reserving exact semantic lookups."""
-
-                def __getattr__(self, name):
-                    if name in fields:
-                        raise AttributeError(name)
-                    return getattr(symbolic_physical, name)
-
-                def __getitem__(self, name):
-                    return symbolic_physical[name]
-
-                @property
-                def columns(self):
-                    return symbolic_physical.columns
-
-            physical_scope = _SymbolicPhysicalTable()
-            serialization_dims = {
-                name: (
-                    lambda _table, _dim=dimension, _physical=symbolic_physical: (
-                        _dim.resolve(_physical) if _is_deferred(_dim) else _dim(_physical)
-                    )
-                )
-                for name, dimension in dims.items()
+            # Keep leaf references qualified. Their flattened physical
+            # aliases do not exist when the filter runs on the owner.
+            captured = {
+                name: (lambda _table, key=name: t[key]) if name in leaf_fields else dim
+                for name, dim in dims.items()
             }
             for field in fields:
-                if field not in serialization_dims:
-                    # Keep undeclared exact fields in semantic resolver scope;
-                    # their sidecar metadata synthesizes the appropriate
-                    # joined/raw mapping after reconstruction.
-                    serialization_dims[field] = lambda _table, _field=field, _scope=t: _scope[
-                        _field
-                    ]
-            scope = _Resolver(physical_scope, serialization_dims)
+                captured.setdefault(field, lambda _table, key=field: t[key])
+            scope = _CapturedDimensions(t._t, captured, columns)
             return pred.resolve(scope) if _is_deferred(pred) else pred(scope)
 
         # JSON filters need their exact AST field spellings after this
@@ -1070,6 +1106,7 @@ class SemanticModel(SemanticTable):
         description: str | None = None,
         _source_join: Any | None = None,
         _materialized_result: bool = False,
+        _orderings: tuple = (),
     ) -> None:
         # Convert ibis → xorq once at the boundary; internal code paths can
         # then assume xorq-vendored tables when the backend is supported.
@@ -1102,6 +1139,7 @@ class SemanticModel(SemanticTable):
             description=description,
             _source_join=_source_join,
             _materialized_result=_materialized_result,
+            _orderings=_orderings,
         )
 
         super().__init__(op)
@@ -1169,6 +1207,7 @@ class SemanticModel(SemanticTable):
             description=self.description,
             _source_join=self.op()._source_join,
             _materialized_result=self.op()._materialized_result,
+            _orderings=self.op()._orderings,
         )
 
     def with_measures(self, **meas) -> SemanticModel:
@@ -1183,9 +1222,10 @@ class SemanticModel(SemanticTable):
             # Joined models keep their existing resolution; see #310.
             base_tbl = _with_derived_dimensions(base_tbl, self.get_dimensions(), all_measure_names)
         scope = MeasureScope(_tbl=base_tbl, _known=all_measure_names)
+        namespace = _join_namespace(self.op(), self.get_dimensions())
 
         for name, fn_or_expr in meas.items():
-            kind, value = _classify_measure(fn_or_expr, scope, name)
+            kind, value = _classify_measure(fn_or_expr, scope, name, namespace=namespace)
             _store_classified_measure(name, kind, value, new_base_meas, new_calc_meas)
 
         return SemanticModel(
@@ -1197,6 +1237,7 @@ class SemanticModel(SemanticTable):
             description=self.description,
             _source_join=self.op()._source_join,
             _materialized_result=self.op()._materialized_result,
+            _orderings=self.op()._orderings,
         )
 
     def join_one(
@@ -1468,6 +1509,9 @@ class SemanticJoin(SemanticTable):
         return self.op().json_definition
 
     def as_table(self) -> SemanticModel:
+        flattened = _join_query_as_table(self.op())
+        if flattened is not None:
+            return flattened
         all_roots = _find_all_root_models(self.op())
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
@@ -1496,13 +1540,14 @@ class SemanticJoin(SemanticTable):
             + list(meas.keys())
         )
         scope = MeasureScope(_tbl=joined_tbl, _known=all_known)
+        namespace = _join_namespace(self.op(), self.get_dimensions())
 
         new_base, new_calc = (
             dict(self.get_measures()),
             dict(self.get_calculated_measures()),
         )
         for name, fn_or_expr in meas.items():
-            kind, value = _classify_measure(fn_or_expr, scope, name)
+            kind, value = _classify_measure(fn_or_expr, scope, name, namespace=namespace)
             _store_classified_measure(name, kind, value, new_base, new_calc)
 
         return SemanticModel(
@@ -1624,6 +1669,9 @@ class SemanticFilter(SemanticTable):
         return dict(self.get_calculated_measures())
 
     def as_table(self) -> SemanticModel:
+        flattened = _join_query_as_table(self.op())
+        if flattened is not None:
+            return flattened
         all_roots = _find_all_root_models(self.op().source)
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
@@ -1633,10 +1681,7 @@ class SemanticFilter(SemanticTable):
 
     def with_dimensions(self, **dims) -> SemanticTable:
         """Add or update dimensions while retaining filter/join lineage."""
-        all_roots = _find_all_root_models(self.op().source)
-        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
-        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
-        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_dims, existing_meas, existing_calc = self._merged_fields()
 
         return _replace_metadata_preserving_filters(
             self.op(),
@@ -1645,12 +1690,19 @@ class SemanticFilter(SemanticTable):
             calc_measures=existing_calc,
         )
 
+    def _merged_fields(self):
+        """Preserve the authored definitions. Bind their namespace at compile time."""
+        all_roots = _find_all_root_models(self.op().source)
+        if not all_roots:
+            return {}, {}, {}
+        return tuple(
+            _get_merged_fields(all_roots, kind, source=self.op().source, bind_join_namespace=False)
+            for kind in ("dimensions", "measures", "calc_measures")
+        )
+
     def with_measures(self, **meas) -> SemanticTable:
         """Add or update measures while retaining filter/join lineage."""
-        all_roots = _find_all_root_models(self.op().source)
-        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
-        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
-        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_dims, existing_meas, existing_calc = self._merged_fields()
 
         new_base_meas = dict(existing_meas)
         new_calc_meas = dict(existing_calc)
@@ -1659,16 +1711,19 @@ class SemanticFilter(SemanticTable):
             tuple(new_base_meas.keys()) + tuple(new_calc_meas.keys()) + tuple(meas.keys())
         )
         scope = MeasureScope(_tbl=self.op().to_untagged(), _known=all_measure_names)
+        namespace = _join_namespace(self.op(), existing_dims)
 
         for name, fn_or_expr in meas.items():
-            kind, value = _classify_measure(fn_or_expr, scope, name)
+            kind, value = _classify_measure(fn_or_expr, scope, name, namespace=namespace)
             _store_classified_measure(name, kind, value, new_base_meas, new_calc_meas)
 
+        # The dimensions are unchanged, so each filter keeps its predicate.
         return _replace_metadata_preserving_filters(
             self.op(),
             dimensions=existing_dims,
             measures=new_base_meas,
             calc_measures=new_calc_meas,
+            rebind_filters=False,
         )
 
     def join_one(
@@ -2119,6 +2174,9 @@ class SemanticOrderBy(SemanticTable):
         return self.op().get_calculated_measures()
 
     def as_table(self) -> SemanticModel:
+        flattened = _join_query_as_table(self.op())
+        if flattened is not None:
+            return flattened
         all_roots = _find_all_root_models(self.source)
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),
@@ -2172,6 +2230,9 @@ class SemanticLimit(SemanticTable):
         return self.op().get_calculated_measures()
 
     def as_table(self) -> SemanticModel:
+        flattened = _join_query_as_table(self.op())
+        if flattened is not None:
+            return flattened
         all_roots = _find_all_root_models(self.source)
         return _build_semantic_model_from_roots(
             self.op().to_untagged(),

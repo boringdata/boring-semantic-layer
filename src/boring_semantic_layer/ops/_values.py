@@ -236,11 +236,21 @@ class Measure:
     requires_unnest: tuple[str, ...] = ()  # Internal: Arrays that must be unnested
     original_expr: Any = field(default=None, eq=False, hash=False)
     metadata: Mapping[str, Any] = field(factory=dict, eq=False, hash=False)
+    unavailable_reason: str | None = None
 
     def __call__(self, table: ir.Table) -> ir.Value:
         result = self.expr.resolve(table) if _is_deferred(self.expr) else self.expr(table)
         _reject_bool_resolution(result, self.expr)
         return result
+
+    @classmethod
+    def unavailable(cls, reason: str, description: str | None = None) -> Measure:
+        """Keep a refusal across serialization, separate from user metadata."""
+
+        def refuse(_table):
+            raise ValueError(reason)
+
+        return cls(expr=refuse, description=description, unavailable_reason=reason)
 
     @property
     def locality(self) -> str | None:

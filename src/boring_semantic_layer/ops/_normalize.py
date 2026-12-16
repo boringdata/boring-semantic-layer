@@ -116,14 +116,15 @@ class _RenamedResolver:
         return self._table[mapped]
 
 
-def _normalize_to_name(arg: str | Deferred) -> str:
-    """Convert a string or simple ``_.name`` Deferred to a plain string name.
+def _normalize_to_name(arg: str | Deferred, *, qualified: bool = True) -> str:
+    """Convert a string or a field-access Deferred to a plain string name.
 
-    Accepts a plain string (returned as-is) or a Deferred whose resolver is a
-    simple attribute access on the top-level ``_`` variable (e.g. ``_.origin``).
+    Accepts a plain string (returned as-is), or a Deferred that only reads a
+    field of the top-level ``_``: ``_.origin`` or ``_["origin"]``, and with
+    ``qualified`` a joined model's field, ``_.stories.story_type`` or
+    ``_.stories["story_type"]`` (named ``"stories.story_type"``).
 
-    Complex expressions like ``_.distance.sum()`` or ``_.a.b`` are rejected
-    with a ``TypeError``.
+    Anything else (``_.distance.sum()``, ``_.a + _.b``) raises ``TypeError``.
     """
     if isinstance(arg, str):
         return arg
@@ -135,34 +136,27 @@ def _normalize_to_name(arg: str | Deferred) -> str:
             f"Expected a string name or Deferred expression (_.name), got {type(arg).__name__}"
         )
 
-    obj = getattr(resolver, "obj", None)
-
-    # Try attribute access first (_.name -> Attr resolver with .name)
-    name_wrapper = getattr(resolver, "name", None)
-
-    # Fall back to getitem access (_["name"] -> Item resolver with .indexer)
-    if name_wrapper is None:
-        name_wrapper = getattr(resolver, "indexer", None)
-
-    if name_wrapper is None or obj is None:
-        raise TypeError(
-            f"Only simple Deferred expressions like _.name or _['name'] are supported "
-            f"as positional arguments, got: {arg!r}"
-        )
-
-    # Reject chained access like _.a.b (obj would itself have an .obj attr)
-    if getattr(obj, "obj", None) is not None:
-        raise TypeError(
-            f"Only simple Deferred expressions like _.name or _['name'] are supported "
-            f"as positional arguments, got: {arg!r}"
-        )
-
-    # Attr.name / Item.indexer is a Just wrapper; unwrap via .value
-    raw_name = getattr(name_wrapper, "value", name_wrapper)
-    if not isinstance(raw_name, str):
-        raise TypeError(f"Could not extract string name from Deferred expression: {arg!r}")
-
-    return raw_name
+    unsupported = TypeError(
+        "Only simple Deferred expressions like _.name or _['name']"
+        + (" (or _.model.name)" if qualified else "")
+        + f" are supported as positional arguments, got: {arg!r}"
+    )
+    parts: list[str] = []
+    node = resolver
+    # Attr resolvers carry ``.name``, Item resolvers ``.indexer``; both wrap
+    # the accessed name in a Just (``.value``). The root ``_`` has no ``.obj``.
+    while getattr(node, "obj", None) is not None:
+        accessed = getattr(node, "name", None)
+        if accessed is None:
+            accessed = getattr(node, "indexer", None)
+        name = getattr(accessed, "value", accessed)
+        if not isinstance(name, str):
+            raise unsupported
+        parts.append(name)
+        node = getattr(node.obj, "_resolver", node.obj)
+    if not parts or len(parts) > (2 if qualified else 1) or type(node).__name__ != "Variable":
+        raise unsupported
+    return ".".join(reversed(parts))
 
 
 def _normalize_join_predicate(on):
@@ -183,11 +177,11 @@ def _normalize_join_predicate(on):
         return lambda left, right: getattr(left, name) == getattr(right, name)
 
     if _is_deferred(on):
-        name = _normalize_to_name(on)
+        name = _normalize_to_name(on, qualified=False)
         return lambda left, right: getattr(left, name) == getattr(right, name)
 
     if isinstance(on, (list, tuple)):
-        names = [_normalize_to_name(item) for item in on]
+        names = [_normalize_to_name(item, qualified=False) for item in on]
         if len(names) == 1:
             name = names[0]
             return lambda left, right: getattr(left, name) == getattr(right, name)

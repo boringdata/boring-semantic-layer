@@ -9,7 +9,7 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any
 
 import ibis
-from attrs import field, frozen
+from attrs import evolve, field, frozen
 from ibis.common.deferred import Deferred
 from ibis.expr import datatypes as dt
 from ibis.expr import operations as ibis_ops
@@ -69,6 +69,7 @@ from ..measure_scope import (
 )
 from ..nested_access import NestedAccessMarker
 from ._compat import _rebind_to_backend, _rebind_to_canonical_backend
+from ._namespace import JoinLeaf, JoinScope, LeafScope, in_join_namespace
 from ._normalize import (
     _JOIN_REMOVED_MESSAGE,
     _allocate_right_collision_names,
@@ -347,8 +348,9 @@ def _get_merged_fields(
     all_roots: list,
     field_type: str,
     source: Relation | None = None,
+    bind_join_namespace: bool = True,
 ) -> dict:
-    return (
+    merged = (
         _merge_fields_with_prefixing(
             all_roots,
             lambda r: _get_field_dict(r, field_type),
@@ -359,6 +361,9 @@ def _get_merged_fields(
         if all_roots
         else {}
     )
+    if field_type == "dimensions" and bind_join_namespace:
+        return _bind_wrapper_dimensions(merged, all_roots)
+    return merged
 
 
 def _augment_dimensions_with_raw_columns(
@@ -899,7 +904,10 @@ def _make_base_measure(
 
 
 def _classify_measure(
-    fn_or_expr: Any, scope: Any, measure_name: str | None = None
+    fn_or_expr: Any,
+    scope: Any,
+    measure_name: str | None = None,
+    namespace: tuple[Mapping[str, JoinLeaf], Mapping[str, Any]] | None = None,
 ) -> tuple[str, Any]:
     """Classify a measure lambda as ``base`` or ``calc``.
 
@@ -912,6 +920,10 @@ def _classify_measure(
     The legacy ``MeasureScope`` is accepted as the scope argument for
     backwards compatibility with call sites — only its ``tbl`` and
     ``known`` fields are read.
+
+    ``namespace`` (a joined model's models and dimensions) evaluates the
+    lambda in the join's namespace (``t.model.column``); the stored measure
+    keeps the lambda as written.
     """
     expr, description, requires_unnest, metadata = _extract_measure_metadata(fn_or_expr)
 
@@ -950,7 +962,7 @@ def _classify_measure(
 
     try:
         ibis_expr, vt, totals_vt = evaluate_calc_lambda(
-            expr,
+            expr if namespace is None else in_join_namespace(expr, namespace[0], dims=namespace[1]),
             base_tbl,
             known_set,
             virtual_schema,
@@ -1058,6 +1070,10 @@ class SemanticTableOp(Relation):
     # output, as_table() over an aggregate) rather than a raw source table.
     # Result models may be sunk to output; definition models may not.
     _materialized_result: bool = False
+    # The order_by keys that sort a joined model's table over its join, in
+    # the order they apply. ``table`` already holds the sort; serialization
+    # needs the keys, since it rebuilds the table from the join.
+    _orderings: tuple = ()
 
     def __init__(
         self,
@@ -1069,6 +1085,7 @@ class SemanticTableOp(Relation):
         description: str | None = None,
         _source_join: Any = None,
         _materialized_result: bool = False,
+        _orderings: tuple = (),
     ) -> None:
         # Accept both regular ibis and xorq tables without conversion
         # This allows using regular ibis by default, xorq only when provided
@@ -1085,6 +1102,7 @@ class SemanticTableOp(Relation):
             description=description,
             _source_join=_source_join,
             _materialized_result=_materialized_result,
+            _orderings=tuple(tuple(keys) for keys in _orderings),
         )
 
     def __repr__(self) -> str:
@@ -1243,8 +1261,6 @@ class SemanticFilterOp(_SourcePassThroughOp, Relation):
         return _semantic_repr(self)
 
     def to_untagged(self):
-        from ..convert import _Resolver
-
         all_roots = _find_all_root_models(self.source)
         base_tbl = _to_untagged(self.source)
         pred_fn = _unwrap(self.predicate)
@@ -1274,8 +1290,7 @@ class SemanticFilterOp(_SourcePassThroughOp, Relation):
                     enriched, [dim_name], dim_map, overwrite_existing=False
                 )
 
-        resolver = _Resolver(enriched, dim_map)
-        pred = _resolve_expr(pred_fn, resolver)
+        pred = _resolve_expr(pred_fn, _filter_scope(enriched, dim_map, self.source))
         return enriched.filter(pred)
 
 
@@ -2168,56 +2183,79 @@ def make_bare_ref_lambda(name: str):
 class _JoinTreeInfo:
     """Information collected from the join tree for pre-aggregation decisions."""
 
-    has_join_many: bool
-    table_cardinalities: dict  # table_name → "one"|"many"|"root"
+    table_cardinalities: dict  # table_name → "one"|"many"|"cross"|"root"
     table_join_keys: dict  # table_name → {raw_col_names}
     table_ops: dict  # table_name → SemanticTableOp
+    # Models on either side of a join_cross that no keyed join holds on its
+    # right side. Each of their rows meets every row of the other side in
+    # the joined rows, so it takes part exactly when those rows exist: an
+    # empty (or filtered-out) side removes the other. A join_cross nested on
+    # the right of a keyed join only meets the rows its key matched, so its
+    # models are not listed and need a join key to be restricted.
+    keyless_tables: frozenset = frozenset()
+    # Models on either side of a join_cross nested on the right of a keyed join.
+    nested_cross_tables: frozenset = frozenset()
+    # Models that no keyed join holds on its right side. A LEFT JOIN keeps
+    # every one of their rows, so a NULL in one of their columns on the
+    # joined rows is their own value, never one the join added.
+    unpadded_tables: frozenset = frozenset()
 
 
 def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
     """Walk the join tree to collect cardinality and join key information."""
     table_cardinalities: dict[str, str] = {}
     table_ops: dict[str, SemanticTableOp] = {}
+    keyless_tables: set[str] = set()
+    nested_cross_tables: set[str] = set()
+    unpadded_tables: set[str] = set()
 
-    def walk(node, inherited_cardinality: str | None = None):
+    def walk(node, inherited_cardinality: str | None = None, padded: bool = False) -> set[str]:
+        """Register the models under ``node``; return their names.
+
+        ``padded``: ``node`` is on the right side of a keyed (left) join.
+        """
         if isinstance(node, SemanticJoinOp):
-            walk(node.left, inherited_cardinality=inherited_cardinality)
+            names = walk(node.left, inherited_cardinality=inherited_cardinality, padded=padded)
             if inherited_cardinality == "many" or node.cardinality == "many":
                 right_cardinality = "many"
             elif inherited_cardinality == "cross" or node.cardinality == "cross":
                 right_cardinality = "cross"
             else:
                 right_cardinality = "one"
-            walk(node.right, inherited_cardinality=right_cardinality)
-        elif isinstance(node, SemanticTableOp):
+            names |= walk(
+                node.right,
+                inherited_cardinality=right_cardinality,
+                padded=padded or node.cardinality != "cross",
+            )
+            if node.cardinality == "cross":
+                (nested_cross_tables if padded else keyless_tables).update(names)
+            return names
+        if isinstance(node, SemanticTableOp):
             source_join = getattr(node, "_source_join", None)
             if source_join is not None:
-                walk(source_join, inherited_cardinality=inherited_cardinality)
-                return
+                return walk(source_join, inherited_cardinality=inherited_cardinality, padded=padded)
             name = node.name
-            if name:
-                table_ops[name] = node
-                if inherited_cardinality in ("many", "cross"):
-                    table_cardinalities[name] = inherited_cardinality
-                elif name not in table_cardinalities:
-                    table_cardinalities[name] = "one"
+            if not name:
+                return set()
         else:
             source = getattr(node, "source", None)
             if source is None:
-                return
+                return set()
             roots = _find_all_root_models(node)
-            if len(roots) == 1 and roots[0].name:
-                # A pass-through wrapper used as a join operand (notably a
-                # pre-join filter) is the executable source for this leg.
-                # Retain it instead of silently replacing it with the raw leaf.
-                name = roots[0].name
-                table_ops[name] = node
-                if inherited_cardinality in ("many", "cross"):
-                    table_cardinalities[name] = inherited_cardinality
-                elif name not in table_cardinalities:
-                    table_cardinalities[name] = "one"
-            else:
-                walk(source, inherited_cardinality=inherited_cardinality)
+            if not (len(roots) == 1 and roots[0].name):
+                return walk(source, inherited_cardinality=inherited_cardinality, padded=padded)
+            # A pass-through wrapper used as a join operand (notably a
+            # pre-join filter) is the executable source for this leg.
+            # Retain it instead of silently replacing it with the raw leaf.
+            name = roots[0].name
+        table_ops[name] = node
+        if inherited_cardinality in ("many", "cross"):
+            table_cardinalities[name] = inherited_cardinality
+        elif name not in table_cardinalities:
+            table_cardinalities[name] = "one"
+        if not padded:
+            unpadded_tables.add(name)
+        return {name}
 
     walk(join_op)
 
@@ -2236,16 +2274,20 @@ def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
     if root_name:
         table_cardinalities[root_name] = "root"
 
-    has_join_many = any(c == "many" for c in table_cardinalities.values())
     # table_join_keys is used by the pre-aggregation path and by
     # deferred join detection.  Collect for all join trees.
     table_join_keys = join_op._collect_join_keys_for_leaves()
 
     return _JoinTreeInfo(
-        has_join_many=has_join_many,
         table_cardinalities=table_cardinalities,
         table_join_keys=table_join_keys,
         table_ops=table_ops,
+        # A model under a join_cross nested on the right of a keyed join stays
+        # nested even when an outer join_cross also covers it: its rows take
+        # part only where that keyed join matched.
+        keyless_tables=frozenset(keyless_tables - nested_cross_tables),
+        nested_cross_tables=frozenset(nested_cross_tables),
+        unpadded_tables=frozenset(unpadded_tables),
     )
 
 
@@ -2544,78 +2586,11 @@ def _group_keys_pin_column(left, left_tbl, group_by_keys, column: str) -> bool:
     return False
 
 
-def _aggregation_needs_table(
-    left_tbl,
-    right_name: str,
-    agg_names: dict,
-    all_roots: list,
-    join_op,
-    group_by_keys: tuple[str, ...],
-) -> bool:
-    """Whether the requested aggregations need table ``right_name``.
-
-    Walks the request transitively: each inline expression, and each
-    measure reached through calc dependencies, must evaluate against
-    ``left_tbl`` alone and must not be a measure of ``right_name``.
-    Returns True whenever independence can't be established, so the
-    caller keeps the right table.
-    """
-    from ..graph_utils import graph_bfs
-
-    prefix = f"{right_name}."
-    merged_base_measures = _get_merged_fields(all_roots, "measures")
-    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
-    known = (
-        frozenset(merged_base_measures) | frozenset(merged_calc_measures) | frozenset(group_by_keys)
-    )
-
-    def measure_refs(fn, prefer_known=frozenset()):
-        # Raises when ``fn`` reads a column ``left_tbl`` doesn't have.
-        expr, vt, totals_vt = evaluate_calc_lambda(
-            fn, left_tbl, known, priority_measures=prefer_known
-        )
-        virtual = (_to_op(vt), _to_op(totals_vt))
-        return [
-            n.name
-            for n in _walk_calc_expr(_to_op(expr))
-            if type(n).__name__ == "Field" and any(n.rel is v for v in virtual)
-        ]
-
-    graph = {
-        name: {"deps": dict.fromkeys(cm.depends_on)}
-        for name, cm in merged_calc_measures.items()
-        if isinstance(cm, CalcMeasure)
-    }
-    try:
-        requested: list[str] = []
-        for fn in agg_names.values():
-            fn = _unwrap(fn)
-            ref = _detect_bare_name_lambda(fn)
-            if ref is None:
-                requested.extend(measure_refs(fn))
-            else:
-                requested.append(
-                    _resolve_short_name(ref, merged_base_measures, merged_calc_measures) or ref
-                )
-        for name in graph_bfs(graph, requested):
-            if name.startswith(prefix):
-                return True
-            cm = merged_calc_measures.get(name)
-            if isinstance(cm, CalcMeasure):
-                measure_refs(cm.expr, cm.prefer_known)
-            elif name in merged_base_measures:
-                _make_agg_callable(merged_base_measures[name])(left_tbl)
-    except Exception:
-        return True
-    return False
-
-
 def _find_deferrable_joins(
     join_op,
     group_by_keys: tuple[str, ...],
-    agg_names: dict,
+    plan,
     all_roots: list,
-    join_tree_info: _JoinTreeInfo,
     filters: list | None = None,
 ) -> list[_DeferrableJoin]:
     """Identify join_one ops that can be deferred until after aggregation.
@@ -2640,19 +2615,14 @@ def _find_deferrable_joins(
     def _outputs_shadow(columns) -> bool:
         """Whether an aggregation output could take the name of one of ``columns``.
 
-        Every measure name counts, since a dependency of a requested calc is
-        computed as a column too. Letter case is ignored: backends such as
+        Every column the plan computes counts, the dependencies of a
+        requested calc too. Letter case is ignored: backends such as
         DuckDB resolve quoted names regardless of case.
         """
         nonlocal output_names
         if output_names is None:
             output_names = frozenset(
-                name.casefold()
-                for name in (
-                    *agg_names,
-                    *_get_merged_fields(all_roots, "measures"),
-                    *_get_merged_fields(all_roots, "calc_measures", source=join_op),
-                )
+                name.casefold() for name in (*plan.outputs, *plan.reductions, *plan.calcs)
             )
         return any(c.casefold() in output_names for c in columns)
 
@@ -2665,7 +2635,7 @@ def _find_deferrable_joins(
 
         if merged_dimensions is None:
             merged_dimensions = _augment_dimensions_with_raw_columns(
-                _get_merged_fields(all_roots, "dimensions", source=join_op),
+                plan.dimensions,
                 group_by_keys,
                 all_roots,
                 join_op,
@@ -2782,7 +2752,7 @@ def _find_deferrable_joins(
             return
 
         # Get join keys for the right table
-        right_join_keys = join_tree_info.table_join_keys.get(right_name, set())
+        right_join_keys = plan.tree.table_join_keys.get(right_name, set())
         if not right_join_keys:
             return
 
@@ -2861,9 +2831,7 @@ def _find_deferrable_joins(
 
         # Check: deferral drops the right table before aggregating, so
         # nothing the aggregation computes may read it.
-        if _aggregation_needs_table(
-            left_tbl, right_name, agg_names, all_roots, join_op, group_by_keys
-        ):
+        if right_name in reads or None in reads:
             return
 
         deferrable.append(
@@ -2876,6 +2844,7 @@ def _find_deferrable_joins(
             )
         )
 
+    reads = plan.reads()
     walk(join_op)
     return deferrable
 
@@ -3220,80 +3189,6 @@ def _rename_preagg_grain_to_joined_aliases(
             f"{collisions}. Rename the aggregate field."
         )
     return table.rename(renames)
-
-
-def _partition_agg_specs_by_source(
-    agg_specs: dict[str, Callable],
-    all_roots: list[SemanticTableOp],
-) -> dict[str | None, dict[str, Callable]]:
-    """Partition aggregation specs by their source table.
-
-    Prefixed measure names like ``"orders.total_amount"`` are mapped to
-    ``table="orders"``.  Measures without a prefix go to ``None``.
-    """
-    root_names = {r.name for r in all_roots if r.name}
-    partitioned: dict[str | None, dict[str, Callable]] = {}
-
-    for measure_name, fn in agg_specs.items():
-        table_name = None
-        if "." in measure_name:
-            prefix = measure_name.split(".", 1)[0]
-            if prefix in root_names:
-                table_name = prefix
-        if table_name not in partitioned:
-            partitioned[table_name] = {}
-        partitioned[table_name][measure_name] = fn
-
-    return partitioned
-
-
-def _infer_join_wrapper_measure_owner(
-    measure: Measure,
-    join_tree_info: _JoinTreeInfo,
-) -> str | None:
-    """Infer one owning leaf for a base reduction declared after a join.
-
-    Field-bearing reductions such as ``lambda t: t.amount.sum()`` should keep
-    the grain of the one source that actually owns ``amount``.  Relation-only
-    reductions such as ``t.count()`` intentionally describe joined-row grain
-    and return ``None``.  If the same field expression resolves on multiple
-    roots, choosing one would be a silent namespace guess, so reject it.
-    """
-    owners: list[str] = []
-    original = measure.original_expr
-    if _is_deferred(original):
-
-        def probe(t, expr=original):
-            return expr.resolve(t)
-    elif callable(original):
-        probe = original
-    else:
-
-        def probe(_t, value=original):
-            return value
-
-    for table_name, table_op in join_tree_info.table_ops.items():
-        try:
-            raw_tbl = _to_untagged(table_op)
-            extraction = _extract_columns_from_callable(probe, raw_tbl)
-        except Exception:
-            continue
-        if not extraction.is_success():
-            continue
-        if not extraction.columns:
-            continue
-        owners.append(table_name)
-
-    if len(owners) == 1:
-        return owners[0]
-    if len(owners) > 1:
-        raise ValueError(
-            "A base measure declared after a join references columns that "
-            f"resolve on multiple semantic models ({', '.join(sorted(owners))}). "
-            "Define the measure on its owning model before joining, or use "
-            "qualified calculated-measure references."
-        )
-    return None
 
 
 def _join_wrapper_local_dimensions(
@@ -3649,74 +3544,58 @@ class SemanticAggregateOp(Relation):
                         exc_info=True,
                     )
 
-        # Source-aware aggregation path: aggregate every joined model's base
-        # measures against their owning leaf relation, then use the joined
-        # table only as a dimension/participation bridge.  This is required
-        # for ``join_one`` too: evaluating a right-side measure on the
-        # flattened LEFT JOIN can bind colliding fields to the left relation,
-        # and relation reductions such as ``t.count()`` count unmatched left
-        # rows as if a right row existed.
+        # On a joined model, one owner plan says what every requested name
+        # means and whose rows it aggregates. A reduction owned by a model
+        # other than the root (or any join_many) is pre-aggregated on its
+        # owner's rows: on the flattened LEFT JOIN its rows repeat, and
+        # ``t.count()`` would count unmatched left rows.
+        plan = None
         if join_op is not None and not is_post_agg and self.aggs:
-            join_tree_info = _collect_join_tree_info(join_op)
-            root_names = {
-                name
-                for name, cardinality in join_tree_info.table_cardinalities.items()
-                if cardinality == "root"
-            }
-            requested_from_non_root = any(
-                "." in name and name.split(".", 1)[0] not in root_names for name in self.aggs
-            )
-            merged_base_for_routing = _get_merged_fields(all_roots, "measures")
-            requested_wrapper_base = any(
-                "." not in name and name in merged_base_for_routing for name in self.aggs
-            )
-            if join_tree_info.has_join_many or requested_from_non_root or requested_wrapper_base:
-                return self._to_untagged_with_preagg(
-                    all_roots,
-                    join_op,
-                    join_tree_info,
-                    filters=collected_filters,
+            plan = _compile_module("_owner_plan").build_owner_plan(self, join_op, all_roots)
+            if plan.needs_preaggregation:
+                return _compile_module("_compile_preagg").to_untagged_with_preagg(
+                    self, all_roots, join_op, plan, collected_filters
                 )
-
-            # Deferred join path: when join_one dimension tables can be
-            # joined AFTER aggregation for better performance.
             deferrable = _find_deferrable_joins(
-                join_op,
-                self.keys,
-                self.aggs,
-                all_roots,
-                join_tree_info,
-                filters=collected_filters,
+                join_op, self.keys, plan, all_roots, filters=collected_filters
             )
             if deferrable:
                 return self._to_untagged_with_deferred_joins(
-                    all_roots,
-                    join_op,
-                    join_tree_info,
-                    deferrable,
-                    filters=collected_filters,
+                    all_roots, join_op, deferrable, plan, collected_filters
                 )
 
         # Only use the join optimization if there are no filters after the join
         # Otherwise we'd skip the filter operations
         needed_tables: dict[str, set[str]] = {}
         if join_op is not None and not collected_filters:
-            # Build table-level requirements from prefixed keys and measure
-            # names so the join can prune tables that the query never touches.
-            # When all names are unprefixed (single-table or post-agg), the
-            # dict is empty and `or None` disables pruning — correct since
-            # there's nothing to prune in that case.
-            for name in (*self.keys, *self.aggs.keys()):
+            # Prune the join to the models the query reads: the plan's
+            # reductions and the group keys' models. An unqualified key or
+            # a column of no named model may read any model, so it keeps
+            # the whole join.
+            if plan is None:
+                names = self.keys
+            elif None in plan.reads() or any("." not in k for k in self.keys):
+                names = ()
+            else:
+                names = self.keys
+                needed_tables = {model: set() for model in plan.reads()}
+            for name in names:
                 if "." in name:
-                    tbl_prefix = name.split(".", 1)[0]
-                    needed_tables.setdefault(tbl_prefix, set()).add(name)
-            tbl = join_op.to_untagged(parent_requirements=needed_tables or None)
+                    needed_tables.setdefault(name.split(".", 1)[0], set()).add(name)
+            tbl = (
+                plan.joined
+                if plan is not None and not needed_tables
+                else join_op.to_untagged(parent_requirements=needed_tables or None)
+            )
         else:
             tbl = _to_untagged(self.source)
 
-        merged_dimensions = _get_merged_fields(all_roots, "dimensions", source=join_op)
+        merged_dimensions = (
+            plan.dimensions
+            if plan is not None
+            else _get_merged_fields(all_roots, "dimensions", source=join_op)
+        )
         merged_base_measures = _get_merged_fields(all_roots, "measures")
-        merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
 
         if needed_tables:
             # Keep validation behavior for queried tables even when join pruning
@@ -3760,6 +3639,11 @@ class SemanticAggregateOp(Relation):
         if not is_post_agg:
             _reject_unresolvable_group_keys(self.keys, merged_dimensions, tbl, all_roots)
 
+        if plan is not None:
+            leaves = _join_leaves(join_op, needed_tables) if needed_tables else None
+            return plan.finish(plan.aggregate(tbl, self.keys, leaves))
+
+        merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
         scope = (
             ColumnScope(_tbl=tbl)
             if is_post_agg
@@ -3804,27 +3688,9 @@ class SemanticAggregateOp(Relation):
     def _to_untagged_with_nest(self, nest_specs: dict[str, NestAggSpec]):
         return _compile_module("_compile_nest").to_untagged_with_nest(self, nest_specs)
 
-    def _to_untagged_with_preagg(
-        self,
-        all_roots: list,
-        join_op: SemanticJoinOp,
-        join_tree_info: _JoinTreeInfo,
-        filters: list | None = None,
-    ):
-        return _compile_module("_compile_preagg").to_untagged_with_preagg(
-            self, all_roots, join_op, join_tree_info, filters
-        )
-
-    def _to_untagged_with_deferred_joins(
-        self,
-        all_roots: list,
-        join_op: SemanticJoinOp,
-        join_tree_info: _JoinTreeInfo,
-        deferrable: list[_DeferrableJoin],
-        filters: list | None = None,
-    ):
+    def _to_untagged_with_deferred_joins(self, all_roots, join_op, deferrable, plan, filters):
         return _compile_module("_compile_deferred").to_untagged_with_deferred_joins(
-            self, all_roots, join_op, join_tree_info, deferrable, filters
+            self, all_roots, join_op, deferrable, plan, filters
         )
 
 
@@ -4068,8 +3934,9 @@ class SemanticJoinOp(Relation):
             dict(self.get_measures()),
             dict(self.get_calculated_measures()),
         )
+        namespace = _join_namespace(self, self.get_dimensions())
         for name, fn_or_expr in meas.items():
-            kind, value = _classify_measure(fn_or_expr, scope, name)
+            kind, value = _classify_measure(fn_or_expr, scope, name, namespace=namespace)
             (new_calc if kind == "calc" else new_base)[name] = value
 
         return _semantic_table(
@@ -4784,16 +4651,61 @@ class SemanticOrderByOp(_SourcePassThroughOp, Relation):
 
     def to_untagged(self):
         tbl = _to_untagged(self.source)
+        dims = (
+            {}
+            if _has_prior_aggregate(self.source)
+            else _get_merged_fields(
+                _find_all_root_models(self.source), "dimensions", source=self.source
+            )
+        )
+        scope = _ColumnsFirstScope(tbl, dims)
 
         def resolve_order_key(key):
             if isinstance(key, str):
-                return tbl[key] if key in tbl.columns else getattr(tbl, key, key)
+                if key in tbl.columns or key in dims:
+                    return scope[key]
+                return getattr(tbl, key, key)
             elif isinstance(key, _CallableWrapper):
-                unwrapped = _unwrap(key)
-                return _resolve_expr(unwrapped, tbl)
+                return _resolve_expr(_unwrap(key), scope)
             return key
 
         return tbl.order_by([resolve_order_key(key) for key in self.keys])
+
+
+class _ColumnsFirstScope:
+    """What an order key, or a filter on a query result, reads.
+
+    The table's columns come first: ``t.columns`` is a column named
+    ``columns``, not the table's attribute. Then a declared dimension
+    (``t["model.field"]``, ``t.model.field``), then ``t.model.field`` on a
+    result's ``model.field`` column, then table methods.
+    """
+
+    __slots__ = ("_table", "_dims")
+
+    def __init__(self, table, dims):
+        object.__setattr__(self, "_table", table)
+        object.__setattr__(self, "_dims", dims)
+
+    def __getattribute__(self, name: str):
+        table = object.__getattribute__(self, "_table")
+        if name in table.columns:
+            return table[name]
+        if name.startswith("__"):
+            return object.__getattribute__(self, name)
+        dims = object.__getattribute__(self, "_dims")
+        if name in dims or any(k.startswith(f"{name}.") for k in dims):
+            from ..convert import _Resolver
+
+            return getattr(_Resolver(table, dims), name)
+        return getattr(ColumnScope(_tbl=table), name)
+
+    def __getitem__(self, name):
+        table = object.__getattribute__(self, "_table")
+        dims = object.__getattribute__(self, "_dims")
+        if isinstance(name, str) and name not in table.columns and name in dims:
+            return dims[name](table).name(name)
+        return table[name]
 
 
 class SemanticLimitOp(_SourcePassThroughOp, Relation):
@@ -4891,9 +4803,14 @@ def _weight_measure_columns(
     """Map the columns ``by_measure`` was defined on to ``source``'s flattened names."""
     if source is None:
         return {}
+    join = _lineage_join(source)
+    if join is not None:
+        # The model that declared the measure, found as aggregate() finds it.
+        measure = _get_merged_fields(all_roots, "measures")[by_measure]
+        home = _FieldHomes(_join_sources(join)).home("measures", by_measure, measure)
+        if home is not None:
+            return dict(home.columns)
     lineage = _build_join_column_lineage(source)[0]
-    if "." in by_measure:
-        return lineage.get(by_measure.split(".", 1)[0], {})
     # An unprefixed measure of a wrapped join (``a.join_one(b).with_measures``)
     # reads that join's flattened columns, which an outer join may rename again.
     # Unprefixed measures merge last-definition-wins, so map the last owner's.
@@ -5397,52 +5314,88 @@ def _extract_join_key_column_names(source: Relation) -> set[str]:
     return join_keys
 
 
-def _build_join_column_lineage(
+def _join_leaf_lineage(
     node: Relation,
-) -> tuple[dict[str, dict[str, str]], tuple[str, ...]]:
-    """Mirror join lowering and track every root column's executable alias."""
+    parent_requirements: dict[str, set[str]] | None = None,
+) -> tuple[list[tuple[Any, dict[str, str]]], tuple[str, ...]]:
+    """Mirror join lowering and track every leaf model's columns.
+
+    Returns each leaf model of ``node`` in join order, named or not, with
+    its raw columns' executable aliases, and the lowered columns.
+    ``parent_requirements`` mirrors ``SemanticJoinOp.to_untagged``'s pruning:
+    a pruned join renames its colliding columns by its surviving depth.
+    """
     if isinstance(node, SemanticJoinOp):
-        left_lineage, left_columns = _build_join_column_lineage(node.left)
-        right_lineage, right_columns = _build_join_column_lineage(node.right)
+        augmented = node._augment_parent_requirements_for_pruning(parent_requirements)
+        if node._should_prune_right(augmented):
+            return _join_leaf_lineage(
+                node.left, augmented if isinstance(node.left, SemanticJoinOp) else None
+            )
+        left_leaves, left_columns = _join_leaf_lineage(
+            node.left, augmented if isinstance(node.left, SemanticJoinOp) else None
+        )
+        right_leaves, right_columns = _join_leaf_lineage(
+            node.right, augmented if isinstance(node.right, SemanticJoinOp) else None
+        )
         conflicting = frozenset(left_columns) & frozenset(right_columns)
         reserved = (
             _allocate_temporary_join_names(conflicting, left_columns, right_columns).values()
             if node.on is not None
             else ()
         )
+        depth = (
+            node._effective_join_depth(augmented)
+            if augmented is not None
+            else node._join_depth(node)
+        )
         aliases = _allocate_right_collision_names(
             conflicting,
             left_columns,
             right_columns,
-            node._join_depth(node),
+            depth,
             reserved=reserved,
         )
 
-        remapped_right = {
-            table_name: {
-                source_name: aliases.get(current_name, current_name)
-                for source_name, current_name in columns.items()
-            }
-            for table_name, columns in right_lineage.items()
-        }
+        remapped_right = [
+            (
+                leaf,
+                {
+                    source_name: aliases.get(current_name, current_name)
+                    for source_name, current_name in columns.items()
+                },
+            )
+            for leaf, columns in right_leaves
+        ]
         output_columns = (*left_columns, *(aliases.get(c, c) for c in right_columns))
-        return ({**left_lineage, **remapped_right}, output_columns)
+        return [*left_leaves, *remapped_right], output_columns
 
     if isinstance(node, SemanticTableOp):
         source_join = getattr(node, "_source_join", None)
         if source_join is not None:
-            lineage, _columns = _build_join_column_lineage(source_join)
-            return lineage, tuple(node.table.columns)
+            leaves, _columns = _join_leaf_lineage(source_join)
+            return leaves, tuple(node.table.columns)
         columns = tuple(node.table.columns)
-        lineage = {node.name: {column: column for column in columns}} if node.name else {}
-        return lineage, columns
+        return [(node, {column: column for column in columns})], columns
 
     source = getattr(node, "source", None)
     if source is not None:
-        lineage, _columns = _build_join_column_lineage(source)
-        return lineage, tuple(_to_untagged(node).columns)
+        leaves, _columns = _join_leaf_lineage(source)
+        return leaves, tuple(_to_untagged(node).columns)
 
-    return {}, tuple(_to_untagged(node).columns)
+    return [], tuple(_to_untagged(node).columns)
+
+
+def _build_join_column_lineage(
+    node: Relation,
+    parent_requirements: dict[str, set[str]] | None = None,
+) -> tuple[dict[str, dict[str, str]], tuple[str, ...]]:
+    """Mirror join lowering and track every named model column's executable alias.
+
+    ``parent_requirements`` mirrors ``SemanticJoinOp.to_untagged``'s pruning:
+    a pruned join renames its colliding columns by its surviving depth.
+    """
+    leaves, columns = _join_leaf_lineage(node, parent_requirements)
+    return {leaf.name: aliases for leaf, aliases in leaves if leaf.name}, columns
 
 
 def _build_column_rename_map(
@@ -5472,16 +5425,6 @@ def _build_column_rename_map(
     # join lowering. The older flat-index/depth heuristic below remains as a
     # fallback for callers without a SemanticJoinOp source.
     join_lineage: dict[str, dict[str, str]] = {}
-
-    def _lineage_join(node):
-        if isinstance(node, SemanticJoinOp):
-            return node
-        if isinstance(node, SemanticTableOp):
-            wrapped = getattr(node, "_source_join", None)
-            if wrapped is not None:
-                return wrapped
-        parent = getattr(node, "source", None)
-        return _lineage_join(parent) if isinstance(parent, Relation) else None
 
     lineage_join = _lineage_join(source)
     if lineage_join is not None:
@@ -5626,17 +5569,7 @@ def _wrap_dimension_for_renamed_column(
     def renamed_accessor(table: ir.Table) -> ir.Value:
         return dimension(_RenamedResolver(table, column_renames))
 
-    # Return a new Dimension with the wrapped callable but same metadata
-    return Dimension(
-        expr=renamed_accessor,
-        description=dimension.description,
-        is_entity=dimension.is_entity,
-        is_time_dimension=dimension.is_time_dimension,
-        is_event_timestamp=dimension.is_event_timestamp,
-        smallest_time_grain=dimension.smallest_time_grain,
-        derived_dimensions=dimension.derived_dimensions,
-        metadata=dimension.metadata,
-    )
+    return evolve(dimension, expr=renamed_accessor)
 
 
 def _qualify_calc_measure_for_root(calc: CalcMeasure, root: SemanticTableOp) -> CalcMeasure:
@@ -5662,14 +5595,174 @@ def _qualify_calc_measure_for_root(calc: CalcMeasure, root: SemanticTableOp) -> 
     qualified_dependencies = frozenset(qualify(name) for name in calc.depends_on)
     qualified_preferred = frozenset(qualify(name) for name in calc.prefer_known)
     qualified_preferred |= qualified_dependencies
-    return CalcMeasure(
-        expr=calc.expr,
-        description=calc.description,
-        requires_unnest=calc.requires_unnest,
-        depends_on=qualified_dependencies,
-        prefer_known=qualified_preferred,
-        metadata=calc.metadata,
+    return evolve(calc, depends_on=qualified_dependencies, prefer_known=qualified_preferred)
+
+
+def _lineage_join(node) -> SemanticJoinOp | None:
+    """The join a (possibly wrapped or filtered) relation reads from, if any."""
+    if isinstance(node, SemanticJoinOp):
+        return node
+    if isinstance(node, SemanticTableOp):
+        return node._source_join
+    parent = getattr(node, "source", None)
+    return _lineage_join(parent) if isinstance(parent, Relation) else None
+
+
+def _aggregated_leaves(node) -> set:
+    """Models a join operand already aggregated: the join holds result rows, not theirs."""
+    if isinstance(node, SemanticJoinOp):
+        return _aggregated_leaves(node.left) | _aggregated_leaves(node.right)
+    if isinstance(node, SemanticTableOp):
+        source_join = node._source_join
+        return set() if source_join is None else _aggregated_leaves(source_join)
+    if _has_prior_aggregate(node):
+        return set(_find_all_root_models(node))
+    source = getattr(node, "source", None)
+    return set() if source is None else _aggregated_leaves(source)
+
+
+def _join_sources(join_op, parent_requirements=None, info=None) -> list[JoinLeaf]:
+    """Models still present on the flattened join, including unnamed operands."""
+    if not isinstance(join_op, SemanticJoinOp):
+        name = getattr(join_op, "name", None)
+        if not name:
+            return []
+        columns = {c: c for c in _to_untagged(join_op).columns}
+        return [JoinLeaf(name, join_op, columns, _get_field_dict(join_op, "dimensions"), "root")]
+
+    info = info or _collect_join_tree_info(join_op)
+    leaves, _ = _join_leaf_lineage(join_op, parent_requirements)
+    aggregated = _aggregated_leaves(join_op)
+    sources = []
+    for leaf, columns in leaves:
+        if leaf in aggregated:
+            continue
+        # Keep the executable operand (including any pre-join filter).
+        name = leaf.name
+        op = info.table_ops.get(name, leaf)
+        sources.append(
+            JoinLeaf(
+                name,
+                op,
+                columns,
+                _get_field_dict(op, "dimensions"),
+                info.table_cardinalities.get(name, "one"),
+            )
+        )
+    return sources
+
+
+def _join_leaves(join_op, parent_requirements=None) -> dict[str, JoinLeaf]:
+    """Named models available in a join's namespace after pruning."""
+    return {leaf.name: leaf for leaf in _join_sources(join_op, parent_requirements) if leaf.name}
+
+
+def _declaration(value):
+    """What identifies a stored field: a calculated measure's copies share its expression."""
+    return value.expr if isinstance(value, CalcMeasure) else value
+
+
+class _FieldHomes:
+    """Which of a join's models declared each stored measure.
+
+    A declaration is the same object on its model and on the join (a
+    calculated measure keeps its expression), whatever the names: a model
+    named ``d.foo`` owns its measures, and a model without a name owns its
+    own too. A declaration shared by several models is theirs under its
+    own name. Both ``aggregate()`` and ``index()`` ask this registry.
+    """
+
+    def __init__(self, leaves: Iterable[JoinLeaf]):
+        self._declared: dict[tuple[str, int], list[tuple[JoinLeaf, str]]] = {}
+        for leaf in leaves:
+            for kind in ("measures", "calc_measures"):
+                for short, value in _get_field_dict(leaf.op, kind).items():
+                    merged = f"{leaf.name}.{short}" if leaf.name else short
+                    key = (kind, id(_declaration(value)))
+                    self._declared.setdefault(key, []).append((leaf, merged))
+
+    def home(self, kind: str, name: str, value) -> JoinLeaf | None:
+        """The model that declared ``value``, stored as ``name`` on the join, if one did."""
+        homes = self._declared.get((kind, id(_declaration(value))), ())
+        if len(homes) > 1:
+            homes = [(leaf, merged) for leaf, merged in homes if merged == name]
+        return homes[0][0] if len(homes) == 1 else None
+
+
+def _join_namespace(node, dimensions: Mapping[str, Any]):
+    """The namespace a measure declared on ``node`` reads, if it is a joined model.
+
+    ``t.model.column`` and ``t["model.column"]`` read a joined model's
+    fields; bare names read ``dimensions`` declared on the joined model.
+    """
+    join = _lineage_join(node)
+    return None if join is None else (_join_leaves(join), dict(dimensions))
+
+
+def _filter_scope(table, dimensions: Mapping[str, Any], source, leaves=None):
+    """What a filter over ``source`` reads, on ``table``.
+
+    On a joined model, ``t.model.field`` and ``t["model.field"]`` read that
+    model's field (``leaves`` names the models' columns on ``table`` when
+    they differ from the join's). On a query result, its columns.
+    """
+    from ..convert import _Resolver
+
+    if _has_prior_aggregate(source):
+        return _ColumnsFirstScope(table, dict(dimensions))
+    resolver = _Resolver(table, dict(dimensions))
+    if leaves is None:
+        join = _lineage_join(source)
+        leaves = None if join is None else _join_leaves(join)
+    return resolver if leaves is None else JoinScope(resolver, leaves, table)
+
+
+def _leaf_scoped_dimension(name: str, dimension: Any, leaf: JoinLeaf) -> Dimension:
+    """Evaluate a model's dimension in that model's namespace on the flattened join.
+
+    Its bare names read the model's own columns (under their join aliases) and
+    dimensions, never a same-named column of another joined model.
+    """
+
+    def expr(table):
+        scope = LeafScope(table, leaf.columns, {**leaf.dims, name: dimension}, leaf.name)
+        return scope._dimension(name)
+
+    return _bound_dimension(dimension, expr)
+
+
+def _bound_dimension(dimension, expr) -> Dimension:
+    expr.bsl_namespace_bound = True
+    return (
+        evolve(dimension, expr=expr) if isinstance(dimension, Dimension) else Dimension(expr=expr)
     )
+
+
+def _is_namespace_bound(dimension: Any) -> bool:
+    """Whether ``dimension`` already evaluates in a model's or the join's namespace."""
+    expr = getattr(dimension, "expr", None)
+    return not _is_deferred(expr) and getattr(expr, "bsl_namespace_bound", False) is True
+
+
+def _bind_wrapper_dimensions(dimensions: Mapping[str, Any], roots: Sequence[Any]) -> dict:
+    """Evaluate dimensions declared on a joined model in the join's namespace.
+
+    ``SemanticJoin.with_dimensions(x=lambda t: t.b.score * 2)`` stores the
+    lambda as written; it reads ``t.b.score`` through the join's models.
+    """
+    joins = [root._source_join for root in roots if getattr(root, "_source_join", None)]
+    if not joins:
+        return dict(dimensions)
+    leaves = {}
+    for join in joins:
+        leaves.update(_join_leaves(join))
+
+    return {
+        name: dim
+        if _is_namespace_bound(dim) or not callable(dim) and not _is_deferred(dim)
+        else _bound_dimension(dim, in_join_namespace(dim, leaves))
+        for name, dim in dimensions.items()
+    }
 
 
 def _merge_fields_with_prefixing(
@@ -5706,9 +5799,17 @@ def _merge_fields_with_prefixing(
             is_dimensions = isinstance(first_val, Dimension)
             break
 
+    leaves: dict[str, JoinLeaf] = {}
     column_rename_map = {}
     if is_dimensions:
-        column_rename_map = _build_column_rename_map(all_roots, field_accessor, source)
+        join = _lineage_join(source)
+        if join is not None:
+            try:
+                leaves = _join_leaves(join)
+            except Exception:
+                logger.debug("join namespace analysis failed", exc_info=True)
+        if not leaves:
+            column_rename_map = _build_column_rename_map(all_roots, field_accessor, source)
 
     for root in all_roots:
         root_name = root.name
@@ -5718,7 +5819,9 @@ def _merge_fields_with_prefixing(
             if root_name:
                 prefixed_name = f"{root_name}.{field_name}"
 
-                if is_dimensions and prefixed_name in column_rename_map:
+                if is_dimensions and root_name in leaves:
+                    field_value = _leaf_scoped_dimension(field_name, field_value, leaves[root_name])
+                elif is_dimensions and prefixed_name in column_rename_map:
                     field_value = _wrap_dimension_for_renamed_column(
                         field_value, column_rename_map[prefixed_name]
                     )

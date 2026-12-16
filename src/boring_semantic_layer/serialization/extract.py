@@ -128,7 +128,42 @@ def _extract_semantic_table(op, context: BSLSerializationContext) -> dict[str, A
     source_join = getattr(op, "_source_join", None)
     if source_join is not None:
         metadata["source_join"] = extract_op_tree(source_join, context)
+        inherited = _inherited_fields(op, source_join)
+        if inherited:
+            metadata["inherited"] = inherited
+        # The table is the join sorted by these keys: rebuilding it from
+        # the join alone would lose the order a later limit() reads.
+        orderings = getattr(op, "_orderings", ())
+        if orderings:
+            metadata["orderings"] = [_serialize_order_keys(keys) for keys in orderings]
     return metadata
+
+
+def _inherited_fields(op, source_join) -> dict[str, list[str]]:
+    """The fields a joined model took unchanged from its join.
+
+    Reconstruction takes them from the rebuilt join, so a measure keeps the
+    model that declared it (and aggregates that model's rows) instead of
+    becoming a copy declared on the joined model.
+    """
+    from ..ops._core import _is_namespace_bound
+
+    join_dims = source_join.get_dimensions()
+    join_measures = source_join.get_measures()
+    join_calcs = source_join.get_calculated_measures()
+    inherited = {
+        # Merging re-creates a joined model's dimensions in its own namespace.
+        "dimensions": [
+            name
+            for name, dim in op.get_dimensions().items()
+            if name in join_dims and _is_namespace_bound(dim)
+        ],
+        "measures": [name for name, m in op.get_measures().items() if join_measures.get(name) is m],
+        "calc_measures": [
+            name for name, c in op.get_calculated_measures().items() if join_calcs.get(name) is c
+        ],
+    }
+    return {kind: names for kind, names in inherited.items() if names}
 
 
 @_register_lazy("SemanticFilterOp")
@@ -199,17 +234,20 @@ def _extract_project(op, context: BSLSerializationContext) -> dict[str, Any]:
     return {"fields": list(op.fields)} if op.fields else {}
 
 
-@_register_lazy("SemanticOrderByOp")
-def _extract_order_by(op, context: BSLSerializationContext) -> dict[str, Any]:
+def _serialize_order_keys(keys) -> list[dict[str, Any]]:
     from .codec import expr_to_structured
 
-    order_keys = [
+    return [
         {"type": "string", "value": key}
         if isinstance(key, str)
         else {"type": "callable", "value_struct": expr_to_structured(key).value_or(None)}
-        for key in op.keys
+        for key in keys
     ]
-    return {"order_keys": order_keys}
+
+
+@_register_lazy("SemanticOrderByOp")
+def _extract_order_by(op, context: BSLSerializationContext) -> dict[str, Any]:
+    return {"order_keys": _serialize_order_keys(op.keys)}
 
 
 @_register_lazy("SemanticLimitOp")
@@ -327,6 +365,10 @@ def serialize_measures(measures: Mapping[str, Any]) -> Result[dict, Exception]:
                 "description": meas.description,
                 "requires_unnest": list(meas.requires_unnest),
             }
+            unavailable = getattr(meas, "unavailable_reason", None)
+            if unavailable is not None:
+                meas_metadata[name] = {**entry, "unavailable": unavailable}
+                continue
             original = getattr(meas, "original_expr", None)
             struct_result = (
                 expr_to_structured(original)

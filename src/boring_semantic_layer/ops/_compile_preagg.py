@@ -1,41 +1,35 @@
 """Compile strategy: fan-out-safe source-grain pre-aggregation.
 
-Extracted verbatim from ``SemanticAggregateOp._to_untagged_with_preagg``
-and its dimension-bridge helpers; ``op`` is the aggregate op being
-compiled. Decomposing the pipeline body along its ``# --- N.`` phase
-markers is the follow-up.
+``op`` is the aggregate op being compiled; its owner plan says which
+model's rows each aggregated column reads. Decomposing the pipeline body
+along its ``# --- N.`` phase markers is the follow-up.
 """
 
 from __future__ import annotations
 
+import functools
+import operator
 from dataclasses import dataclass
 from typing import Any
 
-from .._xorq import FrozenDict, null_safe_equal
+from .._xorq import null_safe_equal
 from ..calc_compiler import _to_op, apply_calc_measures
 from ..graph_utils import walk_nodes
-from ..measure_scope import MeasureScope
 from ..nested_access import NestedAccessMarker
 from ._core import (
-    Measure,
     SemanticJoinOp,
-    _AggregationPlan,
     _allocate_local_group_alias,
     _attach_dim_column,
     _augment_dimensions_with_raw_columns,
     _base_rel_key,
-    _build_aggregation_plan,
-    _build_join_column_lineage,
     _compile_evaluated_measure_table,
     _compile_exact_measure_table,
     _exact_filter_fields,
     _exact_grain_preagg,
-    _find_all_root_models,
+    _filter_scope,
     _flatten_and_legs,
     _get_field_dict,
-    _get_merged_fields,
     _infer_join_wrapper_dimension_owners,
-    _infer_join_wrapper_measure_owner,
     _inline_to_base_op,
     _is_direct_physical_field,
     _join_wrapper_local_dimensions,
@@ -43,9 +37,7 @@ from ._core import (
     _JoinWrapperDimensionResolver,
     _leaf_rel_types,
     _leg_source_tables,
-    _make_agg_callable,
     _mutate_dimensions_with_dependencies,
-    _partition_agg_specs_by_source,
     _reject_unresolvable_group_keys,
     _rename_preagg_grain_to_joined_aliases,
     _resolve_expr,
@@ -76,14 +68,9 @@ class _PreaggScope:
     """
 
     op: Any
-    join_op: Any
-    join_tree_info: Any
-    all_roots: list
+    join_tree_info: _JoinTreeInfo
     filter_fns: list
-    exact_filter_fields: frozenset
     merged_dimensions: dict
-    merged_base_measures: dict
-    merged_calc_measures: dict
     group_by_cols: list
     join_column_lineage: dict
     wrapper_local_dimensions: dict
@@ -109,10 +96,17 @@ def _build_scope(
     op,
     all_roots: list,
     join_op,
-    join_tree_info,
     filters: list | None,
+    owner_plan,
 ) -> _PreaggScope:
-    """Prologue + phase 1: metadata merge, joined-table build, filter application."""
+    """Prologue + phase 1: metadata merge, joined-table build, filter application.
+
+    The owner plan holds the full join and its column lineage, and says
+    which models' rows its reductions aggregate (``None`` for the joined
+    rows).
+    """
+    join_tree_info = owner_plan.tree
+    owners = {reduction.owner for reduction in owner_plan.reductions.values()}
     root_names = {
         name
         for name, cardinality in join_tree_info.table_cardinalities.items()
@@ -120,30 +114,24 @@ def _build_scope(
     }
     predicate_sensitive = (
         bool(filters)
-        or any(
-            "." in name and name.split(".", 1)[0] not in root_names
-            for name in (*op.keys, *op.aggs.keys())
-        )
-        or any("." not in name for name in op.aggs)
+        or any("." in name and name.split(".", 1)[0] not in root_names for name in op.keys)
+        or any(owner not in root_names for owner in owners)
     )
     if predicate_sensitive:
         _validate_preaggregation_join_predicates(join_op)
     filters = filters or []
     filter_fns = [_unwrap(pred) for pred in filters]
     exact_filter_fields = frozenset().union(*(_exact_filter_fields(fn) for fn in filter_fns))
-    merged_dimensions = _get_merged_fields(all_roots, "dimensions", source=join_op)
     merged_dimensions = _augment_dimensions_with_raw_columns(
-        merged_dimensions,
+        owner_plan.dimensions,
         (*op.keys, *exact_filter_fields),
         all_roots,
         join_op,
     )
     if exact_filter_fields:
         _validate_qualified_filter_fields(exact_filter_fields, merged_dimensions, all_roots)
-    merged_base_measures = _get_merged_fields(all_roots, "measures")
-    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures")
     group_by_cols = list(op.keys)
-    join_column_lineage, _joined_column_names = _build_join_column_lineage(join_op)
+    join_column_lineage = {name: leaf.columns for name, leaf in owner_plan.leaves.items()}
     wrapper_local_dimensions = {
         name: dimension
         for name, dimension in _join_wrapper_local_dimensions(all_roots).items()
@@ -151,49 +139,34 @@ def _build_scope(
     }
     wrapper_dimension_owners: dict[str, str | None] = {}
 
-    # --- 1. Try to build the full joined table (for scope / dim bridge) ---
+    # --- 1. The full joined table (for scope / dim bridge) ---
     # Pre-agg needs all tables for dimension bridges — no pruning here.
-    try:
-        joined_base_tbl = join_op.to_untagged(parent_requirements=None)
-    except Exception:
-        joined_base_tbl = None
-        tbl = None  # chasm / column collision – work without full join
-
-    if joined_base_tbl is not None:
-        if wrapper_local_dimensions:
-            wrapper_dimension_owners, wrapper_dimension_errors = (
-                _infer_join_wrapper_dimension_owners(
-                    wrapper_local_dimensions,
-                    joined_base_tbl,
-                    merged_dimensions,
-                    join_column_lineage,
-                )
-            )
-            if wrapper_dimension_errors:
-                details = "; ".join(
-                    f"{name!r}: {reason}"
-                    for name, reason in sorted(wrapper_dimension_errors.items())
-                )
-                raise ValueError(
-                    "Cannot source-preaggregate by join-wrapper dimension(s) "
-                    f"because their row-level lineage is not reproducible: {details}. "
-                    "Define each dimension on one owning semantic model before "
-                    "joining, or aggregate the joined rows explicitly."
-                )
-        try:
-            tbl = _mutate_dimensions_with_dependencies(
-                joined_base_tbl,
-                [k for k in op.keys if k in merged_dimensions],
-                merged_dimensions,
-            )
-        except Exception:
-            tbl = None  # dimension materialization fallback
-
-    if joined_base_tbl is None and wrapper_local_dimensions:
-        raise ValueError(
-            "Cannot source-preaggregate by a join-wrapper dimension because "
-            "the flattened join is unavailable for source-lineage analysis."
+    joined_base_tbl = owner_plan.joined
+    if wrapper_local_dimensions:
+        wrapper_dimension_owners, wrapper_dimension_errors = _infer_join_wrapper_dimension_owners(
+            wrapper_local_dimensions,
+            joined_base_tbl,
+            merged_dimensions,
+            join_column_lineage,
         )
+        if wrapper_dimension_errors:
+            details = "; ".join(
+                f"{name!r}: {reason}" for name, reason in sorted(wrapper_dimension_errors.items())
+            )
+            raise ValueError(
+                "Cannot source-preaggregate by join-wrapper dimension(s) "
+                f"because their row-level lineage is not reproducible: {details}. "
+                "Define each dimension on one owning semantic model before "
+                "joining, or aggregate the joined rows explicitly."
+            )
+    try:
+        tbl = _mutate_dimensions_with_dependencies(
+            joined_base_tbl,
+            [k for k in op.keys if k in merged_dimensions],
+            merged_dimensions,
+        )
+    except Exception:
+        tbl = None  # dimension materialization fallback
 
     if tbl is not None:
         _reject_unresolvable_group_keys(op.keys, merged_dimensions, tbl, all_roots)
@@ -206,8 +179,6 @@ def _build_scope(
     filters_on_tbl: set[int] = set()
     tbl_filter_exprs: dict[int, Any] = {}
     if tbl is not None and filter_fns:
-        from ..convert import _Resolver
-
         # Bare aliases for prefixed dims: a filter written `t.size`
         # against a join where exactly one table declares `size` must
         # resolve on the joined table too — otherwise the dim bridge is
@@ -228,8 +199,9 @@ def _build_scope(
 
         for i, pred_fn in enumerate(filter_fns):
             try:
-                resolver = _Resolver(tbl, dims_for_tbl)
-                pred_expr = _resolve_expr(pred_fn, resolver)
+                pred_expr = _resolve_expr(
+                    pred_fn, _filter_scope(tbl, dims_for_tbl, join_op, owner_plan.leaves)
+                )
                 filtered = tbl.filter(pred_expr)
             except Exception:
                 continue
@@ -239,14 +211,9 @@ def _build_scope(
 
     return _PreaggScope(
         op=op,
-        join_op=join_op,
         join_tree_info=join_tree_info,
-        all_roots=all_roots,
         filter_fns=filter_fns,
-        exact_filter_fields=exact_filter_fields,
         merged_dimensions=merged_dimensions,
-        merged_base_measures=merged_base_measures,
-        merged_calc_measures=merged_calc_measures,
         group_by_cols=group_by_cols,
         join_column_lineage=join_column_lineage,
         wrapper_local_dimensions=wrapper_local_dimensions,
@@ -348,91 +315,55 @@ def _split_cross_table_legs(scope: _PreaggScope, raw_tables: dict, filter_owners
     return filter_legs
 
 
-def _build_plan(scope: _PreaggScope):
-    """Phase 2: build the aggregation plan (or its chasm-fallback shape)."""
-    op = scope.op
-    tbl = scope.tbl
-    merged_base_measures = scope.merged_base_measures
-    merged_calc_measures = scope.merged_calc_measures
-    # --- 2. Build aggregation plan ---
-    if tbl is not None:
-        scope = MeasureScope(
-            _tbl=tbl,
-            _known=list(merged_base_measures.keys()) + list(merged_calc_measures.keys()),
-        )
-        plan = _build_aggregation_plan(
-            aggs=op.aggs,
-            keys=op.keys,
-            scope=scope,
-            is_post_agg=False,
-            merged_base_measures=merged_base_measures,
-            merged_calc_measures=merged_calc_measures,
-            tbl=tbl,
-        )
-    else:
-        # Derive plan directly from metadata (chasm fallback)
-        agg_specs = {}
-        for name in op.aggs:
-            if name in merged_base_measures:
-                agg_specs[name] = _make_agg_callable(merged_base_measures[name])
-        plan = _AggregationPlan(
-            agg_specs=FrozenDict(agg_specs),
-            calc_specs=FrozenDict({}),
-            requested_measures=tuple(op.aggs.keys()),
-            group_by_cols=tuple(op.keys),
-        )
-    return plan
+def _restrict_to_joined_rows(raw_tbl, tbl):
+    """``raw_tbl``'s rows when the joined rows ``tbl`` exist, else none.
+
+    A model joined without keys meets every row of the other side, so each
+    of its rows takes part in the join exactly when the join has a row.
+    """
+    from .._xorq import get_ibis_module
+
+    one = get_ibis_module(raw_tbl).literal(1)
+    marker = _allocate_local_group_alias("joined_rows", raw_tbl.columns)
+    # ``1 IN (SELECT 1 FROM joined LIMIT 1)``: aggregating the joined rows
+    # instead trips DataFusion's schema check on some cross joins.
+    any_row = tbl.select(**{marker: one}).limit(1)
+    return raw_tbl.filter(one.isin(any_row[marker]))
 
 
-def _partition_by_source(scope: _PreaggScope, plan) -> dict:
-    """Phase 3: partition agg specs by owning source table."""
-    join_op = scope.join_op
-    join_tree_info = scope.join_tree_info
-    merged_base_measures = scope.merged_base_measures
-    # --- 3. Partition agg_specs by source table ---
-    # Partition by the join's per-table roots, not ``all_roots``. When a
-    # wrapper SemanticTableOp from ``SemanticJoin.with_measures()`` /
-    # ``with_dimensions()`` is in the tree, ``all_roots`` collapses to a
-    # single name=None root, so prefixed aggregates would all fall into the
-    # unprefixed bucket and bypass per-grain pre-aggregation.
-    partition_roots = _find_all_root_models(join_op)
-    partitioned = _partition_agg_specs_by_source(dict(plan.agg_specs), partition_roots)
-    # Measures declared on a joined wrapper have unprefixed result names.
-    # Route field-bearing reductions back to their unique owning leaf so
-    # they do not aggregate the fanned-out join. Relation-only reductions
-    # (notably t.count()) remain explicit joined-row-grain measures.
-    wrapper_specs = partitioned.get(None, {})
-    for measure_name, measure_fn in tuple(wrapper_specs.items()):
-        measure_obj = merged_base_measures.get(measure_name)
-        if not isinstance(measure_obj, Measure):
-            continue
-        owner = _infer_join_wrapper_measure_owner(measure_obj, join_tree_info)
-        if owner is None:
-            continue
-        partitioned.setdefault(owner, {})[measure_name] = measure_fn
-        del wrapper_specs[measure_name]
-    if not wrapper_specs:
-        partitioned.pop(None, None)
-    return partitioned
+def _semi_join_null_safe(raw_tbl, key_bridge, keys):
+    """``raw_tbl``'s rows whose ``keys`` match a row of ``key_bridge``, NULL matching NULL.
+
+    Rows without a NULL key match by plain equality, which every backend
+    runs as a hash join; only rows with a NULL key are compared NULL-safely,
+    against the bridge rows that have one. (DataFusion runs a NULL-safe
+    equality as a nested-loop join, and misplans ``identical_to`` on several
+    keys.) The bridge is distinct, so each row matches at most once.
+    """
+    matched = raw_tbl.inner_join(key_bridge, [raw_tbl[k] == key_bridge[k] for k in keys])
+
+    def has_null(t):
+        return functools.reduce(operator.or_, (t[k].isnull() for k in keys))
+
+    raw_nulls = raw_tbl.filter(has_null(raw_tbl))
+    bridge_nulls = key_bridge.filter(has_null(key_bridge))
+    null_matched = raw_nulls.inner_join(
+        bridge_nulls, [null_safe_equal(raw_nulls[k], bridge_nulls[k]) for k in keys]
+    )
+    return matched.select(raw_tbl).union(null_matched.select(raw_nulls))
 
 
 def _preaggregate_sources(
     scope: _PreaggScope,
-    plan,
     partitioned: dict,
     raw_tables: dict,
     filter_owners: list,
     filter_legs: dict,
 ) -> _PreaggAccumulators:
-    """Phase 4: pre-aggregate each source table at its own grain.
-
-    The body is verbatim from the original pipeline; scope fields are
-    unpacked into their historical local names.
-    """
+    """Pre-aggregate each source table at its own grain."""
     join_tree_info = scope.join_tree_info
     filter_fns = scope.filter_fns
     merged_dimensions = scope.merged_dimensions
-    merged_base_measures = scope.merged_base_measures
     group_by_cols = scope.group_by_cols
     join_column_lineage = scope.join_column_lineage
     wrapper_local_dimensions = scope.wrapper_local_dimensions
@@ -449,7 +380,7 @@ def _preaggregate_sources(
     # later dimension-bridge join must restore that identity explicitly.
     _empty_count_measures: set[str] = set()
     # Track COUNT DISTINCT measures deferred past pre-aggregation.
-    # Value: (table_name, short_name, raw_tbl, measure_fn,
+    # Value: (table_name, raw_tbl, measure_fn,
     #         {joined_group_name: materialized_raw_column})
     _deferred_count_distincts: dict[str, tuple] = {}
     # Fan-out-safe totals sources for t.all(...): per table, the
@@ -522,20 +453,24 @@ def _preaggregate_sources(
                     "calls, or restate it against a single table."
                 )
 
-        # Rows of every non-root/right table whose join keys are NULL or
-        # match no left-side row never appear in a LEFT JOIN. Restrict
-        # both join_many and join_one measure legs to actual participants;
-        # otherwise scalar right measures include orphan source rows and
-        # flattened CountStar reductions count unmatched left rows.
-        needs_participation = join_tree_info.table_cardinalities.get(table_name) not in (
-            "root",
-            "cross",
-        ) and bool(measures)
-
-        # Filters not pushed here (cross-table, ambiguous, or owned
-        # by another table) restrict via join keys from the filtered
-        # full joined table, or from the owning table's raw table.
-        if needs_bridge or needs_participation:
+        # A model's measures aggregate only its rows that take part in the
+        # filtered join:
+        # - a right model's rows whose join keys are NULL or match no left
+        #   row never appear in a LEFT JOIN;
+        # - filters not pushed here (cross-table, ambiguous, or owned by
+        #   another model) keep only the rows that survive them;
+        # - a model joined without keys (join_cross) meets every row of the
+        #   other side, so its rows take part exactly when the joined rows
+        #   exist: an empty or filtered-out side removes all of them.
+        # Keyed restrictions go through a join-key bridge from the filtered
+        # joined table, keyless ones through whether that table has a row.
+        # A join_cross nested on the right of a keyed join is not keyless
+        # here: its models need a join key, or their measures raise.
+        keyless = table_name in join_tree_info.keyless_tables
+        needs_participation = join_tree_info.table_cardinalities.get(table_name) != "root" and bool(
+            measures
+        )
+        if needs_bridge or needs_participation or keyless:
             jk = join_tree_info.table_join_keys.get(table_name, set())
             if tbl is not None:
                 shared = _source_join_key_pairs(
@@ -545,22 +480,51 @@ def _preaggregate_sources(
                     tbl.columns,
                     join_column_lineage,
                 )
-                if shared:
+                if shared and (needs_bridge or needs_participation):
                     key_bridge = tbl.select(
                         [tbl[joined].name(raw) for raw, joined in shared]
                     ).distinct()
-                    preds = [raw_tbl[raw] == key_bridge[raw] for raw, _joined in shared]
-                    raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
-                elif needs_participation:
+                    if table_name in join_tree_info.unpadded_tables:
+                        # No LEFT JOIN pads this model, so it keeps its rows
+                        # whose key is NULL: a NULL key on the joined rows is
+                        # one of them.
+                        raw_tbl = _semi_join_null_safe(
+                            raw_tbl, key_bridge, [raw for raw, _joined in shared]
+                        )
+                    else:
+                        # A NULL key on the joined rows was added by a LEFT
+                        # JOIN; this model's NULL-key rows never matched.
+                        preds = [raw_tbl[raw] == key_bridge[raw] for raw, _joined in shared]
+                        raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
+                elif not shared and not keyless:
+                    if table_name in join_tree_info.nested_cross_tables:
+                        raise ValueError(
+                            f"Measures on {table_name!r} cannot be restricted "
+                            "to rows that participate in its join: it is "
+                            "joined by join_cross inside the right side of a "
+                            "keyed join (join_one/join_many), so its rows take "
+                            "part only where that join's key matched, and it "
+                            "has no join key to show which. Join it by a key, "
+                            "or cross join it at the top level of the join."
+                        )
                     raise ValueError(
                         f"Measures on {table_name!r} cannot be restricted "
                         "to rows that participate in its join: no "
                         "join-key column is available on both the raw "
                         "table and the joined table. Computing them on "
                         "the raw table would silently count rows the "
-                        "join can never produce."
+                        "join (or its filters) can never produce."
                     )
+                if keyless:
+                    raw_tbl = _restrict_to_joined_rows(raw_tbl, tbl)
             else:
+                if keyless:
+                    raise ValueError(
+                        f"Measures on {table_name!r} cannot be restricted "
+                        "to rows that participate in its join: it is joined "
+                        "without keys and the full joined table is "
+                        "unavailable (chasm fallback)."
+                    )
                 # Chasm fallback: restrict participation via the raw
                 # keys of root-side tables that share join-key columns.
                 participation_bridged = not needs_participation
@@ -619,7 +583,6 @@ def _preaggregate_sources(
                         preds = [raw_tbl[c] == key_bridge[c] for c in shared]
                         raw_tbl = raw_tbl.inner_join(key_bridge, preds).select(raw_tbl)
 
-        table_measures = _get_field_dict(table_op, "measures")
         table_dims = _get_field_dict(table_op, "dimensions")
         raw_columns = set(raw_tbl.columns)
 
@@ -629,60 +592,54 @@ def _preaggregate_sources(
         _tot_exprs: dict = {}
         _exact_measures_t: dict = {}
         _nested_measures_t: dict = {}
-        for mname, _mfn in measures.items():
-            short = mname.split(".", 1)[1] if "." in mname else mname
-            source_measure = (
-                table_measures.get(short) if "." in mname else merged_base_measures.get(mname)
-            )
-            if isinstance(source_measure, Measure):
-                expr = source_measure(raw_tbl)
-                if isinstance(expr, NestedAccessMarker):
-                    # Nested arrays are a separate aggregation grain, not
-                    # ibis reductions that can be inspected via `.op()`.
-                    # Keep the original source-bound measure for exact
-                    # target-grain compilation after group-key routing.
-                    _nested_measures_t[mname] = source_measure
-                    _tot_exprs[mname] = expr
-                    if expr.operation in {"count", "nunique"}:
-                        _empty_count_measures.add(mname)
-                    continue
-                if _is_count_expr(expr):
-                    _empty_count_measures.add(mname)
-                # Original expression on the filtered raw table: at zero
-                # grain this is fan-out-safe, so it powers t.all(...) totals
+        for mname, source_measure in measures.items():
+            expr = source_measure(raw_tbl)
+            if isinstance(expr, NestedAccessMarker):
+                # Nested arrays are a separate aggregation grain, not
+                # ibis reductions that can be inspected via `.op()`.
+                # Keep the original source-bound measure for exact
+                # target-grain compilation after group-key routing.
+                _nested_measures_t[mname] = source_measure
                 _tot_exprs[mname] = expr
-                # Decompose MEAN into SUM + COUNT for correct re-aggregation
-                if _is_mean_expr(expr):
-                    mean_op = expr.op()
-                    base_col = mean_op.arg.to_expr()
-                    # mean(where=...) must filter both legs, or the
-                    # decomposed mean silently ignores its condition
-                    mean_where = mean_op.where.to_expr() if mean_op.where is not None else None
-                    sum_col = f"_sum__{mname}"
-                    count_col = f"_count__{mname}"
-                    agg_exprs[sum_col] = base_col.sum(where=mean_where)
-                    agg_exprs[count_col] = base_col.count(where=mean_where)
-                    _decomposed_means[mname] = (sum_col, count_col)
-                elif _is_count_distinct_expr(expr):
-                    # COUNT DISTINCT is immune to fan-out — defer past pre-agg
-                    _deferred_count_distincts[mname] = (
-                        table_name,
-                        short,
-                        raw_tbl,
-                        source_measure,
-                        {},
-                    )
+                if expr.operation in {"count", "nunique"}:
+                    _empty_count_measures.add(mname)
+                continue
+            if _is_count_expr(expr):
+                _empty_count_measures.add(mname)
+            # Original expression on the filtered raw table: at zero
+            # grain this is fan-out-safe, so it powers t.all(...) totals
+            _tot_exprs[mname] = expr
+            # Decompose MEAN into SUM + COUNT for correct re-aggregation
+            if _is_mean_expr(expr):
+                mean_op = expr.op()
+                base_col = mean_op.arg.to_expr()
+                # mean(where=...) must filter both legs, or the
+                # decomposed mean silently ignores its condition
+                mean_where = mean_op.where.to_expr() if mean_op.where is not None else None
+                sum_col = f"_sum__{mname}"
+                count_col = f"_count__{mname}"
+                agg_exprs[sum_col] = base_col.sum(where=mean_where)
+                agg_exprs[count_col] = base_col.count(where=mean_where)
+                _decomposed_means[mname] = (sum_col, count_col)
+            elif _is_count_distinct_expr(expr):
+                # COUNT DISTINCT is immune to fan-out — defer past pre-agg
+                _deferred_count_distincts[mname] = (
+                    table_name,
+                    raw_tbl,
+                    source_measure,
+                    {},
+                )
+            else:
+                reagg = _reagg_op_for_expr(expr)
+                if reagg is None and group_by_cols:
+                    # Non-decomposable (median, stddev, compound
+                    # ratio): computed at the exact target grain
+                    # after the grain decision below
+                    _exact_measures_t[mname] = source_measure
                 else:
-                    reagg = _reagg_op_for_expr(expr)
-                    if reagg is None and group_by_cols:
-                        # Non-decomposable (median, stddev, compound
-                        # ratio): computed at the exact target grain
-                        # after the grain decision below
-                        _exact_measures_t[mname] = source_measure
-                    else:
-                        if reagg is not None:
-                            _reagg_ops[mname] = reagg
-                        agg_exprs[mname] = expr
+                    if reagg is not None:
+                        _reagg_ops[mname] = reagg
+                    agg_exprs[mname] = expr
 
         if _tot_exprs:
             _totals_sources[table_name] = (raw_tbl, _tot_exprs)
@@ -849,10 +806,9 @@ def _preaggregate_sources(
             deferred = _deferred_count_distincts.get(mname)
             if deferred is None:
                 continue
-            src_name, short, _old_raw, source_measure, _old_local = deferred
+            src_name, _old_raw, source_measure, _old_local = deferred
             _deferred_count_distincts[mname] = (
                 src_name,
-                short,
                 raw_tbl,
                 source_measure,
                 dict(_local_group_keys),
@@ -1095,7 +1051,6 @@ def _attach_deferred_count_distincts(scope: _PreaggScope, acc: _PreaggAccumulato
     _deferred_count_distincts = acc.deferred_count_distincts
     group_by_cols = scope.group_by_cols
     tbl = scope.tbl
-    join_op = scope.join_op
     join_tree_info = scope.join_tree_info
     # --- 5b. Compute deferred COUNT DISTINCT measures ---
     # COUNT DISTINCT cannot be re-aggregated from per-key partial counts.
@@ -1106,10 +1061,9 @@ def _attach_deferred_count_distincts(scope: _PreaggScope, acc: _PreaggAccumulato
     # ``id``), and can count an unmatched left key as a right-side value.
     if _deferred_count_distincts:
         cd_parts: list = []
-        join_column_lineage, _joined_columns = _build_join_column_lineage(join_op)
+        join_column_lineage = scope.join_column_lineage
         for mname, (
             src_tbl_name,
-            _short,
             src_raw,
             src_fn,
             local_group_keys,
@@ -1211,33 +1165,6 @@ def _apply_calc_phase(scope: _PreaggScope, plan, acc: _PreaggAccumulators, resul
     return result
 
 
-def _project_requested(plan, result):
-    """Phase 7: select exactly the requested columns, loudly if impossible."""
-    # --- 7. Select requested columns ---
-    available = frozenset(result.columns)
-    requested = tuple(
-        dict.fromkeys((*plan.group_by_cols, *plan.requested_measures, *plan.calc_specs.keys()))
-    )
-    missing = [c for c in requested if c not in available]
-    if missing:
-        # Dropping the missing columns would return a result that silently
-        # ignores part of the query (e.g. cross-joined models have no
-        # dimension bridge, so group keys from the other side never get
-        # attached to a pre-aggregated measure leg).
-        raise ValueError(
-            f"Pre-aggregation could not attach requested column(s) {missing} "
-            f"to the result; available columns: {sorted(available)}. "
-            "Grouping a cross-joined model by one side's dimension while "
-            "aggregating the other side's measures is not supported — "
-            "restructure the query (e.g. join on an explicit key, or "
-            "aggregate each side separately and combine)."
-        )
-    if requested:
-        result = result.select([result[c] for c in requested])
-
-    return result
-
-
 def _join_preagg_with_dim_bridge(
     preagg_results,
     plan,
@@ -1281,7 +1208,11 @@ def _join_preagg_with_dim_bridge(
             )
 
         if not pt_grain:
-            return pt
+            # No grain: a model joined without keys, aggregated over its
+            # participating rows. Each of them meets every group of the
+            # joined rows, so every group gets the same value.
+            group_spine = tbl.select([tbl[c] for c in group_by_cols]).distinct()
+            return group_spine.cross_join(pt)
 
         # Build a per-table dim bridge with ONLY this table's grain cols
         bridge_cols = tuple(
@@ -1440,20 +1371,25 @@ def to_untagged_with_preagg(
     op,
     all_roots: list,
     join_op: SemanticJoinOp,
-    join_tree_info: _JoinTreeInfo,
-    filters: list | None = None,
+    owner_plan,
+    filters: list | None,
 ):
     """Pre-aggregate each source table's measures at its own grain, then join.
 
-    This prevents fan-out inflation when ``join_many`` is used.
+    This prevents fan-out inflation when ``join_many`` is used. Each of the
+    owner plan's reductions aggregates its owner's rows; one with no owner
+    aggregates the joined rows.
     """
-    scope = _build_scope(op, all_roots, join_op, join_tree_info, filters)
+    scope = _build_scope(op, all_roots, join_op, filters, owner_plan)
     raw_tables, filter_owners = _resolve_filter_ownership(scope)
     filter_legs = _split_cross_table_legs(scope, raw_tables, filter_owners)
-    plan = _build_plan(scope)
-    partitioned = _partition_by_source(scope, plan)
+    plan = owner_plan.aggregation_plan()
+    partitioned: dict = {}
+    for column, reduction in owner_plan.reductions.items():
+        spec = plan.agg_specs[column] if reduction.owner is None else owner_plan.on_model(column)
+        partitioned.setdefault(reduction.owner, {})[column] = spec
 
-    acc = _preaggregate_sources(scope, plan, partitioned, raw_tables, filter_owners, filter_legs)
+    acc = _preaggregate_sources(scope, partitioned, raw_tables, filter_owners, filter_legs)
 
     # Freeze mutable accumulators
     preagg_results = tuple(acc.preagg_results)
@@ -1462,11 +1398,20 @@ def to_untagged_with_preagg(
     empty_count_measures = tuple(acc.empty_count_measures)
 
     if not preagg_results and not acc.deferred_count_distincts:
-        return _aggregate_joined_fallback(scope, plan)
+        return owner_plan.finish(_aggregate_joined_fallback(scope, plan))
 
     result = _combine_preaggregates(
         scope, plan, preagg_results, decomposed_means, reagg_ops, empty_count_measures
     )
     result = _attach_deferred_count_distincts(scope, acc, result)
     result = _apply_calc_phase(scope, plan, acc, result)
-    return _project_requested(plan, result)
+    # Validate the output before renaming it. A missing dimension means a
+    # source could not be attached at the requested grain.
+    required = (*plan.group_by_cols, *plan.requested_measures, *plan.calc_specs)
+    missing = [name for name in dict.fromkeys(required) if name not in result.columns]
+    if missing:
+        raise ValueError(
+            f"Pre-aggregation could not attach requested column(s) {missing} "
+            f"to the result; available columns: {sorted(result.columns)}."
+        )
+    return owner_plan.finish(result)

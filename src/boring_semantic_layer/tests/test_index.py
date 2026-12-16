@@ -531,6 +531,18 @@ class TestIndexResultOperations:
         weights = result["weight"].tolist()
         assert weights == sorted(weights, reverse=True)
 
+    def test_index_then_filter_then_order_by(self, flights_semantic):
+        """Ordering filtered index results reads the index's columns."""
+        result = (
+            flights_semantic.index("carrier")
+            .filter(lambda t: t.fieldType == "string")
+            .order_by(lambda t: t.weight.desc())
+            .execute()
+        )
+
+        weights = result["weight"].tolist()
+        assert weights and weights == sorted(weights, reverse=True)
+
     def test_index_then_limit(self, airports_semantic):
         """Test limiting index results."""
         result = airports_semantic.index("state").limit(3).execute()
