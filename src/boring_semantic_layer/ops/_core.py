@@ -45,16 +45,18 @@ from ..calc_analyzer import (
     _walk as _walk_calc_expr,
 )
 from ..calc_compiler import (
-    TOTALS_PREFIX,
     TotalsNotAvailableError,
     UnknownMeasureRefError,
     WindowedBaseReductionError,
     _drop_totals_columns,
     _to_op,
     attach_calc_totals,
+    attach_post_agg_totals,
     attach_windowed_totals,
     evaluate_calc_lambda,
+    free_totals_prefix,
     lift_inline_reductions,
+    prepare_totals_specs,
     topological_order_from_deps,
 )
 from ..calc_compiler import (
@@ -508,6 +510,7 @@ def _extract_missing_column_name(exc: Exception) -> str | None:
         r"non-existent column ['\"]([^'\"]+)['\"]",
         r"Column ['\"]([^'\"]+)['\"] is not found",
         r"KeyError: ['\"]([^'\"]+)['\"]",
+        r"['\"]([^'\"]+)['\"] is not a known measure or column",
     )
     for pattern in patterns:
         match = re.search(pattern, message)
@@ -583,6 +586,99 @@ def _mutate_dimensions_with_dependencies(
 
     for dim_name in dimension_names:
         tbl = resolve_one(dim_name, tbl)
+    return tbl
+
+
+def _is_join_table(tbl: Any) -> bool:
+    """True when ``tbl``'s relation contains a join, however the model was built.
+
+    ``as_table()`` flattens a ``SemanticJoin`` into a plain model, so join
+    provenance can't be read from ``_source_join`` alone.
+    """
+    from ..graph_utils import gen_children_of
+
+    join_types = tuple({ibis_ops.JoinChain, xorq_ops.JoinChain})
+    stack, seen = [_to_op(tbl)], set()
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if isinstance(node, join_types):
+            return True
+        stack.extend(gen_children_of(node))
+    return False
+
+
+def _with_derived_dimensions(
+    tbl: ir.Table, dimensions: Mapping[str, Any], measure_names: Iterable[str] = ()
+) -> ir.Table:
+    """Best-effort: add every derived dimension that isn't already a column.
+
+    Measure lambdas may read derived dimensions (``t.revenue.sum()``), so
+    classifying them against the raw table misreads those names as typos.
+    Dimensions that cannot resolve here (e.g. join-based) are skipped, and so
+    is any dimension that would add a column named like a measure, directly
+    or through a dependency: calc scopes resolve columns before measures, so
+    the column would hide the measure.
+    """
+    skip = set(measure_names)
+    for dim_name in dimensions:
+        if dim_name in skip:
+            continue
+        with contextlib.suppress(Exception):
+            enriched = _mutate_dimensions_with_dependencies(
+                tbl, [dim_name], dimensions, overwrite_existing=False
+            )
+            if not skip & (set(enriched.columns) - set(tbl.columns)):
+                tbl = enriched
+    return tbl
+
+
+def _mutate_measure_dimension_deps(
+    tbl: ir.Table,
+    agg_specs: Mapping[str, Callable],
+    dimensions: Mapping[str, Any],
+    calc_specs: Mapping[str, Any] | None = None,
+    known_measures: Iterable[str] = (),
+) -> ir.Table:
+    """Materialize derived dimensions that measure bodies read but ``tbl`` lacks.
+
+    Only group-by keys are materialized up front, so on a single model a
+    measure over a derived dimension (``total_revenue = t.revenue.sum()``)
+    failed whenever the query did not also group by that dimension (#310).
+    Calc measures are probed too: they re-run against ``tbl`` and may hold
+    inline reductions (``t.revenue.sum() / t.all(t.revenue.sum())``).
+
+    Never adds a column named like a measure, directly or through a
+    dependency: calc scopes resolve columns first, so it would hide the
+    measure.
+    """
+    known = frozenset(known_measures) | frozenset(agg_specs) | frozenset(calc_specs or {})
+
+    def probe(spec: Any) -> None:
+        if isinstance(spec, CalcMeasure):
+            evaluate_calc_lambda(spec.expr, tbl, known, priority_measures=spec.prefer_known)
+        else:
+            spec(tbl)
+
+    for spec in {**agg_specs, **(calc_specs or {})}.values():
+        while True:
+            try:
+                probe(spec)
+                break
+            except Exception as exc:
+                missing = _extract_missing_column_name(exc)
+                if missing is None or missing not in dimensions or missing in tbl.columns:
+                    break
+                if missing in known:
+                    break
+                enriched = _mutate_dimensions_with_dependencies(tbl, [missing], dimensions)
+                if missing not in enriched.columns or known & (
+                    set(enriched.columns) - set(tbl.columns)
+                ):
+                    break
+                tbl = enriched
     return tbl
 
 
@@ -1641,10 +1737,18 @@ def _compile_aggregation(
                     base_tbl,
                     totals_virtual_agg_tbl=totals_vt,
                     group_keys=by_cols,
+                    # Every column name the aggregation already uses: a
+                    # lifted name equal to a calc, measure or group key
+                    # would be overwritten by (or overwrite) that column.
+                    reserved_names=(
+                        frozenset(virtual_schema_real)
+                        | frozenset(calc_specs)
+                        | frozenset(agg_specs)
+                    ),
                 )
                 analysis = analyze_calc_expr(
                     new_expr,
-                    known_measures=known_measures,
+                    known_measures=known_measures | frozenset(lifted),
                     base_table_op=base_op,
                     totals_vt_op=_to_op(new_totals_vt),
                 )
@@ -1657,7 +1761,7 @@ def _compile_aggregation(
                         agg_specs[anon_name] = _make_rebindable_reduction_spec(
                             reduction_expr, base_op
                         )
-            except WindowedBaseReductionError:
+            except (WindowedBaseReductionError, TotalsNotAvailableError):
                 # The apply-time fallback re-evaluates the lambda against
                 # the aggregated result, which would silently give the
                 # windowed reduction different (output-grain) semantics —
@@ -1703,24 +1807,36 @@ def _compile_aggregation(
         else:
             regular_specs[name] = fn
 
-    # --- Attach windowed totals to base ------------------------------
-    # When any calc references ``t.all(measure_ref)``, compute that
-    # measure's formula as a window function over the entire base
-    # *before* group_by, then carry it through the per-group aggregation
-    # via ``arbitrary()``. This expresses "ungrouped aggregate alongside
-    # grouped one" as a single-pass query — no cross-join, no
-    # shared-ancestor collapse, compiles to SQL on every backend
-    # supporting window functions. Skipped on the nested-array path:
-    # totals across multiple grains aren't well-defined; we surface a
-    # clear error in the apply loop.
+    # --- Attach totals ----------------------------------------------
+    # When any calc references ``t.all(measure_ref)``:
+    # Ungrouped: the single output row is the grand total, so each total
+    # is the measure itself.
+    # Grouped, Tier 1: Count, CountStar, Min, Max, Any and All base
+    # measures are re-aggregated after GROUP BY via ``OVER ()``;
+    # re-aggregating them cannot cancel, overflow or change type.
+    # Grouped, Tier 2: every other measure (Sum, Mean, Median, Quantile,
+    # CountDistinct, StandardDev, Variance, etc.) computes the window
+    # function over the base before GROUP BY and carries it through via
+    # ``min()`` / ``any()``: re-summing per-group Sum / Mean partials in
+    # another order or type can cancel, overflow or widen the type.
+    # Skipped on the nested-array path: totals across multiple grains
+    # aren't well-defined; we surface a clear error in the apply loop.
     #
     # Calc-of-calc-AllOf (an AllOf-using calc that references a calc,
     # not a base measure — e.g. ``t.all(t.avg_distance)`` where
     # ``avg_distance`` is itself a calc) is handled in two passes:
-    # first transitively expand to the base measures; attach window
-    # totals for those; then post-aggregation derive the calc's totals
+    # first transitively expand to the base measures; attach totals
+    # for those; then post-aggregation derive the calc's totals
     # value via :func:`attach_calc_totals`.
-    totals_arbitrary_specs: dict[str, Callable] = {}
+    totals_carry_specs: dict[str, Callable] = {}
+    tier1_reagg: dict[str, str] = {}
+    ungrouped_totals: list[str] = []
+    # Totals columns sit beside the base columns and the aggregates, and
+    # the result drops every column carrying their prefix, so pick a
+    # prefix none of those names starts with: a user column
+    # ``__bsl_totals__n`` would otherwise be overwritten by the total of
+    # ``n`` and read back as it.
+    totals_prefix = free_totals_prefix([*base_tbl.columns, *agg_specs, *calc_specs, *by_cols])
     if needs_totals and regular_specs and not nested_marker_specs:
         totals_for_base: set[str] = set()
         # Transitive expansion: for AllOf-using calcs, follow calc deps
@@ -1748,15 +1864,26 @@ def _compile_aggregation(
                 elif d in calc_specs:
                     work.append(d)
 
-        if totals_for_base:
-            base_tbl, totals_arbitrary_specs = attach_windowed_totals(
-                base_tbl, regular_specs, totals_for_base, TOTALS_PREFIX
+        if totals_for_base and not by_cols:
+            # Ungrouped: the single output row is the grand total, so each
+            # total is the measure itself. A window carried through
+            # ``GROUP BY`` would turn ``count``'s 0 into NULL when no rows
+            # survive the filters.
+            ungrouped_totals = sorted(totals_for_base)
+        elif totals_for_base:
+            tier1_reagg, tier2_totals = prepare_totals_specs(
+                base_tbl, regular_specs, totals_for_base
             )
+            if tier2_totals:
+                base_tbl, totals_carry_specs = attach_windowed_totals(
+                    base_tbl, regular_specs, tier2_totals, totals_prefix
+                )
+    totals_attached = bool(totals_carry_specs or tier1_reagg or ungrouped_totals)
 
     if not nested_marker_specs:
-        if by_cols or regular_specs or totals_arbitrary_specs:
+        if by_cols or regular_specs or totals_carry_specs:
             agg_exprs = {n: f(base_tbl) for n, f in regular_specs.items()}
-            for tn, tf in totals_arbitrary_specs.items():
+            for tn, tf in totals_carry_specs.items():
                 agg_exprs[tn] = tf(base_tbl)
             if by_cols:
                 real_agg_tbl = base_tbl.group_by([base_tbl[c] for c in by_cols]).aggregate(
@@ -1769,6 +1896,10 @@ def _compile_aggregation(
     else:
         real_agg_tbl = _compile_aggregation_with_nested(
             base_tbl, by_cols, regular_specs, nested_marker_specs
+        )
+    if ungrouped_totals:
+        real_agg_tbl = real_agg_tbl.mutate(
+            **{f"{totals_prefix}{n}": real_agg_tbl[n] for n in ungrouped_totals}
         )
 
     # --- Apply dimension-grain specs ---------------------------------
@@ -1786,14 +1917,24 @@ def _compile_aggregation(
     for name, fn in post_agg_deriv_specs.items():
         real_agg_tbl = real_agg_tbl.mutate(**{name: fn(real_agg_tbl)})
 
+    # --- Attach Tier 1 post-agg OVER () totals -----------------------
+    if tier1_reagg:
+        real_agg_tbl = attach_post_agg_totals(real_agg_tbl, tier1_reagg, totals_prefix)
+
     # --- Derive calc-of-calc totals ----------------------------------
     # If any AllOf-using calc references another calc (transitively),
-    # the windowed-totals pass attached only the base totals. Now that
+    # the base totals pass attached only the base totals. Now that
     # ``real_agg_tbl`` has those base totals as columns, we evaluate
     # each needed calc lambda against the totals columns to derive the
     # calc's totals value (constant across rows).
-    if calc_specs and totals_arbitrary_specs:
-        real_agg_tbl = attach_calc_totals(real_agg_tbl, calc_specs, classifications, TOTALS_PREFIX)
+    if calc_specs and totals_attached:
+        real_agg_tbl = attach_calc_totals(
+            real_agg_tbl,
+            calc_specs,
+            classifications,
+            totals_prefix,
+            lifted_calc_specs=lifted_calc_specs,
+        )
 
     # --- Apply calc measures -----------------------------------------
     if calc_specs:
@@ -1801,7 +1942,7 @@ def _compile_aggregation(
         # columns when totals were attached above. Calc compilation
         # rewrites ``Field(totals_vt, name) → Field(real_agg, "__bsl_totals__<name>")``
         # directly; no separate cross-joined table is needed.
-        real_with_totals = real_agg_tbl if totals_arbitrary_specs else None
+        real_with_totals = real_agg_tbl if totals_attached else None
         cur_known = known_with_keys | frozenset(calc_specs.keys())
 
         ordered = _topological_calc_order(calc_specs, base_tbl, known_measures)
@@ -1897,6 +2038,7 @@ def _compile_aggregation(
                     real_agg_tbl,
                     totals_virtual_agg_tbl=rewritten_totals_vt,
                     real_with_totals=real_agg_tbl,
+                    totals_prefix=totals_prefix,
                 )
                 real_agg_tbl = real_agg_tbl.mutate(**{name: compiled})
                 real_with_totals = real_agg_tbl
@@ -1909,7 +2051,7 @@ def _compile_aggregation(
     # Drop the synthetic ``__bsl_totals__<name>`` columns so the
     # result schema only carries user-requested measures.
     if calc_specs:
-        real_agg_tbl = _drop_totals_columns(real_agg_tbl, TOTALS_PREFIX)
+        real_agg_tbl = _drop_totals_columns(real_agg_tbl, totals_prefix)
 
     if requested_measures is not None:
         select_cols = list(
@@ -2107,6 +2249,43 @@ def _collect_join_tree_info(join_op: SemanticJoinOp) -> _JoinTreeInfo:
     )
 
 
+def _join_predicate_op(on, left_tbl, right_tbl):
+    """Evaluate the join predicate ``on`` over the two tables; return its op."""
+    from ..convert import _Resolver
+
+    predicate = on(_Resolver(left_tbl), _Resolver(right_tbl))
+    _reject_bool_resolution(predicate, on)
+    return predicate.op()
+
+
+def _is_field_equijoin(predicate_op, left_rel, right_rel) -> bool:
+    """Whether a join predicate is a conjunction of direct field equalities.
+
+    Each equality must pair a field of ``left_rel`` with a field of
+    ``right_rel``. Inequalities, OR, casts and other transformed keys can
+    match one row to several, so callers relying on key pairing reject them.
+    """
+
+    def _is_field(node) -> bool:
+        return type(node).__name__ == "Field"
+
+    node_name = type(predicate_op).__name__
+    if node_name == "And":
+        return _is_field_equijoin(predicate_op.left, left_rel, right_rel) and _is_field_equijoin(
+            predicate_op.right, left_rel, right_rel
+        )
+    if node_name != "Equals":
+        return False
+    left_arg, right_arg = predicate_op.left, predicate_op.right
+    if not (_is_field(left_arg) and _is_field(right_arg)):
+        return False
+    left_arg_rel = getattr(left_arg, "rel", None)
+    right_arg_rel = getattr(right_arg, "rel", None)
+    return (left_arg_rel is left_rel and right_arg_rel is right_rel) or (
+        left_arg_rel is right_rel and right_arg_rel is left_rel
+    )
+
+
 def _validate_preaggregation_join_predicates(join_op: SemanticJoinOp) -> None:
     """Require source-preaggregated joins to be plain field equijoins.
 
@@ -2117,27 +2296,6 @@ def _validate_preaggregation_join_predicates(join_op: SemanticJoinOp) -> None:
     accessed column names produces a different row set from the actual join, so
     fail closed until the planner carries the complete predicate expression.
     """
-    from ..convert import _Resolver
-
-    def _is_field(node) -> bool:
-        return type(node).__name__ == "Field"
-
-    def _valid(node, left_rel, right_rel) -> bool:
-        node_name = type(node).__name__
-        if node_name == "And":
-            return _valid(node.left, left_rel, right_rel) and _valid(
-                node.right, left_rel, right_rel
-            )
-        if node_name != "Equals":
-            return False
-        left_arg, right_arg = node.left, node.right
-        if not (_is_field(left_arg) and _is_field(right_arg)):
-            return False
-        left_arg_rel = getattr(left_arg, "rel", None)
-        right_arg_rel = getattr(right_arg, "rel", None)
-        return (left_arg_rel is left_rel and right_arg_rel is right_rel) or (
-            left_arg_rel is right_rel and right_arg_rel is left_rel
-        )
 
     def _walk(node) -> None:
         if not isinstance(node, SemanticJoinOp):
@@ -2163,16 +2321,14 @@ def _validate_preaggregation_join_predicates(join_op: SemanticJoinOp) -> None:
             else _to_untagged(node.right)
         )
         try:
-            predicate = node.on(_Resolver(left_tbl), _Resolver(right_tbl))
-            _reject_bool_resolution(predicate, node.on)
-            predicate_op = predicate.op()
+            predicate_op = _join_predicate_op(node.on, left_tbl, right_tbl)
         except Exception as exc:
             raise ValueError(
                 "Could not validate join predicate for source-aware aggregation. "
                 "Use a conjunction of direct field equalities such as "
                 "`lambda left, right: left.id == right.id`."
             ) from exc
-        if not _valid(predicate_op, _to_op(left_tbl), _to_op(right_tbl)):
+        if not _is_field_equijoin(predicate_op, _to_op(left_tbl), _to_op(right_tbl)):
             raise ValueError(
                 "Source-aware aggregation supports only conjunctions of direct "
                 "field equijoins. Inequality, OR, cast, and transformed join "
@@ -2358,6 +2514,102 @@ def _inline_to_base_op(node, leaf_types, target_tbl=None, guard=0):
     return node.__class__(**dict(zip(node.__argnames__, new_args, strict=False)))
 
 
+def _group_keys_pin_column(left, left_tbl, group_by_keys, column: str) -> bool:
+    """Whether a group key is exactly the column ``column`` of ``left_tbl``.
+
+    ``left`` is the semantic node ``left_tbl`` was built from; only its
+    dimensions (and its raw columns) can name a left-side column, so keys
+    of the table being joined never qualify.
+    """
+    left_roots = _find_all_root_models(left)
+    left_dims = _augment_dimensions_with_raw_columns(
+        _merge_fields_with_prefixing(
+            left_roots, lambda r: _get_field_dict(r, "dimensions"), source=left
+        ),
+        group_by_keys,
+        left_roots,
+        left,
+    )
+    for key in group_by_keys:
+        dim = left_dims.get(key)
+        if dim is None:
+            if key == column and column in left_tbl.columns:
+                return True
+            continue
+        try:
+            if _is_direct_physical_field(dim(left_tbl), left_tbl, column):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _aggregation_needs_table(
+    left_tbl,
+    right_name: str,
+    agg_names: dict,
+    all_roots: list,
+    join_op,
+    group_by_keys: tuple[str, ...],
+) -> bool:
+    """Whether the requested aggregations need table ``right_name``.
+
+    Walks the request transitively: each inline expression, and each
+    measure reached through calc dependencies, must evaluate against
+    ``left_tbl`` alone and must not be a measure of ``right_name``.
+    Returns True whenever independence can't be established, so the
+    caller keeps the right table.
+    """
+    from ..graph_utils import graph_bfs
+
+    prefix = f"{right_name}."
+    merged_base_measures = _get_merged_fields(all_roots, "measures")
+    merged_calc_measures = _get_merged_fields(all_roots, "calc_measures", source=join_op)
+    known = (
+        frozenset(merged_base_measures) | frozenset(merged_calc_measures) | frozenset(group_by_keys)
+    )
+
+    def measure_refs(fn, prefer_known=frozenset()):
+        # Raises when ``fn`` reads a column ``left_tbl`` doesn't have.
+        expr, vt, totals_vt = evaluate_calc_lambda(
+            fn, left_tbl, known, priority_measures=prefer_known
+        )
+        virtual = (_to_op(vt), _to_op(totals_vt))
+        return [
+            n.name
+            for n in _walk_calc_expr(_to_op(expr))
+            if type(n).__name__ == "Field" and any(n.rel is v for v in virtual)
+        ]
+
+    graph = {
+        name: {"deps": dict.fromkeys(cm.depends_on)}
+        for name, cm in merged_calc_measures.items()
+        if isinstance(cm, CalcMeasure)
+    }
+    try:
+        requested: list[str] = []
+        for fn in agg_names.values():
+            fn = _unwrap(fn)
+            ref = _detect_bare_name_lambda(fn)
+            if ref is None:
+                requested.extend(measure_refs(fn))
+            else:
+                requested.append(
+                    _resolve_short_name(ref, merged_base_measures, merged_calc_measures) or ref
+                )
+        for name in graph_bfs(graph, requested):
+            if name.startswith(prefix):
+                return True
+            cm = merged_calc_measures.get(name)
+            if isinstance(cm, CalcMeasure):
+                measure_refs(cm.expr, cm.prefer_known)
+            elif name in merged_base_measures:
+                _make_agg_callable(merged_base_measures[name])(left_tbl)
+    except Exception:
+        return True
+    return False
+
+
 def _find_deferrable_joins(
     join_op,
     group_by_keys: tuple[str, ...],
@@ -2370,12 +2622,112 @@ def _find_deferrable_joins(
 
     A join is deferrable when:
     - cardinality == "one"
+    - The join predicate is a conjunction of direct field equalities
     - Right table has is_entity dims matching the join key
-    - No measures from right table are used in the aggregation
-    - No filters reference the right table's columns
+    - The request groups by the left join key itself
+    - Every requested right-side key is a declared dimension computed
+      from one row of the right table
+    - Nothing the aggregation computes reads the right table, and no
+      measure or requested aggregate is named like a left join key column
+    - No filters reference the right table's columns, and every filter
+      resolves against the left side alone
     """
     filters = filters or []
     deferrable: list[_DeferrableJoin] = []
+    merged_dimensions: dict | None = None
+    output_names: frozenset[str] | None = None
+
+    def _outputs_shadow(columns) -> bool:
+        """Whether an aggregation output could take the name of one of ``columns``.
+
+        Every measure name counts, since a dependency of a requested calc is
+        computed as a column too. Letter case is ignored: backends such as
+        DuckDB resolve quoted names regardless of case.
+        """
+        nonlocal output_names
+        if output_names is None:
+            output_names = frozenset(
+                name.casefold()
+                for name in (
+                    *agg_names,
+                    *_get_merged_fields(all_roots, "measures"),
+                    *_get_merged_fields(all_roots, "calc_measures", source=join_op),
+                )
+            )
+        return any(c.casefold() in output_names for c in columns)
+
+    def _filters_resolve_on(tbl) -> bool:
+        """Whether every filter resolves against ``tbl`` as the deferred compiler applies it."""
+        nonlocal merged_dimensions
+        if not filters:
+            return True
+        from ..convert import _Resolver
+
+        if merged_dimensions is None:
+            merged_dimensions = _augment_dimensions_with_raw_columns(
+                _get_merged_fields(all_roots, "dimensions", source=join_op),
+                group_by_keys,
+                all_roots,
+                join_op,
+            )
+        try:
+            for pred in filters:
+                _resolve_expr(_unwrap(pred), _Resolver(tbl, merged_dimensions))
+        except Exception:
+            return False
+        return True
+
+    def _is_row_wise_dimension(dims, name: str, tbl) -> bool:
+        """Whether ``name`` is a declared dimension computed from one row of ``tbl``.
+
+        It may read only ``tbl``'s columns, with no reduction, window,
+        analytic function or subquery: such a value depends on the matched
+        row alone, so it is the same computed on the joined rows or after
+        joining ``tbl`` onto the aggregated rows.
+        """
+        dim = dims.get(name)
+        if dim is None:
+            return False
+        try:
+            tbl_op = _to_op(tbl)
+            relation_types = tuple(
+                t for t in (Relation, getattr(xorq_ops.relations, "Relation", None)) if t
+            )
+            # ``lag()`` or ``row_number()`` is a bare analytic op until a
+            # projection wraps it in a window.
+            analytic_types = tuple(
+                t for t in (ibis_ops.Analytic, getattr(xorq_ops, "Analytic", None)) if t
+            )
+            # ``unnest()`` adds rows, and a volatile value (``ibis.random()``,
+            # or a scalar UDF, whose volatility ibis cannot know) differs per
+            # row: computed once per aggregated key, either changes the groups.
+            not_row_wise_types = tuple(
+                t
+                for mod in (ibis_ops, xorq_ops)
+                for t in (
+                    getattr(mod, "Unnest", None),
+                    getattr(mod, "Impure", None),
+                    getattr(getattr(mod, "udf", None), "ScalarUDF", None),
+                    getattr(mod, "ElementWiseVectorizedUDF", None),
+                )
+                if t
+            )
+            for node in _walk_calc_expr(_to_op(dim(tbl))):
+                if (
+                    _is_reduction(node)
+                    or _is_window(node)
+                    or isinstance(node, analytic_types + not_row_wise_types)
+                ):
+                    return False
+                # The walk skips relations, so check each one a node reads.
+                if any(
+                    isinstance(arg, relation_types) and arg is not tbl_op
+                    for arg in getattr(node, "__args__", ())
+                ):
+                    return False
+            return True
+        except Exception:
+            return False
 
     def _filter_references_table(table_name, table_op):
         """Check if any filter predicate references columns from this table."""
@@ -2429,11 +2781,6 @@ def _find_deferrable_joins(
         if not entity_dims:
             return
 
-        # Check: no measures from right table are used in aggregation
-        for agg_name in agg_names:
-            if agg_name.startswith(f"{right_name}."):
-                return  # Right table has measures in agg → can't defer
-
         # Get join keys for the right table
         right_join_keys = join_tree_info.table_join_keys.get(right_name, set())
         if not right_join_keys:
@@ -2451,11 +2798,34 @@ def _find_deferrable_joins(
                 else _to_untagged(node.left)
             )
             right_tbl = _to_untagged(right)
+            # Deferral joins the dimension row onto one aggregated row per
+            # left key; a predicate that can match several right rows (an
+            # inequality, a transformed key) would fan out after the totals
+            # were taken.
+            if not _is_field_equijoin(
+                _join_predicate_op(node.on, left_tbl, right_tbl),
+                _to_op(left_tbl),
+                _to_op(right_tbl),
+            ):
+                return
             join_keys_result = _extract_join_key_columns(node.on, left_tbl, right_tbl)
             if not join_keys_result.is_success():
                 return
             left_cols = tuple(sorted(join_keys_result.left_columns))
         except Exception:
+            return
+
+        # Check: deferral groups by the raw left join key and joins the right
+        # table on it after aggregating, so an aggregation output named like
+        # that column would replace it and the join would match on the
+        # aggregated values.
+        if _outputs_shadow(left_cols):
+            return
+
+        # Check: deferral filters the left rows before the right table is
+        # joined back, so each filter must resolve against the left side
+        # alone. One that also reads the right table can't be applied.
+        if not _filters_resolve_on(left_tbl):
             return
 
         # Identify which group-by dimensions from the right table will be deferred
@@ -2465,23 +2835,35 @@ def _find_deferrable_joins(
         if not deferred_dims:
             return
 
-        # Deferral attaches dim labels to entity-grain rows WITHOUT
-        # re-aggregating, so it is only sound when the requested group keys
-        # already pin the entity grain. Grouping by a coarser attribute
-        # alone (e.g. customers.region) must go through the pre-agg path,
-        # which re-groups correctly; deferring it returns one row per
-        # entity with duplicated dim values.
-        left_key_names = frozenset(left_cols)
+        # The deferred compiler computes each right key on the rows of its
+        # LEFT JOIN, as the joined rows would (``label.fill_null("unknown")``
+        # reads NULL for an unmatched key). That holds only for a dimension
+        # computed from the matched row alone: one that reads the whole
+        # column (``budget / budget.sum()``, a window) would read the
+        # aggregated rows instead. An undeclared raw column has no dimension
+        # to compute, so it takes the standard path too.
+        if not all(
+            _is_row_wise_dimension(right_dims, k.split(".", 1)[1], right_tbl) for k in deferred_dims
+        ):
+            return
 
-        def _key_covers_entity(entity_name):
-            candidates = {entity_name, f"{right_name}.{entity_name}"}
-            for k in group_by_keys:
-                short = k.split(".", 1)[-1]
-                if k in candidates or short == entity_name or short in left_key_names:
-                    return True
-            return False
+        # Deferral groups the left side by its join key and attaches the
+        # dimension row afterwards, WITHOUT re-aggregating. That equals
+        # grouping the joined rows only when the request groups by the left
+        # join key itself. Grouping by a coarser attribute (e.g.
+        # customers.region) would return one row per key with duplicated
+        # labels; grouping by the right table's key would keep unmatched
+        # keys apart where the join merges them into one NULL group.
+        if not all(
+            _group_keys_pin_column(node.left, left_tbl, group_by_keys, c) for c in left_cols
+        ):
+            return
 
-        if not all(_key_covers_entity(e) for e in entity_dims):
+        # Check: deferral drops the right table before aggregating, so
+        # nothing the aggregation computes may read it.
+        if _aggregation_needs_table(
+            left_tbl, right_name, agg_names, all_roots, join_op, group_by_keys
+        ):
             return
 
         deferrable.append(
@@ -3396,6 +3778,15 @@ class SemanticAggregateOp(Relation):
             merged_calc_measures=merged_calc_measures,
             tbl=tbl,
         )
+        if not is_post_agg and join_op is None and not _is_join_table(tbl):
+            # Joined models keep their existing resolution; see #310.
+            tbl = _mutate_measure_dimension_deps(
+                tbl,
+                plan.agg_specs,
+                merged_dimensions,
+                calc_specs=plan.calc_specs,
+                known_measures=(*merged_base_measures, *merged_calc_measures),
+            )
 
         return _compile_aggregation(
             tbl,
@@ -4437,19 +4828,90 @@ def _get_field_type_str(field_type: Any) -> str:
     )
 
 
-def _get_weight_expr(
-    base_tbl: Any,
+def _allocate_index_value_alias(base_tbl: Any) -> str:
+    """Return a collision-free column alias for index() fragment values."""
+    occupied = frozenset(getattr(base_tbl, "columns", ()))
+    preferred = "__bsl_index_value"
+    candidate = preferred
+    suffix = 2
+    while candidate in occupied:
+        candidate = f"{preferred}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _get_weight_measure(
     by_measure: str | None,
     all_roots: list,
-    is_string: bool,
-) -> Any:
-    from .._xorq import api as xo
+    source: Relation | None = None,
+) -> Callable[..., tuple[Any, Any]]:
+    """Return ``weigh(tbl, *keep) -> (scope, weight)`` for index() weights.
 
-    if not by_measure:
-        return xo._.count()
+    ``weight`` is the ``by`` measure, or a row count, bound to ``scope``: the
+    table to aggregate in place of ``tbl``, keeping its ``keep`` columns.
+    """
+    merged_measures = _get_merged_fields(all_roots, "measures") if by_measure else {}
+    if by_measure not in merged_measures:
+        return lambda tbl, *keep: (tbl, tbl.count())
 
-    merged_measures = _get_merged_fields(all_roots, "measures")
-    return merged_measures[by_measure](base_tbl) if by_measure in merged_measures else xo._.count()
+    measure = merged_measures[by_measure]
+    columns = _weight_measure_columns(by_measure, all_roots, source)
+
+    def bind(scope, keep):
+        # The measure must not see the ``keep`` columns (a measure may read
+        # ``t.columns``): evaluate it without them, then rebind to ``scope``.
+        if not keep:
+            return measure(scope)
+        view = scope.drop(*keep)
+        return measure(view).op().replace({view.op(): scope.op()}).to_expr()
+
+    if all(joined == name for name, joined in columns.items()):
+        return lambda tbl, *keep: (tbl, bind(tbl, keep))
+
+    # A joined measure reads its owning root's columns, which the flattened
+    # join may have suffixed (``cost`` -> ``cost_right``). Evaluate the whole
+    # measure on those columns under their original names: a renaming proxy
+    # redirects ``t.cost`` but not the table a nested predicate such as
+    # ``t.count(where=lambda r: r.cost > 50)`` receives.
+    def weigh(tbl, *keep):
+        scope = tbl.select(
+            *keep,
+            **{name: tbl[joined] for name, joined in columns.items() if joined in tbl.columns},
+        )
+        return scope, bind(scope, keep)
+
+    return weigh
+
+
+def _weight_measure_columns(
+    by_measure: str,
+    all_roots: Sequence[Any],
+    source: Relation | None,
+) -> dict[str, str]:
+    """Map the columns ``by_measure`` was defined on to ``source``'s flattened names."""
+    if source is None:
+        return {}
+    lineage = _build_join_column_lineage(source)[0]
+    if "." in by_measure:
+        return lineage.get(by_measure.split(".", 1)[0], {})
+    # An unprefixed measure of a wrapped join (``a.join_one(b).with_measures``)
+    # reads that join's flattened columns, which an outer join may rename again.
+    # Unprefixed measures merge last-definition-wins, so map the last owner's.
+    owner = next(
+        (r for r in reversed(all_roots) if not r.name and by_measure in r.get_measures()),
+        None,
+    )
+    source_join = getattr(owner, "_source_join", None)
+    if source_join is None:
+        return {}
+    defined_on = {
+        name: lineage.get(table, {}).get(column)
+        for table, names in _build_join_column_lineage(source_join)[0].items()
+        for column, name in names.items()
+    }
+    if all(defined_on.get(c) for c in owner.table.columns):
+        return {c: defined_on[c] for c in owner.table.columns}
+    return {}
 
 
 def _build_string_index_fragment(
@@ -4458,20 +4920,20 @@ def _build_string_index_fragment(
     field_name: str,
     field_path: str,
     type_str: str,
-    weight_expr: Any,
+    weigh: Callable[..., tuple[Any, Any]],
 ) -> Any:
-    from .._xorq import api as xo
+    from .._xorq import get_ibis_module
 
-    return (
-        base_tbl.group_by(field_expr.name("value"))
-        .aggregate(weight=weight_expr)
-        .select(
-            fieldName=xo.literal(field_name.split(".")[-1]),
-            fieldPath=xo.literal(field_path),
-            fieldType=xo.literal(type_str),
-            fieldValue=xo._["value"].cast("string"),
-            weight=xo._["weight"],
-        )
+    val_col = _allocate_index_value_alias(base_tbl)
+    scope, weight = weigh(base_tbl.mutate(**{val_col: field_expr}), val_col)
+    aggregated = scope.group_by(val_col).aggregate(weight=weight)
+    ibis_mod = get_ibis_module(aggregated)
+    return aggregated.select(
+        fieldName=ibis_mod.literal(field_name.split(".")[-1]),
+        fieldPath=ibis_mod.literal(field_path),
+        fieldType=ibis_mod.literal(type_str),
+        fieldValue=aggregated[val_col].cast("string"),
+        weight=aggregated["weight"],
     )
 
 
@@ -4481,25 +4943,27 @@ def _build_numeric_index_fragment(
     field_name: str,
     field_path: str,
     type_str: str,
-    weight_expr: Any,
+    weigh: Callable[..., tuple[Any, Any]],
 ) -> Any:
-    from .._xorq import api as xo
+    from .._xorq import get_ibis_module
 
-    return (
-        base_tbl.select(field_expr.name("value"))
-        .filter(xo._["value"].notnull())
-        .aggregate(
-            min_val=xo._["value"].min(),
-            max_val=xo._["value"].max(),
-            weight=weight_expr,
-        )
-        .select(
-            fieldName=xo.literal(field_name.split(".")[-1]),
-            fieldPath=xo.literal(field_path),
-            fieldType=xo.literal(type_str),
-            fieldValue=(xo._["min_val"].cast("string") + " to " + xo._["max_val"].cast("string")),
-            weight=xo._["weight"],
-        )
+    val_col = _allocate_index_value_alias(base_tbl)
+    values = base_tbl.mutate(**{val_col: field_expr}).filter(lambda t, _c=val_col: t[_c].notnull())
+    scope, weight = weigh(values, val_col)
+    aggregated = scope.aggregate(
+        min_val=scope[val_col].min(),
+        max_val=scope[val_col].max(),
+        weight=weight,
+    )
+    ibis_mod = get_ibis_module(aggregated)
+    return aggregated.select(
+        fieldName=ibis_mod.literal(field_name.split(".")[-1]),
+        fieldPath=ibis_mod.literal(field_path),
+        fieldType=ibis_mod.literal(type_str),
+        fieldValue=(
+            aggregated["min_val"].cast("string") + " to " + aggregated["max_val"].cast("string")
+        ),
+        weight=aggregated["weight"],
     )
 
 
@@ -4538,18 +5002,10 @@ def _get_fields_to_index(
     merged_dimensions: dict,
     base_tbl: ir.Table,
 ) -> tuple[str, ...]:
-    if selector is None:
-        selector = s.all()
-
+    # Only ``None`` selects every field (``_resolve_selector`` expands it to all
+    # columns); an explicitly empty selection indexes nothing.
     raw_fields = _resolve_selector(selector, base_tbl, known_fields=merged_dimensions.keys())
-
-    if not raw_fields:
-        result = list(merged_dimensions.keys())
-        result.extend(col for col in base_tbl.columns if col not in result)
-    else:
-        result = [col for col in raw_fields if col in merged_dimensions or col in base_tbl.columns]
-
-    return result
+    return [col for col in raw_fields if col in merged_dimensions or col in base_tbl.columns]
 
 
 class SemanticIndexOp(Relation):
@@ -4596,27 +5052,34 @@ class SemanticIndexOp(Relation):
 
     @property
     def values(self) -> FrozenOrderedDict[str, Any]:
-        from .._xorq import api as xo
+        from .._xorq import ibis as _xibis
 
         return FrozenOrderedDict(
             {
-                "fieldName": xo.literal("").op(),
-                "fieldPath": xo.literal("").op(),
-                "fieldType": xo.literal("").op(),
-                "fieldValue": xo.literal("").op(),
-                "weight": xo.literal(0).op(),
+                "fieldName": _xibis.literal("").op(),
+                "fieldPath": _xibis.literal("").op(),
+                "fieldType": _xibis.literal("").op(),
+                "fieldValue": _xibis.literal("").op(),
+                "weight": _xibis.literal(None, type=str(self.schema["weight"])).op(),
             },
         )
 
     @property
     def schema(self) -> Schema:
+        # Row counts are int64; a ``by`` measure keeps its own dtype (e.g. a
+        # mean is float64). str(): an xorq-backed source has xorq dtypes.
+        weight_dtype = "int64"
+        if self.by is not None:
+            all_roots = _find_all_root_models(self.source)
+            weigh = _get_weight_measure(self.by, all_roots, self.source)
+            weight_dtype = str(weigh(_to_untagged(self.source))[1].type())
         return Schema(
             {
                 "fieldName": "string",
                 "fieldPath": "string",
                 "fieldType": "string",
                 "fieldValue": "string",
-                "weight": "int64",
+                "weight": weight_dtype,
             },
         )
 
@@ -4642,19 +5105,22 @@ class SemanticIndexOp(Relation):
             merged_dimensions,
             base_tbl,
         )
+        weigh = _get_weight_measure(self.by, all_roots, self.source)
 
         if not fields_to_index:
-            from .._xorq import api as xo
+            from .._xorq import get_ibis_module
 
-            return xo.memtable(
-                {
-                    "fieldName": [],
-                    "fieldPath": [],
-                    "fieldType": [],
-                    "fieldValue": [],
-                    "weight": [],
-                },
-            )
+            # Typed NULLs over no rows: a memtable of untyped empty lists
+            # cannot be converted to e.g. a decimal weight column.
+            ibis_mod = get_ibis_module(base_tbl)
+            text = ibis_mod.literal(None, type="string")
+            return base_tbl.select(
+                fieldName=text,
+                fieldPath=text,
+                fieldType=text,
+                fieldValue=text,
+                weight=ibis_mod.literal(None, type=weigh(base_tbl)[1].type()),
+            ).limit(0)
 
         def build_fragment(field_name: str) -> Any:
             field_expr = (
@@ -4664,31 +5130,22 @@ class SemanticIndexOp(Relation):
             )
             field_type = field_expr.type()
             type_str = _get_field_type_str(field_type)
-            weight_expr = _get_weight_expr(
+            if field_type.is_string() or not field_type.is_numeric():
+                return _build_string_index_fragment(
+                    base_tbl,
+                    field_expr,
+                    field_name,
+                    field_name,
+                    type_str,
+                    weigh,
+                )
+            return _build_numeric_index_fragment(
                 base_tbl,
-                self.by,
-                all_roots,
-                field_type.is_string(),
-            )
-
-            return (
-                _build_string_index_fragment(
-                    base_tbl,
-                    field_expr,
-                    field_name,
-                    field_name,
-                    type_str,
-                    weight_expr,
-                )
-                if field_type.is_string() or not field_type.is_numeric()
-                else _build_numeric_index_fragment(
-                    base_tbl,
-                    field_expr,
-                    field_name,
-                    field_name,
-                    type_str,
-                    weight_expr,
-                )
+                field_expr,
+                field_name,
+                field_name,
+                type_str,
+                weigh,
             )
 
         fragments = [build_fragment(f) for f in fields_to_index]

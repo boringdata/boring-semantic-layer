@@ -98,38 +98,41 @@ def test_integer_measure_over_integer_total_is_a_ratio(model):
     assert _shares(model.with_measures(share=lambda t: t.total / t.all(t.total))) == SUM_SHARE
 
 
-def test_integer_ratio_via_aggregate_mutate_is_a_ratio(model):
-    """The inline spelling must match the declared one for integer measures.
+@pytest.mark.parametrize(
+    ("measure", "expected"),
+    [("total", SUM_SHARE), ("n", {"A": 3 / 4, "B": 1 / 4}), ("twice", SUM_SHARE)],
+)
+def test_inline_integer_share(model, measure, expected):
+    # SUM, COUNT and calculated totals take different paths through the planner.
+    df = (
+        model.with_measures(n=lambda t: t.count(), twice=lambda t: t.total * 2)
+        .group_by("carrier")
+        .aggregate(measure)
+        .mutate(share=lambda t: t[measure] / t.all(t[measure]))
+        .execute()
+    )
+    assert dict(zip(df.carrier, df.share, strict=True)) == pytest.approx(expected)
 
-    ``agg.mutate(share=t.total / t.all(t.total))`` routes ``t.all`` through
-    ``attach_windowed_totals``, whose ``__bsl_totals__`` column stayed int64
-    — so on engines that integer-divide (xorq's DataFusion) every share came
-    back 0.0 while the identical calc-measure spelling was correct. The
-    totals column is now cast to float64 at creation, same policy as
-    ``MeasureScope.all``.
-    """
+
+def test_inline_floor_division_stays_integral(model):
     df = (
         model.group_by("carrier")
         .aggregate("total")
-        .mutate(share=lambda t: t.total / t.all(t.total))
+        .mutate(ratio=lambda t: t.total // t.all(t.total))
         .execute()
     )
-    got = {k: pytest.approx(float(v)) for k, v in zip(df["carrier"], df["share"], strict=True)}
-    assert got == SUM_SHARE
+    assert df.ratio.tolist() == [0, 0]
 
-    # Count measures ride the same lift.
-    counted = (
-        model.with_measures(n=lambda t: t.count())
-        .group_by("carrier")
-        .aggregate("n")
-        .mutate(share=lambda t: t.n / t.all(t.n))
-        .execute()
+
+def test_integer_total_outside_division_stays_exact():
+    large = 2**53 + 1
+    model = (
+        to_semantic_table(ibis.memtable({"g": ["A", "B"], "v": [large, 0]}), "data")
+        .with_dimensions(g=lambda t: t.g)
+        .with_measures(total=lambda t: t.v.sum())
     )
-    got = {
-        k: pytest.approx(float(v))
-        for k, v in zip(counted["carrier"], counted["share"], strict=True)
-    }
-    assert got == {"A": 3 / 4, "B": 1 / 4}
+    df = model.group_by("g").aggregate("total").mutate(grand=lambda t: t.all(t.total)).execute()
+    assert df.grand.tolist() == [large, large]
 
 
 def test_percent_of_total_is_order_independent():
@@ -174,19 +177,6 @@ def test_chain_mutate_after_order_by_is_refused(model):
             .order_by("carrier")
             .mutate(share=lambda t: t.total / t.all(t.total))
         )
-    # The surviving spellings agree with each other — including on the
-    # memtable → canonical-backend path, where the integer totals column
-    # used to integer-divide to 0.0 before attach_windowed_totals gained
-    # the float64 cast.
-    assert _shares(model.with_measures(share=lambda t: t.total / t.all(t.total))) == SUM_SHARE
-    df = (
-        model.group_by("carrier")
-        .aggregate("total")
-        .mutate(share=lambda t: t.total / t.all(t.total))
-        .execute()
-    )
-    got = {k: pytest.approx(float(v)) for k, v in zip(df["carrier"], df["share"], strict=True)}
-    assert got == SUM_SHARE
 
 
 def test_chain_mutate_total_of_a_mean_measure_is_refused(model):

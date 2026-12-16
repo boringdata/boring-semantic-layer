@@ -168,13 +168,21 @@ def _create_connection_from_config(config: dict) -> BaseBackend:
     parquet_tables = config.pop("tables", None)
 
     if HAS_XORQ:
-        # Try xorq first (handles env var substitution automatically)
+        # Try xorq first (handles env var substitution automatically).
+        # When xorq rejects the backend, either when the profile is built
+        # (ValueError, e.g. BigQuery) or through one of its own assertions
+        # (AssertionError, see #217), fall back to plain ibis. Any other
+        # error from get_con() (bad options, failed connection) propagates.
         try:
             kwargs_tuple = tuple(sorted((k, v) for k, v in config.items() if k != "type"))
             xorq_profile = XorqProfile(con_name=conn_type, kwargs_tuple=kwargs_tuple)
-            connection = xorq_profile.get_con()
-        except AssertionError:
+        except (AssertionError, ValueError):
             connection = _connect_plain_ibis(ibis, config, conn_type)
+        else:
+            try:
+                connection = xorq_profile.get_con()
+            except AssertionError:
+                connection = _connect_plain_ibis(ibis, config, conn_type)
     else:
         connection = _connect_plain_ibis(ibis, config, conn_type)
 
