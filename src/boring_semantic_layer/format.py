@@ -26,6 +26,7 @@ def _format_semantic_table(op: SemanticTableOp, **kwargs):
     dims = object.__getattribute__(op, "dimensions")
     measures = object.__getattribute__(op, "measures")
     calc_measures = object.__getattribute__(op, "calc_measures")
+    views = object.__getattribute__(op, "views")
     name = object.__getattribute__(op, "name")
 
     name_part = f": {name}" if name else ""
@@ -47,6 +48,10 @@ def _format_semantic_table(op: SemanticTableOp, **kwargs):
                 lines.append(f"  {meas_name} [calc]")
             else:
                 lines.append(f"  {meas_name} [measure]")
+
+    if views:
+        for view_name in views:
+            lines.append(f"  {view_name} [view]")
 
     return "\n".join(lines)
 

@@ -338,9 +338,11 @@ def _get_field_dict(root: Any, field_type: str) -> dict:
         "dimensions": "get_dimensions",
         "measures": "get_measures",
         "calc_measures": "get_calculated_measures",
+        "views": "get_views",
     }
     method_name = method_map[field_type]
-    return dict(getattr(root, method_name)())
+    getter = getattr(root, method_name, None)
+    return dict(getter()) if getter is not None else {}
 
 
 def _get_merged_fields(
@@ -1013,6 +1015,7 @@ def _build_json_definition(
     calc_meas_dict: Mapping[str, CalcMeasure] | None = None,
     name: str | None = None,
     description: str | None = None,
+    views_dict: Mapping[str, Any] | None = None,
 ) -> dict:
     calc_meas_dict = dict(calc_meas_dict or {})
     result = {
@@ -1033,6 +1036,8 @@ def _build_json_definition(
     }
     if description is not None:
         result["description"] = description
+    if views_dict:
+        result["views"] = {n: spec.to_json() for n, spec in views_dict.items()}
     return result
 
 
@@ -1058,6 +1063,8 @@ class SemanticTableOp(Relation):
     # output, as_table() over an aggregate) rather than a raw source table.
     # Result models may be sunk to output; definition models may not.
     _materialized_result: bool = False
+    # Last, so the fields before it keep their positions.
+    views: FrozenDict[str, Any] = FrozenDict()
 
     def __init__(
         self,
@@ -1069,6 +1076,8 @@ class SemanticTableOp(Relation):
         description: str | None = None,
         _source_join: Any = None,
         _materialized_result: bool = False,
+        *,
+        views: Mapping[str, Any] | FrozenDict[str, Any] | None = None,
     ) -> None:
         # Accept both regular ibis and xorq tables without conversion
         # This allows using regular ibis by default, xorq only when provided
@@ -1085,6 +1094,7 @@ class SemanticTableOp(Relation):
             description=description,
             _source_join=_source_join,
             _materialized_result=_materialized_result,
+            views=views if isinstance(views, FrozenDict) else FrozenDict(views or {}),
         )
 
     def __repr__(self) -> str:
@@ -1134,6 +1144,7 @@ class SemanticTableOp(Relation):
             self.get_calculated_measures(),
             self.name,
             self.description,
+            views_dict=self.get_views(),
         )
 
     @property
@@ -1159,6 +1170,10 @@ class SemanticTableOp(Relation):
     def get_calculated_measures(self) -> Mapping[str, Any]:
         """Get dictionary of calculated measures with metadata."""
         return self.calc_measures
+
+    def get_views(self) -> Mapping[str, Any]:
+        """Get dictionary of named semantic views."""
+        return object.__getattribute__(self, "views")
 
     def get_graph(self) -> dict[str, dict[str, Any]]:
         from ..graph_utils import build_dependency_graph
@@ -1189,6 +1204,9 @@ class SemanticTableOp(Relation):
             base_meas = object.__getattribute__(self, "measures")
             calc_meas = object.__getattribute__(self, "calc_measures")
             return tuple(base_meas.keys()) + tuple(calc_meas.keys())
+        if name == "views":
+            views = object.__getattribute__(self, "views")
+            return tuple(views.keys())
 
         # Default behavior for everything else
         return object.__getattribute__(self, name)
@@ -1227,6 +1245,11 @@ class _SourcePassThroughOp:
     def get_calculated_measures(self) -> Mapping[str, Any]:
         """Get dictionary of calculated measures from source."""
         return self.source.get_calculated_measures()
+
+    def get_views(self) -> Mapping[str, Any]:
+        """Get dictionary of semantic views from source."""
+        getter = getattr(self.source, "get_views", None)
+        return getter() if getter is not None else {}
 
 
 class SemanticFilterOp(_SourcePassThroughOp, Relation):
@@ -3984,6 +4007,20 @@ class SemanticJoinOp(Relation):
             source=self,
         )
 
+    def get_views(self) -> Mapping[str, Any]:
+        """Get dictionary of semantic views with metadata."""
+        all_roots = _find_all_root_models(self)
+        return _merge_fields_with_prefixing(
+            all_roots,
+            lambda r: _get_field_dict(r, "views"),
+            source=self,
+        )
+
+    @property
+    def views(self) -> tuple[str, ...]:
+        """Get tuple of view names."""
+        return tuple(self.get_views().keys())
+
     @property
     def dimensions(self) -> tuple[str, ...]:
         """Get tuple of dimension names."""
@@ -4019,6 +4056,7 @@ class SemanticJoinOp(Relation):
             self.get_measures(),
             self.get_calculated_measures(),
             None,
+            views_dict=self.get_views(),
         )
 
     @property
@@ -5724,9 +5762,15 @@ def _merge_fields_with_prefixing(
                     )
                 elif isinstance(field_value, CalcMeasure):
                     field_value = _qualify_calc_measure_for_root(field_value, root)
+                elif hasattr(field_value, "_with_prefix"):
+                    field_value = field_value._with_prefix(root_name)
 
                 merged_fields[prefixed_name] = field_value
             else:
+                if hasattr(field_value, "_with_prefix"):
+                    # A view of a model without a name has nothing to be
+                    # re-scoped to: mark it so binding it on the join raises.
+                    field_value = field_value._with_prefix(None)
                 merged_fields[field_name] = field_value
 
     return FrozenDict(merged_fields)

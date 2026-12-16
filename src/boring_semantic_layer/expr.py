@@ -16,7 +16,7 @@ from ._xorq import (
     GroupedTable,
     Table,
 )
-from .errors import QueryError
+from .errors import QueryError, UnknownFieldError, format_suggestions
 from .measure_scope import MeasureScope
 from .ops import (
     Dimension,
@@ -117,7 +117,6 @@ _BLOCKED_IBIS_METHODS = [
     "union",
     "unpack",
     "value_counts",
-    "view",
     "visualize",
     "window_by",
 ]
@@ -237,6 +236,46 @@ class SemanticTable(ir.Table):
     def description(self) -> str | None:
         """The semantic model's description, or None."""
         return getattr(self.op(), "description", None)
+
+    def _from_op(self, op) -> SemanticTable:
+        """Wrap a semantic relation op in its expression class."""
+        return _wrap_semantic_op(op)
+
+    def get_views(self) -> Mapping[str, Any]:
+        """Get dictionary of named views on this semantic table.
+
+        There is no ``.views`` property: it would shadow a column or
+        dimension named ``views`` (``t.views``).
+        """
+        op = self.op()
+        getter = getattr(op, "get_views", None)
+        return getter() if getter is not None else {}
+
+    def view(self, name: str):
+        """Return a BoundSemanticView for the named view."""
+        from .views import BoundSemanticView
+
+        views_map = self.get_views()
+        if name not in views_map:
+            available = sorted(views_map.keys())
+            hint = format_suggestions(name, available)
+            raise UnknownFieldError(f"Unknown view {name!r}. Declared views: {available}.{hint}")
+        return BoundSemanticView(source=self, name=name, spec=views_map[name])
+
+    def to_create_view_sql(
+        self,
+        view_name: str,
+        *,
+        sql_name: str | None = None,
+        dialect: str | None = None,
+        or_replace: bool = False,
+    ) -> str:
+        """Render a CREATE VIEW DDL statement for a named semantic view."""
+        return self.view(view_name).to_create_view_sql(
+            sql_name=sql_name,
+            dialect=dialect,
+            or_replace=or_replace,
+        )
 
     def get_graph(self):
         """Get the dependency graph for this semantic table.
@@ -558,6 +597,30 @@ class SemanticTable(ir.Table):
         return self.to_untagged().to_sql(**kwargs)
 
 
+def _wrap_semantic_op(op) -> SemanticTable:
+    """Wrap an existing semantic op in the expression class that builds it.
+
+    The expression constructors build a new op from their arguments; this
+    wraps one that already exists (e.g. a step peeled off a view's chain), so
+    it keeps the class-specific API (``schema``, ``get_measures()``, ...).
+    """
+    expr_classes = {
+        SemanticTableOp: SemanticModel,
+        SemanticJoinOp: SemanticJoin,
+        SemanticFilterOp: SemanticFilter,
+        SemanticGroupByOp: SemanticGroupBy,
+        SemanticAggregateOp: SemanticAggregate,
+        SemanticOrderByOp: SemanticOrderBy,
+        SemanticLimitOp: SemanticLimit,
+        SemanticUnnestOp: SemanticUnnest,
+        SemanticProjectOp: SemanticProject,
+    }
+    cls = expr_classes.get(type(op), SemanticTable)
+    expr = cls.__new__(cls)
+    ir.Table.__init__(expr, op)
+    return expr
+
+
 def _make_blocked_method(name):
     def method(self, *args, **kwargs):
         raise AttributeError(
@@ -672,6 +735,7 @@ def _build_semantic_model_from_roots(
     all_dims = _get_merged_fields(all_roots, "dimensions")
     all_measures = _get_merged_fields(all_roots, "measures")
     all_calc = _get_merged_fields(all_roots, "calc_measures")
+    all_views = _get_merged_fields(all_roots, "views") if field_filter is None else {}
 
     if field_filter is not None:
         all_dims = {k: v for k, v in all_dims.items() if k in field_filter}
@@ -683,6 +747,7 @@ def _build_semantic_model_from_roots(
         dimensions=all_dims,
         measures=all_measures,
         calc_measures=all_calc,
+        views=all_views,
         _materialized_result=materialized,
     )
 
@@ -877,6 +942,7 @@ def _replace_metadata_preserving_filters(
     dimensions: Mapping[str, Dimension | Callable | dict],
     measures: Mapping[str, Measure | Callable],
     calc_measures: Mapping[str, Any],
+    views: Mapping[str, Any] | None = None,
 ) -> SemanticTable:
     """Replace metadata without collapsing filters into a flat table.
 
@@ -930,16 +996,20 @@ def _replace_metadata_preserving_filters(
         table = source.table
         name = source.name
         description = source.description
+        existing_views = source.get_views()
     else:
         table = source.to_untagged()
         name = getattr(source, "name", None)
         description = getattr(source, "description", None)
+        getter = getattr(source, "get_views", None)
+        existing_views = getter() if getter is not None else {}
 
     rebuilt: SemanticTable = SemanticModel(
         table=table,
         dimensions=dimensions,
         measures=measures,
         calc_measures=calc_measures,
+        views=existing_views if views is None else views,
         name=name,
         description=description,
         _source_join=source_join,
@@ -1070,11 +1140,14 @@ class SemanticModel(SemanticTable):
         description: str | None = None,
         _source_join: Any | None = None,
         _materialized_result: bool = False,
+        *,
+        views: Mapping[str, Any] | None = None,
     ) -> None:
         # Convert ibis → xorq once at the boundary; internal code paths can
         # then assume xorq-vendored tables when the backend is supported.
         # Falls back to the plain ibis table on backends xorq can't wrap.
         from .ops import _ensure_xorq_table
+        from .views import _create_view
 
         table = _ensure_xorq_table(table)
 
@@ -1090,6 +1163,9 @@ class SemanticModel(SemanticTable):
         )
 
         calc_meas = FrozenDict(calc_measures or {})
+        view_specs = FrozenDict(
+            {view_name: _create_view(spec) for view_name, spec in (views or {}).items()}
+        )
 
         derived_name = name or _derive_name(table)
 
@@ -1098,6 +1174,7 @@ class SemanticModel(SemanticTable):
             dimensions=dims,
             measures=meas,
             calc_measures=calc_meas,
+            views=view_specs,
             name=derived_name,
             description=description,
             _source_join=_source_join,
@@ -1165,6 +1242,7 @@ class SemanticModel(SemanticTable):
             dimensions={**self.get_dimensions(), **dims},
             measures=self.get_measures(),
             calc_measures=self.get_calculated_measures(),
+            views=self.get_views(),
             name=self.name,
             description=self.description,
             _source_join=self.op()._source_join,
@@ -1193,6 +1271,21 @@ class SemanticModel(SemanticTable):
             dimensions=self.get_dimensions(),
             measures=new_base_meas,
             calc_measures=new_calc_meas,
+            views=self.get_views(),
+            name=self.name,
+            description=self.description,
+            _source_join=self.op()._source_join,
+            _materialized_result=self.op()._materialized_result,
+        )
+
+    def with_views(self, **views) -> SemanticModel:
+        """Add or update named semantic views on this model."""
+        return SemanticModel(
+            table=self.op().table,
+            dimensions=self.get_dimensions(),
+            measures=self.get_measures(),
+            calc_measures=self.get_calculated_measures(),
+            views={**self.get_views(), **views},
             name=self.name,
             description=self.description,
             _source_join=self.op()._source_join,
@@ -1482,6 +1575,7 @@ class SemanticJoin(SemanticTable):
             dimensions={**self.get_dimensions(), **dims},
             measures=self.get_measures(),
             calc_measures=self.get_calculated_measures(),
+            views=self.get_views(),
             _source_join=self.op(),  # Pass join reference for projection pushdown
         )
 
@@ -1510,7 +1604,19 @@ class SemanticJoin(SemanticTable):
             dimensions=self.get_dimensions(),
             measures=new_base,
             calc_measures=new_calc,
+            views=self.get_views(),
             _source_join=self.op(),  # Pass join reference for projection pushdown
+        )
+
+    def with_views(self, **views) -> SemanticModel:
+        """Add or update named semantic views on this joined model."""
+        return SemanticModel(
+            table=self.op().to_untagged(),
+            dimensions=self.get_dimensions(),
+            measures=self.get_measures(),
+            calc_measures=self.get_calculated_measures(),
+            views={**self.get_views(), **views},
+            _source_join=self.op(),
         )
 
     def join_one(
@@ -1637,12 +1743,14 @@ class SemanticFilter(SemanticTable):
         existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
         existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
         existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_views = _get_merged_fields(all_roots, "views") if all_roots else {}
 
         return _replace_metadata_preserving_filters(
             self.op(),
             dimensions={**existing_dims, **dims},
             measures=existing_meas,
             calc_measures=existing_calc,
+            views=existing_views,
         )
 
     def with_measures(self, **meas) -> SemanticTable:
@@ -1651,6 +1759,7 @@ class SemanticFilter(SemanticTable):
         existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
         existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
         existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_views = _get_merged_fields(all_roots, "views") if all_roots else {}
 
         new_base_meas = dict(existing_meas)
         new_calc_meas = dict(existing_calc)
@@ -1669,6 +1778,26 @@ class SemanticFilter(SemanticTable):
             dimensions=existing_dims,
             measures=new_base_meas,
             calc_measures=new_calc_meas,
+            views=existing_views,
+        )
+
+    def with_views(self, **views) -> SemanticTable:
+        """Add or update named views while retaining filter/join lineage."""
+        all_roots = _find_all_root_models(self.op().source)
+        # Merge through the filtered join, as get_dimensions() does: without
+        # it a colliding right-side dimension reads the left table's column.
+        src = self.op()
+        existing_dims = _get_merged_fields(all_roots, "dimensions", src) if all_roots else {}
+        existing_meas = _get_merged_fields(all_roots, "measures", src) if all_roots else {}
+        existing_calc = _get_merged_fields(all_roots, "calc_measures", src) if all_roots else {}
+        existing_views = _get_merged_fields(all_roots, "views", src) if all_roots else {}
+
+        return _replace_metadata_preserving_filters(
+            self.op(),
+            dimensions=existing_dims,
+            measures=existing_meas,
+            calc_measures=existing_calc,
+            views={**existing_views, **views},
         )
 
     def join_one(
@@ -2233,12 +2362,14 @@ class SemanticUnnest(SemanticTable):
         existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
         existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
         existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_views = _get_merged_fields(all_roots, "views") if all_roots else {}
 
         return SemanticModel(
             table=self,
             dimensions={**existing_dims, **dims},
             measures=existing_meas,
             calc_measures=existing_calc,
+            views=existing_views,
         )
 
     def with_measures(self, **meas) -> SemanticModel:
@@ -2246,6 +2377,7 @@ class SemanticUnnest(SemanticTable):
         existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
         existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
         existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_views = _get_merged_fields(all_roots, "views") if all_roots else {}
 
         new_base_meas = dict(existing_meas)
         new_calc_meas = dict(existing_calc)
@@ -2264,6 +2396,23 @@ class SemanticUnnest(SemanticTable):
             dimensions=existing_dims,
             measures=new_base_meas,
             calc_measures=new_calc_meas,
+            views=existing_views,
+        )
+
+    def with_views(self, **views) -> SemanticModel:
+        """Add or update named semantic views on this unnested model."""
+        all_roots = _find_all_root_models(self.source)
+        existing_dims = _get_merged_fields(all_roots, "dimensions") if all_roots else {}
+        existing_meas = _get_merged_fields(all_roots, "measures") if all_roots else {}
+        existing_calc = _get_merged_fields(all_roots, "calc_measures") if all_roots else {}
+        existing_views = _get_merged_fields(all_roots, "views") if all_roots else {}
+
+        return SemanticModel(
+            table=self.op().to_untagged(),
+            dimensions=existing_dims,
+            measures=existing_meas,
+            calc_measures=existing_calc,
+            views={**existing_views, **views},
         )
 
 
