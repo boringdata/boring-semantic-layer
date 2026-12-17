@@ -51,6 +51,14 @@ TimeGrain = Literal[
     "TIME_GRAIN_SECOND",
 ]
 
+# Length of the grains compare_periods shifts by whole months or fixed seconds
+_GRAIN_MONTHS: FrozenDict = {"TIME_GRAIN_MONTH": 1, "TIME_GRAIN_QUARTER": 3, "TIME_GRAIN_YEAR": 12}
+_GRAIN_SECONDS: FrozenDict = {
+    "TIME_GRAIN_HOUR": 3600,
+    "TIME_GRAIN_MINUTE": 60,
+    "TIME_GRAIN_SECOND": 1,
+}
+
 # Mapping of time grain identifiers to ibis truncate units (immutable)
 TIME_GRAIN_TRANSFORMATIONS: FrozenDict = {
     "TIME_GRAIN_YEAR": "Y",
@@ -567,6 +575,75 @@ def _is_date_only(value: str) -> bool:
     return True
 
 
+def _matching_bucket(
+    bucket: Any,
+    from_range: Mapping[str, str],
+    to_range: Mapping[str, str],
+    grain: str | None,
+) -> Any:
+    """Return the start of the bucket in ``to_range`` that pairs with ``bucket``.
+
+    Buckets are counted from the one that contains each range's start, so
+    bucket k of ``from_range`` pairs with bucket k of ``to_range``. The shift
+    comes from the calendar, never from row order: a bucket without rows does
+    not move the ones after it. The result is NULL when ``to_range`` ends
+    before its bucket k.
+    """
+    from datetime import datetime, timedelta
+
+    from ._xorq import get_ibis_module
+
+    ibis_module = get_ibis_module(bucket)
+    is_date = bucket.type().is_date()
+    # Read both starts as written: only the calendar distance between them matters.
+    from_start, to_start = (
+        datetime.fromisoformat(r["start"]).replace(tzinfo=None) for r in (from_range, to_range)
+    )
+    days = (to_start.date() - from_start.date()).days
+
+    if grain is not None and grain not in _GRAIN_SECONDS:
+        # Buckets of a day or longer start at midnight. Move them as dates: not
+        # every backend can add a month to a timestamp.
+        day = bucket if is_date else bucket.date()
+        if grain in _GRAIN_MONTHS:
+            size = _GRAIN_MONTHS[grain]
+            from_index, to_index = (
+                (d.year * 12 + d.month - 1) // size for d in (from_start, to_start)
+            )
+            shifted = day + ibis_module.interval(months=(to_index - from_index) * size)
+        elif grain == "TIME_GRAIN_WEEK":
+            # The database decides which day a week starts on, and that decides
+            # which of two whole-week shifts applies; let it pick by truncating.
+            shorter = ibis_module.interval(days=days // 7 * 7)
+            longer = ibis_module.interval(days=days // 7 * 7 + 7)
+            from_week, to_week = (
+                ibis_module.literal(d.date(), type="date").truncate("W")
+                for d in (from_start, to_start)
+            )
+            shifted = (from_week + shorter == to_week).ifelse(day + shorter, day + longer)
+        else:
+            shifted = day + ibis_module.interval(days=days)
+    else:
+        # Shorter buckets have a fixed length. Without a grain the values are
+        # not bucketed, so each one keeps its exact distance from the start.
+        if grain is not None:
+            size = timedelta(seconds=_GRAIN_SECONDS[grain])
+            from_start, to_start = (d - (d - datetime.min) % size for d in (from_start, to_start))
+        elapsed = timedelta(days=days) if is_date else to_start - from_start
+        shifted = bucket
+        for unit in ("days", "seconds", "microseconds"):
+            if getattr(elapsed, unit):
+                shifted = shifted + ibis_module.interval(**{unit: getattr(elapsed, unit)})
+
+    shifted = shifted.cast(bucket.type())
+    end = datetime.fromisoformat(to_range["end"])
+    if _is_date_only(to_range["end"]):
+        in_range = shifted < end + timedelta(days=1)
+    else:
+        in_range = shifted <= end
+    return in_range.ifelse(shifted, None)
+
+
 def compare_periods(
     semantic_table: Any,
     dimensions: Sequence[str] | None = None,
@@ -580,7 +657,15 @@ def compare_periods(
     order_by: Sequence[tuple[str, str]] | None = None,
     limit: int | None = None,
 ) -> Any:
-    """Compare two time ranges and return current/previous/delta columns."""
+    """Compare two time ranges and return current/previous/delta columns.
+
+    When the compared time dimension is also one of ``dimensions``, bucket k
+    of the current range is compared with bucket k of the previous range.
+    ``{dim}`` holds the current bucket and ``{dim}_previous`` the bucket it is
+    compared with. If one range has more buckets than the other, the extra
+    ones are kept: the missing date, its measures, the delta and the
+    pct_change are NULL.
+    """
     from ._xorq import null_safe_equal
 
     dimensions = list(dimensions or [])
@@ -656,6 +741,40 @@ def compare_periods(
         }
     )
 
+    # Time buckets never hold the same value in both ranges, so move each side's
+    # buckets onto the other range before joining on them.
+    bucket_dim = resolved_time_dimension if resolved_time_dimension in dimensions else None
+    if bucket_dim is not None:
+        grains = {
+            _normalize_field_name(dim, known_dimensions, model_name): dim_grain
+            for dim, dim_grain in (time_grains or {}).items()
+        }
+        grain = grains.get(bucket_dim, time_grain)
+        grain = _normalize_grain(grain) if grain else None
+        smallest_grain = dims_dict[bucket_dim].smallest_time_grain
+        if grain is None and smallest_grain:
+            smallest_grain = _normalize_grain(smallest_grain)
+            if smallest_grain in _GRAIN_MONTHS or smallest_grain == "TIME_GRAIN_WEEK":
+                raise ValueError(
+                    f"Grouping a period comparison by '{bucket_dim}' needs a time grain: its "
+                    f"values are '{smallest_grain}' buckets, which do not all start the same "
+                    "number of days into each range. Pass time_grain or time_grains."
+                )
+        bucket = previous_tbl[f"__previous_{bucket_dim}"]
+        previous_tbl = previous_tbl.mutate(
+            **{
+                f"{bucket_dim}_previous": bucket,
+                f"__previous_{bucket_dim}": _matching_bucket(
+                    bucket, previous_time_range, current_time_range, grain
+                ),
+            }
+        )
+        current_tbl = current_tbl.mutate(
+            __matching_previous=_matching_bucket(
+                current_tbl[bucket_dim], current_time_range, previous_time_range, grain
+            )
+        )
+
     if dimensions:
         # SQL equality does not match NULL to NULL, but grouping semantics do:
         # a NULL dimension member is one group in each period and therefore
@@ -667,6 +786,13 @@ def compare_periods(
         joined = current_tbl.join(previous_tbl, join_predicates, how="outer")
         result_tbl = joined.select(
             *[joined[dim].coalesce(joined[f"__previous_{dim}"]).name(dim) for dim in dimensions],
+            *[
+                joined[f"{dim}_previous"]
+                .coalesce(joined["__matching_previous"])
+                .name(f"{dim}_previous")
+                for dim in dimensions
+                if dim == bucket_dim
+            ],
             *[joined[f"{measure}_current"] for measure in measures],
             *[joined[f"{measure}_previous"] for measure in measures],
         )
@@ -683,6 +809,13 @@ def compare_periods(
         current_col = result_tbl[f"{measure}_current"]
         previous_col = result_tbl[f"{measure}_previous"]
         delta_expr = current_col.fill_null(0) - previous_col.fill_null(0)
+        if bucket_dim is not None:
+            # A group absent from a bucket counts as 0, but a bucket the other
+            # range does not have was never measured.
+            in_both = result_tbl[bucket_dim].notnull() & (
+                result_tbl[f"{bucket_dim}_previous"].notnull()
+            )
+            delta_expr = in_both.ifelse(delta_expr, None)
         delta_mutations[f"{measure}_delta"] = delta_expr
         pct_mutations[f"{measure}_pct_change"] = delta_expr / previous_col.nullif(0)
 

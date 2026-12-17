@@ -364,7 +364,11 @@ class SemanticTable(ir.Table):
         order_by: Sequence[tuple[str, str] | str] | None = None,
         limit: int | None = None,
     ):
-        """Compare measures across two time ranges (current/previous/delta)."""
+        """Compare measures across two time ranges (current/previous/delta).
+
+        Grouping by the compared time dimension matches its buckets by position
+        and adds a ``{dim}_previous`` column with the previous bucket's date.
+        """
         return _query_module().compare_periods(
             semantic_table=self,
             dimensions=dimensions,

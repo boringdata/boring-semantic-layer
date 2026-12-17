@@ -227,6 +227,41 @@ class TestComparePeriods:
             assert aa_row["flight_count_previous"] == 4
             assert aa_row["flight_count_delta"] == -1
 
+    @pytest.mark.asyncio
+    async def test_compare_periods_grouped_by_time(self, sample_models):
+        """Days are matched by position; the current range has one day more."""
+        mcp = MCPSemanticModel(models=sample_models)
+
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "compare_periods",
+                {
+                    "model_name": "flights",
+                    "dimensions": ["flights.flight_date"],
+                    "measures": ["flight_count"],
+                    "current_time_range": {"start": "2024-01-11", "end": "2024-01-13"},
+                    "previous_time_range": {"start": "2024-01-04", "end": "2024-01-05"},
+                    "time_grain": "TIME_GRAIN_DAY",
+                    "order_by": [["flight_date", "asc"]],
+                },
+            )
+
+        data = json.loads(result.content[0].text)
+        assert [
+            (
+                (row["flight_date"] or "")[:10],
+                (row["flight_date_previous"] or "")[:10],
+                row["flight_count_current"],
+                row["flight_count_previous"],
+                row["flight_count_delta"],
+            )
+            for row in data["records"]
+        ] == [
+            ("2024-01-11", "2024-01-04", 1, 1, 0),
+            ("2024-01-12", "2024-01-05", 1, 1, 0),
+            ("2024-01-13", "", 1, None, None),
+        ]
+
 
 class TestQueryModel:
     """Test query_model tool."""
