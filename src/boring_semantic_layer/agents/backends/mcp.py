@@ -273,7 +273,10 @@ class MCPSemanticModel(FastMCP):
             description=(
                 "Compare two explicit time ranges for one model and return current, previous, "
                 "delta, and pct_change columns. Use this for WoW, MoM, QoQ, YoY, or custom "
-                "period-vs-period analysis in LLM chat workflows."
+                "period-vs-period analysis in LLM chat workflows. When dimensions include the "
+                "compared time dimension, the first time bucket of the current range is compared "
+                "with the first of the previous range, the second with the second, and so on; "
+                "{time_dimension} and {time_dimension}_previous hold the two bucket dates."
             ),
         )
         def compare_periods(
@@ -326,7 +329,11 @@ class MCPSemanticModel(FastMCP):
                 str | None,
                 Field(
                     default=None,
-                    description="Optional shared time grain when the comparison also groups by a time dimension.",
+                    description=(
+                        "Optional shared time grain when the comparison also groups by a time "
+                        "dimension, e.g. 'TIME_GRAIN_MONTH'. Buckets are matched by position "
+                        "from the start of each range."
+                    ),
                 ),
             ] = None,
             time_grains: Annotated[

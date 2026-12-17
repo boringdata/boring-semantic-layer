@@ -195,10 +195,25 @@ Compare two explicit time ranges and return `{measure}_current`, `{measure}_prev
 - `dimensions` (list[str], optional): Optional grouping dimensions like `carrier` or `store`
 - `filters` (list[dict], optional): Optional filters applied to both periods
 - `time_dimension` (str, optional): Explicit time dimension when a model has more than one
+- `time_grain` (str, optional): Time bucket, such as `TIME_GRAIN_MONTH`, when `dimensions` includes the time dimension
+- `time_grains` (dict, optional): Per-dimension time buckets. Cannot be used with `time_grain`
+
+**Grouping by time:** when `dimensions` includes the compared time dimension, the first bucket of the current range is compared with the first bucket of the previous range, the second with the second, and so on. `{time_dimension}` holds the current bucket and `{time_dimension}_previous` the bucket it is compared with:
+
+| order_date | order_date_previous | revenue_current | revenue_previous | revenue_delta | revenue_pct_change |
+|---|---|---|---|---|---|
+| 2024-02-01 | 2024-01-01 | 120 | 100 | 20 | 0.2 |
+
+- A bucket without rows does not shift the ones after it. Its measure is null and counts as 0 in the delta, as for any other group that is missing from one period.
+- When one range has more buckets than the other (January has 31 days, February 28 or 29), the extra buckets stay in the result. The other date, its measures, the delta and the pct_change are null.
+- Days are matched by position, also year over year: in a comparison that starts on 1 January, 29 February 2024 meets 1 March 2023, and every later day is one day off. Use a month grain, or ranges that do not cross the leap day, to avoid this.
+- A range that starts or ends inside a bucket counts only the part of the bucket inside the range.
+- Without a time grain, values are matched by their distance from the start of each range. A dimension whose `smallest_time_grain` is a week or longer needs a time grain.
 
 **Example usage in Claude:**
 > "Compare the last 10 days to the prior 10 days by carrier"
 > "Show revenue this month vs last month by store"
+> "Compare each month of this quarter with the same month last year"
 
 ### Example Interactions
 

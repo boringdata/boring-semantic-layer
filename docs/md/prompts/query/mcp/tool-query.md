@@ -248,6 +248,20 @@ compare_periods(
 )
 ```
 
+To compare bucket by bucket, add the time dimension to `dimensions` and pass a `time_grain`:
+```python
+compare_periods(
+    model_name="orders",
+    dimensions=["orders.order_date"],
+    measures=["orders.total_sales"],
+    current_time_range={"start": "2024-01-01", "end": "2024-03-31"},
+    previous_time_range={"start": "2023-01-01", "end": "2023-03-31"},
+    time_grain="TIME_GRAIN_MONTH",
+    order_by=[["order_date", "asc"]]
+)
+```
+Each row compares the buckets at the same position in both ranges: `order_date` is the current bucket and `order_date_previous` the one it is compared with. If one range has more buckets, the extra rows have a null date, delta and pct_change: do not read them as a drop to zero.
+
 Use `query_model` when you only need a single period or want to build your own windowed analysis.
 
 ## Common Query Patterns
